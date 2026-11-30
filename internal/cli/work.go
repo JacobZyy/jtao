@@ -70,7 +70,7 @@ func newWorkCmd(app *App) *cobra.Command {
 	createCmd.Flags().StringVar(&blueprint, "blueprint", "single", "single|feature|bugfix|refactor|security")
 	createCmd.Flags().StringVar(&graphFile, "graph", "", "Path to JSON file with {nodes, edges}")
 	createCmd.Flags().BoolVar(&setActive, "active", true, "Set as workspace active WorkItem")
-	createCmd.Flags().BoolVar(&exportMD, "export-md", true, "Project docs/plans/<date>-<id>.md")
+	createCmd.Flags().BoolVar(&exportMD, "export-md", true, "Project .jtao/workflow/plans/<date>-<id>.md")
 
 	// jtao work status
 	var statusID string
@@ -261,7 +261,7 @@ func newWorkCmd(app *App) *cobra.Command {
 	var mdID string
 	exportMDCmd := &cobra.Command{
 		Use:   "export-md",
-		Short: "Project a WorkItem into docs/plans/<date>-<id>.md",
+		Short: "Project a WorkItem into .jtao/workflow/plans/<date>-<id>.md",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			wiID := mdID
 			if wiID == "" {

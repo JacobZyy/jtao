@@ -170,7 +170,8 @@ func (s *SQLiteService) ExpandBlueprint(name, objective string) ([]TaskNode, []T
 }
 
 // ExportMarkdown renders a one-way human-readable Markdown projection of a WorkItem
-// under <workspaceRoot>/docs/plans/<date>-<id>.md.
+// under <workflowDir>/plans/<date>-<id>.md (i.e. .jtao/workflow/plans/) so it never
+// pollutes the repository's tracked working tree or docs/plans/.
 func (s *SQLiteService) ExportMarkdown(ctx context.Context, workspaceRoot, workItemID string) (string, string, error) {
 	detail, err := s.GetWorkItem(ctx, workspaceRoot, workItemID)
 	if err != nil {
@@ -180,19 +181,29 @@ func (s *SQLiteService) ExportMarkdown(ctx context.Context, workspaceRoot, workI
 		return "", "", fmt.Errorf("work item not found: %s", workItemID)
 	}
 
-	md := renderWorkItemMarkdown(*detail)
-	relPath := detail.PlanMDPath
-	if relPath == "" {
-		datePrefix := detail.CreatedAt
-		if len(datePrefix) >= 10 {
-			datePrefix = datePrefix[:10]
-		} else {
-			datePrefix = s.now().Format("2006-01-02")
-		}
-		relPath = filepath.ToSlash(filepath.Join("docs", "plans", fmt.Sprintf("%s-%s.md", datePrefix, detail.ID)))
+	wfDir, err := ResolveWorkflowDir(workspaceRoot)
+	if err != nil {
+		return "", "", err
 	}
 
-	absPath := filepath.Join(workspaceRoot, filepath.FromSlash(relPath))
+	md := renderWorkItemMarkdown(*detail)
+	datePrefix := detail.CreatedAt
+	if len(datePrefix) >= 10 {
+		datePrefix = datePrefix[:10]
+	} else {
+		datePrefix = s.now().Format("2006-01-02")
+	}
+	fileName := fmt.Sprintf("%s-%s.md", datePrefix, detail.ID)
+	absPath := filepath.Join(wfDir, "plans", fileName)
+
+	absWS, wsErr := filepath.Abs(workspaceRoot)
+	storedPath := absPath
+	if wsErr == nil {
+		if rel, relErr := filepath.Rel(absWS, absPath); relErr == nil && !strings.HasPrefix(rel, "..") {
+			storedPath = filepath.ToSlash(rel)
+		}
+	}
+
 	if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
 		return "", "", fmt.Errorf("create plans dir: %w", err)
 	}
@@ -206,11 +217,11 @@ func (s *SQLiteService) ExportMarkdown(ctx context.Context, workspaceRoot, workI
 	}
 
 	db, _, err := s.openDB(ctx, workspaceRoot)
-	if err == nil && detail.PlanMDPath != relPath {
-		_, _ = db.ExecContext(ctx, `UPDATE work_items SET plan_md_path = ?, updated_at = ? WHERE id = ?`, relPath, s.nowISO(), detail.ID)
+	if err == nil && detail.PlanMDPath != storedPath {
+		_, _ = db.ExecContext(ctx, `UPDATE work_items SET plan_md_path = ?, updated_at = ? WHERE id = ?`, storedPath, s.nowISO(), detail.ID)
 	}
 
-	return relPath, md, nil
+	return storedPath, md, nil
 }
 
 func renderWorkItemMarkdown(d WorkItemDetail) string {

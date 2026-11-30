@@ -113,11 +113,14 @@ func TestWorkItemReceiptGatedProgressionAndMarkdownProjection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateWorkItem failed: %v", err)
 	}
-	if detail.PlanMDPath == "" {
-		t.Fatalf("expected exported markdown path")
+	if !strings.HasPrefix(detail.PlanMDPath, ".jtao/workflow/plans/") {
+		t.Fatalf("expected markdown projection under .jtao/workflow/plans/, got %q", detail.PlanMDPath)
 	}
 	if _, err := os.Stat(filepath.Join(ws, filepath.FromSlash(detail.PlanMDPath))); err != nil {
 		t.Fatalf("markdown projection missing: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(ws, "docs", "plans")); !os.IsNotExist(err) {
+		t.Fatalf("ExportMarkdown must not pollute repository docs/plans/")
 	}
 
 	// Only node-a is ready initially.

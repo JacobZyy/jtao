@@ -345,7 +345,7 @@ type workCreateArgs struct {
 	Blueprint      string              `json:"blueprint,omitempty" jsonschema:"single | feature | bugfix | refactor | security"`
 	Nodes          []createWorkNodeArg `json:"nodes,omitempty" jsonschema:"Custom DAG nodes (overrides blueprint)"`
 	SetActive      bool                `json:"set_active,omitempty" jsonschema:"Mark as workspace active WorkItem"`
-	ExportMarkdown bool                `json:"export_markdown,omitempty" jsonschema:"Also project docs/plans/<date>-<id>.md"`
+	ExportMarkdown bool                `json:"export_markdown,omitempty" jsonschema:"Also project .jtao/workflow/plans/<date>-<id>.md"`
 }
 
 type workStatusArgs struct {
