@@ -1,6 +1,6 @@
 BINARY := bin/jtao
 
-.PHONY: build test test-race clean install ui-embed desktop-dev desktop-build plugin-reinstall agy-plugin-install
+.PHONY: build test test-race clean install ui-embed desktop-dev desktop-build desktop-install plugin-reinstall agy-plugin-install
 
 ui-embed:
 	cd desktop && pnpm run build:embed
@@ -10,6 +10,13 @@ desktop-dev: install
 
 desktop-build: install ui-embed
 	cd desktop && pnpm tauri build --bundles app
+
+desktop-install: desktop-build
+	rm -rf /Applications/jtao.app
+	ditto desktop/src-tauri/target/release/bundle/macos/jtao.app /Applications/jtao.app
+	/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$$(pwd)/desktop/src-tauri/target/release/bundle/macos/jtao.app" || true
+	rm -rf desktop/src-tauri/target/release/bundle/macos/jtao.app
+	/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f /Applications/jtao.app || true
 
 build:
 	CGO_ENABLED=0 go build -buildvcs=false -trimpath -ldflags="-s -w" -o $(BINARY) ./cmd/jtao
