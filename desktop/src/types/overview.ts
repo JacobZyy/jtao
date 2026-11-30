@@ -57,6 +57,8 @@ export interface WorkItemProgress {
   runStatus?: string
   liveProcess: boolean
   ownerPid?: number
+  worktreePath?: string
+  logPath?: string
   currentIteration?: number
   maxIterations?: number
   doneNodes: number

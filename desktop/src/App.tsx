@@ -7,6 +7,7 @@ import {
 } from './bridge/runtime'
 import { ThemeSwitcher } from './components/ThemeSwitcher'
 import { WorkItemCard } from './components/WorkItemCard'
+import { WorkItemInfoModal } from './components/WorkItemInfoModal'
 import { useOverviewStream } from './hooks/useOverviewStream'
 import type {
   OverviewCounts,
@@ -64,6 +65,7 @@ export function App() {
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => new Set())
   const [hasManualToggle, setHasManualToggle] = useState(false)
   const [busyKeys, setBusyKeys] = useState<Set<string>>(() => new Set())
+  const [inspectKey, setInspectKey] = useState<string | null>(null)
   const [toast, setToast] = useState<ToastMessage | null>(null)
   const [showWebScan, setShowWebScan] = useState(false)
   const [scanInput, setScanInput] = useState('~/Documents/workspace')
@@ -92,15 +94,30 @@ export function App() {
     setExpandedKeys(new Set([key]))
   }, [snapshot, hasManualToggle, expandedKeys.size])
 
-  const handleCopyHash = useCallback(
-    (hash: string, shortHash: string) => {
+  const handleCopyText = useCallback(
+    (label: string, value: string) => {
       void navigator.clipboard
-        .writeText(hash)
-        .then(() => showToast('success', `已复制提交哈希 ${shortHash}`))
-        .catch(() => showToast('error', `复制失败：${shortHash}`))
+        .writeText(value)
+        .then(() => showToast('success', `已复制 ${label}`))
+        .catch(() => showToast('error', `复制 ${label} 失败`))
     },
     [showToast]
   )
+
+  const handleCopyHash = useCallback(
+    (hash: string, shortHash: string) => {
+      handleCopyText(`提交哈希 ${shortHash}`, hash)
+    },
+    [handleCopyText]
+  )
+
+  const handleInspect = useCallback((item: WorkItemProgress) => {
+    setInspectKey(workItemKey(item.workspacePath, item.id))
+  }, [])
+
+  const handleCloseInspect = useCallback(() => {
+    setInspectKey(null)
+  }, [])
 
   const handleToggleExpand = useCallback((workspacePath: string, workItemId: string) => {
     const key = workItemKey(workspacePath, workItemId)
@@ -210,6 +227,11 @@ export function App() {
   const visibleFilterDefs = FILTER_DEFS.filter(
     def => def.alwaysShow || countForFilter(counts, def.key) > 0 || filter === def.key
   )
+
+  const inspectItem =
+    inspectKey !== null
+      ? (snapshot?.items.find(item => workItemKey(item.workspacePath, item.id) === inspectKey) ?? null)
+      : null
 
   const sseStatusClass =
     connection === 'live'
@@ -388,6 +410,7 @@ export function App() {
                   busy={busyKeys.has(key)}
                   onToggleExpand={handleToggleExpand}
                   onAction={handleAction}
+                  onInspect={handleInspect}
                   onCopyHash={handleCopyHash}
                 />
               )
@@ -395,6 +418,12 @@ export function App() {
           </div>
         )}
       </main>
+
+      <WorkItemInfoModal
+        item={inspectItem}
+        onClose={handleCloseInspect}
+        onCopy={handleCopyText}
+      />
 
       {toast ? (
         <div className="toast toast-end toast-bottom z-30">

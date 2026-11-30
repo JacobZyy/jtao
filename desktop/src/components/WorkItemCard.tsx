@@ -94,11 +94,7 @@ function formatModeLabel(item: WorkItemProgress): string {
   if (!item.mode) {
     return '未启动'
   }
-  const base = item.provider ? `${item.mode.toUpperCase()} · ${item.provider}` : item.mode.toUpperCase()
-  if (item.liveProcess && item.ownerPid) {
-    return `${base} · PID ${item.ownerPid}`
-  }
-  return base
+  return item.provider ? `${item.mode.toUpperCase()} · ${item.provider}` : item.mode.toUpperCase()
 }
 
 interface WorkItemCardProps {
@@ -107,6 +103,7 @@ interface WorkItemCardProps {
   busy: boolean
   onToggleExpand: (workspacePath: string, workItemId: string) => void
   onAction: (item: WorkItemProgress, action: WorkItemActionKind) => void
+  onInspect: (item: WorkItemProgress) => void
   onCopyHash: (hash: string, shortHash: string) => void
 }
 
@@ -116,6 +113,7 @@ export const WorkItemCard = memo(function WorkItemCard({
   busy,
   onToggleExpand,
   onAction,
+  onInspect,
   onCopyHash,
 }: WorkItemCardProps) {
   const [confirmCancel, setConfirmCancel] = useState(false)
@@ -162,24 +160,26 @@ export const WorkItemCard = memo(function WorkItemCard({
       onKeyDown={handleCardKeyDown}
     >
       <div className="card-body gap-2.5 p-4">
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-          <div
-            className="flex min-w-0 flex-1 items-center gap-2"
-            title={`${item.id} (${item.workspacePath})`}
-          >
-            {visual.pulse ? (
-              <span className="inline-grid shrink-0 *:[grid-area:1/1]" aria-hidden="true">
-                <span className={`status status-sm ${visual.statusClass} animate-ping`} />
-                <span className={`status status-sm ${visual.statusClass}`} />
-              </span>
-            ) : (
-              <span className={`status status-sm shrink-0 ${visual.statusClass}`} aria-hidden="true" />
-            )}
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+          <div className="min-w-0 flex-1" title={`${item.id} (${item.workspacePath})`}>
+            <div className="flex min-w-0 items-center gap-2">
+              {visual.pulse ? (
+                <span className="inline-grid shrink-0 *:[grid-area:1/1]" aria-hidden="true">
+                  <span className={`status status-sm ${visual.statusClass} animate-ping`} />
+                  <span className={`status status-sm ${visual.statusClass}`} />
+                </span>
+              ) : (
+                <span className={`status status-sm shrink-0 ${visual.statusClass}`} aria-hidden="true" />
+              )}
 
-            <span className="badge badge-sm badge-ghost shrink-0 font-mono text-xs">
-              {item.projectLabel}
-            </span>
-            <h2 className="truncate text-sm font-medium text-base-content">{item.title}</h2>
+              <span className="badge badge-sm badge-ghost shrink-0 font-mono text-xs">
+                {item.projectLabel}
+              </span>
+              <h2 className="truncate text-sm font-medium text-base-content">{item.title}</h2>
+            </div>
+            <div className="mt-0.5 truncate pl-4 font-mono text-xs text-base-content/55">
+              {item.id}
+            </div>
           </div>
 
           <div className="flex shrink-0 flex-wrap items-center gap-2">
@@ -263,6 +263,19 @@ export const WorkItemCard = memo(function WorkItemCard({
               >
                 {busy ? <span className="loading loading-spinner loading-xs" /> : null}
                 <span>推送</span>
+              </button>
+            ) : null}
+            {!confirmCancel ? (
+              <button
+                type="button"
+                className="btn btn-xs btn-ghost text-base-content/60 hover:text-base-content"
+                title="查看 runId、PID 与运行详情"
+                onClick={event => {
+                  event.stopPropagation()
+                  onInspect(item)
+                }}
+              >
+                详情
               </button>
             ) : null}
           </div>

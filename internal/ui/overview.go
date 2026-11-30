@@ -81,6 +81,8 @@ type WorkItemProgress struct {
 	RunStatus        string                  `json:"runStatus,omitempty"`
 	LiveProcess      bool                    `json:"liveProcess"`
 	OwnerPID         int                     `json:"ownerPid,omitempty"`
+	WorktreePath     string                  `json:"worktreePath,omitempty"`
+	LogPath          string                  `json:"logPath,omitempty"`
 	CurrentIteration int                     `json:"currentIteration,omitempty"`
 	MaxIterations    int                     `json:"maxIterations,omitempty"`
 	DoneNodes        int                     `json:"doneNodes"`
@@ -261,20 +263,28 @@ func buildWorkItemProgress(
 		if runSnap.Lease != nil && runSnap.LiveProcess {
 			out.OwnerPID = runSnap.Lease.OwnerPID
 		}
-		if wt := runSnap.Run.Worktree; wt != nil && strings.TrimSpace(wt.IntegratedCommit) != "" {
-			hash := strings.TrimSpace(wt.IntegratedCommit)
-			short := hash
-			if len(short) > 8 {
-				short = short[:8]
+		if strings.TrimSpace(runSnap.LogPath) != "" {
+			out.LogPath = strings.TrimSpace(runSnap.LogPath)
+		}
+		if wt := runSnap.Run.Worktree; wt != nil {
+			if strings.TrimSpace(wt.Path) != "" {
+				out.WorktreePath = strings.TrimSpace(wt.Path)
 			}
-			pushed := wt.Integrated && runner.IsCommitPushed(gitSync.PrimaryWorktree, hash, gitSync.RemoteRef)
-			out.Commit = &WorkItemCommit{
-				Hash:       hash,
-				ShortHash:  short,
-				Message:    strings.TrimSpace(wt.IntegratedMessage),
-				Branch:     strings.TrimSpace(wt.IntegratedBranch),
-				Integrated: wt.Integrated,
-				Pushed:     pushed,
+			if strings.TrimSpace(wt.IntegratedCommit) != "" {
+				hash := strings.TrimSpace(wt.IntegratedCommit)
+				short := hash
+				if len(short) > 8 {
+					short = short[:8]
+				}
+				pushed := wt.Integrated && runner.IsCommitPushed(gitSync.PrimaryWorktree, hash, gitSync.RemoteRef)
+				out.Commit = &WorkItemCommit{
+					Hash:       hash,
+					ShortHash:  short,
+					Message:    strings.TrimSpace(wt.IntegratedMessage),
+					Branch:     strings.TrimSpace(wt.IntegratedBranch),
+					Integrated: wt.Integrated,
+					Pushed:     pushed,
+				}
 			}
 		}
 	}
