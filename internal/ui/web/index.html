@@ -5,8 +5,16 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="light dark" />
     <title>jtao · 工单进度</title>
-    <script type="module" crossorigin src="/assets/index-MSHNeQ4h.js"></script>
-    <link rel="stylesheet" crossorigin href="/assets/index-B_fk3Mi9.css">
+    <script>
+      try {
+        var savedTheme = localStorage.getItem('jtao.theme.v1');
+        if (savedTheme && savedTheme !== 'system') {
+          document.documentElement.dataset.theme = savedTheme;
+        }
+      } catch (e) {}
+    </script>
+    <script type="module" crossorigin src="/assets/index-Dc4wxKWE.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-MuBwgOYK.css">
   </head>
   <body>
     <div id="root"></div>

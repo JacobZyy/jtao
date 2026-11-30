@@ -5,6 +5,7 @@ import {
   pickScanDirectory,
   scanWorkspaces,
 } from './bridge/runtime'
+import { ThemeSwitcher } from './components/ThemeSwitcher'
 import { WorkItemCard } from './components/WorkItemCard'
 import { useOverviewStream } from './hooks/useOverviewStream'
 import type {
@@ -254,6 +255,7 @@ export function App() {
             {scanning ? <span className="loading loading-spinner loading-xs" /> : null}
             <span>扫描目录</span>
           </button>
+          <ThemeSwitcher />
         </div>
       </header>
 

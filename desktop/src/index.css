@@ -1,6 +1,20 @@
 @import "tailwindcss";
 @plugin "daisyui" {
-  themes: light --default, dark --prefersdark;
+  themes:
+    light --default,
+    dark --prefersdark,
+    silk,
+    nord,
+    lofi,
+    winter,
+    corporate,
+    cupcake,
+    dim,
+    night,
+    dracula,
+    sunset,
+    coffee,
+    abyss;
 }
 
 @layer base {
