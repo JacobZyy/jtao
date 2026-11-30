@@ -47,6 +47,88 @@ type IntegrateWorktreeResult struct {
 	Reason            string   `json:"reason,omitempty"`
 }
 
+// PushWorktreeResult reports the outcome of pushing a repository's primary worktree branch.
+type PushWorktreeResult struct {
+	PrimaryWorktree string `json:"primaryWorktree"`
+	Branch          string `json:"branch"`
+	Remote          string `json:"remote,omitempty"`
+	AlreadyUpToDate bool   `json:"alreadyUpToDate"`
+	Output          string `json:"output,omitempty"`
+}
+
+// ResolvePrimaryWorktree returns the repository's primary (main) worktree directory
+// whether dir is already the primary worktree or a linked worktree.
+func ResolvePrimaryWorktree(dir string) (string, error) {
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" {
+		return "", fmt.Errorf("workspace path is required")
+	}
+	raw, err := runGitRaw(trimmed, "worktree", "list", "--porcelain")
+	if err != nil {
+		return "", fmt.Errorf("resolve primary worktree: %w", err)
+	}
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if strings.HasPrefix(line, "worktree ") {
+			primary := strings.TrimSpace(strings.TrimPrefix(line, "worktree "))
+			if primary != "" {
+				return filepath.Clean(primary), nil
+			}
+		}
+	}
+	return "", fmt.Errorf("primary worktree not found for %s", trimmed)
+}
+
+// PushPrimaryWorktree runs `git push` from the repository's primary (main) worktree
+// on its currently checked-out branch. When no upstream is configured yet, it uses
+// `git push -u origin <branch>` if an `origin` remote exists.
+func PushPrimaryWorktree(ctx context.Context, workspacePath string) (PushWorktreeResult, error) {
+	primaryDir, err := ResolvePrimaryWorktree(workspacePath)
+	if err != nil {
+		return PushWorktreeResult{}, err
+	}
+
+	branch, err := runGit(primaryDir, "symbolic-ref", "--quiet", "--short", "HEAD")
+	if err != nil || strings.TrimSpace(branch) == "" {
+		return PushWorktreeResult{}, fmt.Errorf("primary worktree %s is on a detached HEAD; checkout a branch before pushing", primaryDir)
+	}
+
+	var pushArgs []string
+	remote := ""
+	if upstream, uErr := runGit(primaryDir, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"); uErr == nil && strings.TrimSpace(upstream) != "" {
+		pushArgs = []string{"push"}
+		if slash := strings.IndexByte(upstream, '/'); slash > 0 {
+			remote = upstream[:slash]
+		}
+	} else {
+		if _, rErr := runGit(primaryDir, "remote", "get-url", "origin"); rErr != nil {
+			return PushWorktreeResult{}, fmt.Errorf("branch %s has no upstream tracking branch and no origin remote is configured", branch)
+		}
+		remote = "origin"
+		pushArgs = []string{"push", "-u", "origin", branch}
+	}
+
+	env := BuildAugmentedEnv(os.Environ(), "")
+	proc := ExecProcessGroup(ctx, "git", pushArgs, primaryDir, env, 60*time.Second)
+	combined := strings.TrimSpace(strings.TrimSpace(proc.Stdout) + "\n" + strings.TrimSpace(proc.Stderr))
+	if proc.StartFailed || proc.TimedOut || proc.Aborted || proc.ExitCode != 0 {
+		detail := combined
+		if detail == "" && proc.Err != nil {
+			detail = proc.Err.Error()
+		}
+		return PushWorktreeResult{}, fmt.Errorf("git %s failed in %s: %s", strings.Join(pushArgs, " "), primaryDir, detail)
+	}
+
+	upToDate := strings.Contains(strings.ToLower(combined), "everything up-to-date")
+	return PushWorktreeResult{
+		PrimaryWorktree: primaryDir,
+		Branch:          branch,
+		Remote:          remote,
+		AlreadyUpToDate: upToDate,
+		Output:          combined,
+	}, nil
+}
+
 type integrationLockOwner struct {
 	PID        int    `json:"pid"`
 	Hostname   string `json:"hostname"`

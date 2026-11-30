@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/JacobZyy/jtao/internal/runner"
 	"github.com/JacobZyy/jtao/internal/scheduler"
 	"github.com/JacobZyy/jtao/internal/workflow"
 )
@@ -250,6 +251,7 @@ func TestServerControlEndpointsAndCORS(t *testing.T) {
 	var stoppedReq StopRequest
 	var resumedReq ResumeRequest
 	var startedReq StartRequest
+	var pushedReq PushRequest
 	var scannedRoot string
 
 	srv := &Server{
@@ -277,6 +279,14 @@ func TestServerControlEndpointsAndCORS(t *testing.T) {
 				WorkItemID: req.WorkItemID,
 				Mode:       "solo",
 				Status:     "running",
+			}, nil
+		},
+		PushFunc: func(_ context.Context, req PushRequest) (runner.PushWorktreeResult, error) {
+			pushedReq = req
+			return runner.PushWorktreeResult{
+				PrimaryWorktree: req.WorkspacePath,
+				Branch:          "main",
+				Remote:          "origin",
 			}, nil
 		},
 		ScanFunc: func(rootDir string, _ int) ([]string, error) {
@@ -344,6 +354,22 @@ func TestServerControlEndpointsAndCORS(t *testing.T) {
 	startRes.Body.Close()
 	if startRes.StatusCode != http.StatusOK || startedReq.WorkItemID != "wi-2" {
 		t.Fatalf("unexpected start result: status=%d req=%+v", startRes.StatusCode, startedReq)
+	}
+
+	// Push endpoint.
+	pushRes, err := http.Post(ts.URL+"/api/workitems/push", "application/json",
+		strings.NewReader(`{"workspacePath":"/repo","workItemId":"wi-2"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pushOut runner.PushWorktreeResult
+	if err := json.NewDecoder(pushRes.Body).Decode(&pushOut); err != nil {
+		pushRes.Body.Close()
+		t.Fatal(err)
+	}
+	pushRes.Body.Close()
+	if pushRes.StatusCode != http.StatusOK || pushedReq.WorkspacePath != "/repo" || pushOut.Branch != "main" {
+		t.Fatalf("unexpected push result: status=%d req=%+v out=%+v", pushRes.StatusCode, pushedReq, pushOut)
 	}
 
 	// Scan endpoint.

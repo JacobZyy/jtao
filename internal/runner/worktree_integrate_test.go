@@ -298,3 +298,45 @@ func TestAcquireIntegrationLockReclaimsStalePID(t *testing.T) {
 		t.Fatalf("expected lock dir removed on release")
 	}
 }
+
+func TestPushPrimaryWorktreeFromPrimaryAndLinkedWorktree(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestGitRepo(t)
+	bare := t.TempDir()
+	if _, err := runGit(bare, "init", "--bare"); err != nil {
+		t.Fatalf("git init --bare: %v", err)
+	}
+	if _, err := runGit(repo, "remote", "add", "origin", bare); err != nil {
+		t.Fatalf("git remote add origin: %v", err)
+	}
+
+	// Create a linked worktree and call PushPrimaryWorktree with the linked worktree path.
+	var mgr WorktreeManager
+	wt, err := mgr.PrepareWithOptions(ctx, WorktreePrepareOptions{
+		WorkspaceRoot: repo,
+		RunID:         "run-push",
+		SkipSetup:     true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = mgr.Finalize(repo, wt, "done", false, true) }()
+
+	// First push sets upstream on origin/main from primary worktree.
+	res1, err := PushPrimaryWorktree(ctx, wt.Path)
+	if err != nil {
+		t.Fatalf("PushPrimaryWorktree first push: %v", err)
+	}
+	if res1.Branch != "main" || res1.AlreadyUpToDate {
+		t.Fatalf("unexpected first push result: %+v", res1)
+	}
+
+	// Second push with no new commits reports AlreadyUpToDate=true.
+	res2, err := PushPrimaryWorktree(ctx, repo)
+	if err != nil {
+		t.Fatalf("PushPrimaryWorktree second push: %v", err)
+	}
+	if !res2.AlreadyUpToDate || res2.Branch != "main" {
+		t.Fatalf("expected alreadyUpToDate on second push, got %+v", res2)
+	}
+}

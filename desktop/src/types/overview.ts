@@ -36,6 +36,7 @@ export interface WorkItemProgress {
   title: string
   workspacePath: string
   projectLabel: string
+  isGitRepo: boolean
   workItemStatus: string
   state: ProgressState
   runId?: string
@@ -63,7 +64,15 @@ export interface OverviewSnapshot {
   items: WorkItemProgress[]
 }
 
-export type WorkItemActionKind = 'pause' | 'resume' | 'retry' | 'start' | 'cancel'
+export type WorkItemActionKind = 'pause' | 'resume' | 'retry' | 'start' | 'cancel' | 'push'
+
+export interface PushWorktreeResult {
+  primaryWorktree: string
+  branch: string
+  remote?: string
+  alreadyUpToDate: boolean
+  output?: string
+}
 
 export interface ScanResponse {
   discovered: number

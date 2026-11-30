@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -57,6 +58,7 @@ type WorkItemProgress struct {
 	Title            string                  `json:"title"`
 	WorkspacePath    string                  `json:"workspacePath"`
 	ProjectLabel     string                  `json:"projectLabel"`
+	IsGitRepo        bool                    `json:"isGitRepo"`
 	WorkItemStatus   workflow.WorkItemStatus `json:"workItemStatus"`
 	State            ProgressState           `json:"state"`
 	RunID            string                  `json:"runId,omitempty"`
@@ -213,6 +215,7 @@ func buildWorkItemProgress(
 		Title:          detail.Title,
 		WorkspacePath:  ws,
 		ProjectLabel:   projectLabel,
+		IsGitRepo:      hasGitMarker(ws),
 		WorkItemStatus: detail.Status,
 		State:          state,
 		DoneNodes:      doneCount,
@@ -447,4 +450,9 @@ func buildProjectLabels(paths []string) map[string]string {
 		}
 	}
 	return labels
+}
+
+func hasGitMarker(ws string) bool {
+	_, err := os.Stat(filepath.Join(ws, ".git"))
+	return err == nil
 }

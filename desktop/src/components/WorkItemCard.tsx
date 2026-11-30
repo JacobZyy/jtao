@@ -242,6 +242,21 @@ export const WorkItemCard = memo(function WorkItemCard({
                 </button>
               )
             ) : null}
+            {item.isGitRepo && !confirmCancel ? (
+              <button
+                type="button"
+                disabled={busy}
+                title="推送主 worktree 当前分支到远端 (git push)"
+                className="btn btn-xs btn-info btn-soft"
+                onClick={event => {
+                  event.stopPropagation()
+                  onAction(item, 'push')
+                }}
+              >
+                {busy ? <span className="loading loading-spinner loading-xs" /> : null}
+                <span>推送</span>
+              </button>
+            ) : null}
           </div>
         </div>
 

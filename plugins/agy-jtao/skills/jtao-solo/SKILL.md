@@ -20,6 +20,6 @@ Always pass the current repository's absolute path as `workspace_root` on every 
    - If no matching WorkItem exists, create one via `workflow_work_create` (`set_active: true`, `export_markdown: true`) with clear node objectives, `acceptance`, and concrete `verify_spec` commands so the Solo loop verifies every step with real receipts.
    - Call `scheduler_solo_start` (non-blocking). Set:
      - `unattended: true` when the user wants unattended / overnight / hands-off pacing (quota, cadence backoff, quiet stop, read-only safe-bypass).
-     - Worktree isolation + repo setup (`.jtao/worktree-setup.sh` / `.codex/environments/environment.toml`) + auto-commit & rebase integration into the primary worktree are enabled by default in git repos; pass `use_worktree: false` only when the user explicitly wants edits directly in the primary workspace.
+     - Worktree isolation + repo setup (`.jtao/worktree-setup.sh` / `.codex/environments/environment.toml`) + auto-commit & rebase integration into the primary worktree are enabled by default in git repos; pass `use_worktree: false` only when the user explicitly wants edits directly in the primary workspace or when the current session is already running inside a dedicated worktree and should not create a nested worktree.
      - `max_iterations` / `provider` (`codex` default, or `claude`) if specified by the user.
    - Immediately report `runId`, `workItemId`, `pid`, `status`, and `logPath`, and remind the user they can keep working or check/stop/resume anytime in chat.

@@ -1,4 +1,10 @@
-import type { OverviewSnapshot, ScanResponse, WorkItemActionKind, WorkItemProgress } from '../types/overview'
+import type {
+  OverviewSnapshot,
+  PushWorktreeResult,
+  ScanResponse,
+  WorkItemActionKind,
+  WorkItemProgress,
+} from '../types/overview'
 
 let cachedOriginPromise: Promise<string> | null = null
 
@@ -84,6 +90,16 @@ export function performWorkItemAction(item: WorkItemProgress, action: WorkItemAc
         workItemId: item.id,
         runId: item.runId,
         reason: 'ui-cancelled',
+      }),
+    })
+  }
+  if (action === 'push') {
+    return requestJson<PushWorktreeResult>('/api/workitems/push', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workspacePath: item.workspacePath,
+        workItemId: item.id,
       }),
     })
   }

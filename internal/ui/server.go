@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/JacobZyy/jtao/internal/runner"
 	"github.com/JacobZyy/jtao/internal/scheduler"
 	"github.com/JacobZyy/jtao/internal/workflow"
 )
@@ -59,6 +60,12 @@ type CancelRequest struct {
 	Reason        string `json:"reason,omitempty"`
 }
 
+// PushRequest pushes the primary (main) worktree branch for a workspace.
+type PushRequest struct {
+	WorkspacePath string `json:"workspacePath"`
+	WorkItemID    string `json:"workItemId,omitempty"`
+}
+
 // ScanRequest discovers existing .jtao/workflow/workflow.db repositories under RootDir.
 type ScanRequest struct {
 	RootDir  string `json:"rootDir"`
@@ -83,6 +90,7 @@ type Server struct {
 	ResumeFunc        func(ctx context.Context, req ResumeRequest) (scheduler.BackgroundStartResult, error)
 	StartFunc         func(ctx context.Context, req StartRequest) (scheduler.BackgroundStartResult, error)
 	CancelFunc        func(ctx context.Context, req CancelRequest) (*scheduler.CancelWorkItemResult, error)
+	PushFunc          func(ctx context.Context, req PushRequest) (runner.PushWorktreeResult, error)
 	ScanFunc          func(rootDir string, maxDepth int) ([]string, error)
 }
 
@@ -101,6 +109,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/workitems/resume", s.handleResume)
 	mux.HandleFunc("/api/workitems/start", s.handleStart)
 	mux.HandleFunc("/api/workitems/cancel", s.handleCancel)
+	mux.HandleFunc("/api/workitems/push", s.handlePush)
 	mux.HandleFunc("/api/workspaces/scan", s.handleScan)
 	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -272,6 +281,35 @@ func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
 		res, err = s.CancelFunc(r.Context(), req)
 	} else {
 		res, err = scheduler.CancelWorkItem(r.Context(), s.Workflow, req.WorkspacePath, req.WorkItemID, req.RunID, reason)
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req PushRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if strings.TrimSpace(req.WorkspacePath) == "" {
+		writeJSONError(w, http.StatusBadRequest, "workspacePath is required")
+		return
+	}
+
+	var res runner.PushWorktreeResult
+	var err error
+	if s.PushFunc != nil {
+		res, err = s.PushFunc(r.Context(), req)
+	} else {
+		res, err = runner.PushPrimaryWorktree(r.Context(), req.WorkspacePath)
 	}
 	if err != nil {
 		writeJSONError(w, http.StatusConflict, err.Error())

@@ -10,6 +10,7 @@ import { useOverviewStream } from './hooks/useOverviewStream'
 import type {
   OverviewCounts,
   ProgressState,
+  PushWorktreeResult,
   WorkItemActionKind,
   WorkItemProgress,
 } from './types/overview'
@@ -39,6 +40,7 @@ const ACTION_LABELS: Record<WorkItemActionKind, string> = {
   retry: '已重新拉起阻塞节点',
   start: '已启动后台执行',
   cancel: '已标记终止，不再执行',
+  push: '已推送主分支',
 }
 
 interface ToastMessage {
@@ -112,8 +114,16 @@ export function App() {
         return next
       })
       try {
-        await performWorkItemAction(item, action)
-        showToast('success', `${item.projectLabel} · ${ACTION_LABELS[action]}`)
+        const result = await performWorkItemAction(item, action)
+        if (action === 'push') {
+          const pushRes = result as PushWorktreeResult
+          const msg = pushRes.alreadyUpToDate
+            ? `${item.projectLabel} · ${pushRes.branch} 远端已是最新`
+            : `${item.projectLabel} · 已推送分支 ${pushRes.branch}`
+          showToast('success', msg)
+        } else {
+          showToast('success', `${item.projectLabel} · ${ACTION_LABELS[action]}`)
+        }
         await refresh()
       } catch (err) {
         showToast('error', err instanceof Error ? err.message : '操作失败')
