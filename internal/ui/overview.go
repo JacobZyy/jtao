@@ -80,6 +80,7 @@ type WorkItemProgress struct {
 	ID               string                  `json:"id"`
 	Title            string                  `json:"title"`
 	WorkspacePath    string                  `json:"workspacePath"`
+	ProjectPath      string                  `json:"projectPath"`
 	ProjectLabel     string                  `json:"projectLabel"`
 	IsGitRepo        bool                    `json:"isGitRepo"`
 	CanPush          bool                    `json:"canPush"`
@@ -124,50 +125,110 @@ type NodeProgress struct {
 
 // CollectOverview aggregates read-only WorkItem progress across all given workspaces.
 // Workspaces without an existing .jtao/workflow/workflow.db are skipped without creating files.
+// Linked Git worktrees are attributed to their repository's primary (main) worktree project.
 func CollectOverview(ctx context.Context, wf *workflow.SQLiteService, workspacePaths []string) OverviewSnapshot {
 	uniquePaths := normalizeUniquePaths(workspacePaths)
-	labels := buildProjectLabels(uniquePaths)
 
-	snap := OverviewSnapshot{
-		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
-		Workspaces:  make([]WorkspaceSummary, 0, len(uniquePaths)),
-		Items:       make([]WorkItemProgress, 0),
+	type activeWorkspace struct {
+		path        string
+		projectPath string
+		isGit       bool
+		gitSync     runner.PrimaryGitSync
 	}
+
+	active := make([]activeWorkspace, 0, len(uniquePaths))
+	projectPathSet := make(map[string]struct{}, len(uniquePaths))
+	projectPaths := make([]string, 0, len(uniquePaths))
 
 	for _, ws := range uniquePaths {
 		if !workflow.HasWorkflowDB(ws) {
 			continue
 		}
-		summary := WorkspaceSummary{
-			Path:  ws,
-			Label: labels[ws],
+		var gitSync runner.PrimaryGitSync
+		isGit := hasGitMarker(ws)
+		projectPath := ws
+		if isGit {
+			gitSync = runner.InspectPrimaryGitSync(ws)
+			if primary := strings.TrimSpace(gitSync.PrimaryWorktree); primary != "" {
+				if abs, err := filepath.Abs(primary); err == nil {
+					projectPath = abs
+				} else {
+					projectPath = filepath.Clean(primary)
+				}
+			}
+		}
+		active = append(active, activeWorkspace{
+			path:        ws,
+			projectPath: projectPath,
+			isGit:       isGit,
+			gitSync:     gitSync,
+		})
+		if _, seen := projectPathSet[projectPath]; !seen {
+			projectPathSet[projectPath] = struct{}{}
+			projectPaths = append(projectPaths, projectPath)
+		}
+	}
+
+	labels := buildProjectLabels(projectPaths)
+	summaryByProject := make(map[string]*WorkspaceSummary, len(projectPaths))
+
+	snap := OverviewSnapshot{
+		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
+		Workspaces:  make([]WorkspaceSummary, 0, len(projectPaths)),
+		Items:       make([]WorkItemProgress, 0),
+	}
+
+	for _, entry := range active {
+		summary := summaryByProject[entry.projectPath]
+		if summary == nil {
+			summary = &WorkspaceSummary{
+				Path:  entry.projectPath,
+				Label: labels[entry.projectPath],
+			}
+			summaryByProject[entry.projectPath] = summary
 		}
 
-		items, err := wf.ListWorkItems(ctx, ws, nil, 100)
+		items, err := wf.ListWorkItems(ctx, entry.path, nil, 100)
 		if err != nil {
-			summary.Error = err.Error()
-			snap.Workspaces = append(snap.Workspaces, summary)
+			if summary.Error == "" {
+				summary.Error = err.Error()
+			} else {
+				summary.Error = summary.Error + "; " + err.Error()
+			}
 			continue
 		}
 
-		summary.WorkItemCount = len(items)
-		snap.Workspaces = append(snap.Workspaces, summary)
-
-		var gitSync runner.PrimaryGitSync
-		isGit := hasGitMarker(ws)
-		if isGit {
-			gitSync = runner.InspectPrimaryGitSync(ws)
-		}
-
 		for _, wi := range items {
-			progress, ok := buildWorkItemProgress(ctx, wf, ws, labels[ws], isGit, gitSync, wi)
+			progress, ok := buildWorkItemProgress(
+				ctx,
+				wf,
+				entry.path,
+				entry.projectPath,
+				labels[entry.projectPath],
+				entry.isGit,
+				entry.gitSync,
+				wi,
+			)
 			if !ok {
 				continue
 			}
+			summary.WorkItemCount++
 			snap.Items = append(snap.Items, progress)
 			incrementCounts(&snap.Counts, progress.State)
 		}
 	}
+
+	for _, projectPath := range projectPaths {
+		if summary := summaryByProject[projectPath]; summary != nil {
+			snap.Workspaces = append(snap.Workspaces, *summary)
+		}
+	}
+	sort.SliceStable(snap.Workspaces, func(i, j int) bool {
+		if snap.Workspaces[i].Label != snap.Workspaces[j].Label {
+			return snap.Workspaces[i].Label < snap.Workspaces[j].Label
+		}
+		return snap.Workspaces[i].Path < snap.Workspaces[j].Path
+	})
 
 	sort.SliceStable(snap.Items, func(i, j int) bool {
 		ri, rj := stateSortRank(snap.Items[i].State), stateSortRank(snap.Items[j].State)
@@ -187,6 +248,7 @@ func buildWorkItemProgress(
 	ctx context.Context,
 	wf *workflow.SQLiteService,
 	ws string,
+	projectPath string,
 	projectLabel string,
 	isGit bool,
 	gitSync runner.PrimaryGitSync,
@@ -252,6 +314,7 @@ func buildWorkItemProgress(
 		ID:             detail.ID,
 		Title:          detail.Title,
 		WorkspacePath:  ws,
+		ProjectPath:    projectPath,
 		ProjectLabel:   projectLabel,
 		IsGitRepo:      isGit,
 		PrimaryBranch:  gitSync.Branch,

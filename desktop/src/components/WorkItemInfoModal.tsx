@@ -262,6 +262,14 @@ export const WorkItemInfoModal = memo(function WorkItemInfoModal({
                 copyValue={item.workspacePath}
                 onCopy={handleCopy}
               />
+              {item.projectPath && item.projectPath !== item.workspacePath ? (
+                <InfoRow
+                  label="所属主仓库"
+                  value={item.projectPath}
+                  copyValue={item.projectPath}
+                  onCopy={handleCopy}
+                />
+              ) : null}
               {item.worktreePath ? (
                 <InfoRow
                   label="Worktree 路径"

@@ -57,6 +57,7 @@ export interface WorkItemProgress {
   id: string
   title: string
   workspacePath: string
+  projectPath: string
   projectLabel: string
   isGitRepo: boolean
   canPush: boolean

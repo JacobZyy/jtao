@@ -594,3 +594,79 @@ func TestBuildWorkItemIntegrationClassifiesConflictAndDirtyPrimary(t *testing.T)
 		t.Fatalf("expected nil integration block when integrated=true, got %+v", got)
 	}
 }
+
+func TestCollectOverviewGroupsLinkedWorktreeUnderPrimaryProject(t *testing.T) {
+	ctx := context.Background()
+	wf := workflow.NewService()
+	defer wf.Close()
+
+	root := t.TempDir()
+	mainRepo := filepath.Join(root, "interest_consign_pc")
+	if err := os.MkdirAll(mainRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v in %s: %v\n%s", args, dir, err, string(out))
+		}
+	}
+	runGitCmd(mainRepo, "init", "-b", "main")
+	runGitCmd(mainRepo, "config", "user.name", "tester")
+	runGitCmd(mainRepo, "config", "user.email", "tester@example.com")
+	if err := os.WriteFile(filepath.Join(mainRepo, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(mainRepo, "add", ".")
+	runGitCmd(mainRepo, "commit", "-m", "init")
+
+	linkedWT := filepath.Join(root, "worktrees", "preparation_package_modal_fixes")
+	if err := os.MkdirAll(filepath.Dir(linkedWT), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(mainRepo, "worktree", "add", "-b", "feat/modal", linkedWT, "HEAD")
+
+	if _, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+		WorkspaceRoot: mainRepo,
+		ID:            "wi-main",
+		Title:         "Main Task",
+		Objective:     "Main",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+		WorkspaceRoot: linkedWT,
+		ID:            "wi-wt",
+		Title:         "Worktree Task",
+		Objective:     "Worktree",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	snap := CollectOverview(ctx, wf, []string{mainRepo, linkedWT})
+	if len(snap.Workspaces) != 1 {
+		t.Fatalf("expected linked worktree to fold into primary project (1 workspace), got %d: %+v", len(snap.Workspaces), snap.Workspaces)
+	}
+	if snap.Workspaces[0].Label != "interest_consign_pc" || snap.Workspaces[0].WorkItemCount != 2 {
+		t.Fatalf("unexpected grouped workspace summary: %+v", snap.Workspaces[0])
+	}
+	if len(snap.Items) != 2 {
+		t.Fatalf("expected 2 items, got %d", len(snap.Items))
+	}
+
+	byID := map[string]WorkItemProgress{}
+	for _, it := range snap.Items {
+		byID[it.ID] = it
+	}
+	if byID["wi-wt"].ProjectLabel != "interest_consign_pc" {
+		t.Fatalf("expected linked worktree item to inherit primary ProjectLabel, got %q", byID["wi-wt"].ProjectLabel)
+	}
+	if byID["wi-wt"].ProjectPath != snap.Workspaces[0].Path {
+		t.Fatalf("expected linked worktree ProjectPath=%q, got %q", snap.Workspaces[0].Path, byID["wi-wt"].ProjectPath)
+	}
+	if byID["wi-wt"].WorkspacePath != linkedWT {
+		t.Fatalf("expected linked worktree WorkspacePath preserved as %q, got %q", linkedWT, byID["wi-wt"].WorkspacePath)
+	}
+}

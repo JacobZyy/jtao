@@ -207,15 +207,22 @@ export function App() {
   const effectiveProject =
     project !== 'all' && workspaces.some(ws => ws.path === project) ? project : 'all'
 
-  const visibleItems = (snapshot?.items ?? []).filter(item => {
-    if (filter !== 'all' && item.state !== filter) {
-      return false
-    }
-    if (effectiveProject !== 'all' && item.workspacePath !== effectiveProject) {
-      return false
-    }
-    return true
-  })
+  const statusFilteredItems = (snapshot?.items ?? []).filter(
+    item => filter === 'all' || item.state === filter
+  )
+
+  const projectCounts = new Map<string, number>()
+  for (const item of statusFilteredItems) {
+    const projectId = item.projectPath || item.workspacePath
+    projectCounts.set(projectId, (projectCounts.get(projectId) ?? 0) + 1)
+  }
+
+  const visibleItems =
+    effectiveProject === 'all'
+      ? statusFilteredItems
+      : statusFilteredItems.filter(
+          item => (item.projectPath || item.workspacePath) === effectiveProject
+        )
 
   const workspaceErrors = workspaces.filter(ws => Boolean(ws.error))
 
@@ -308,7 +315,7 @@ export function App() {
           </form>
         ) : null}
 
-        <section className="flex flex-wrap items-center justify-between gap-2" aria-label="筛选条件">
+        <section className="space-y-2" aria-label="筛选条件">
           <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="按状态筛选">
             {visibleFilterDefs.map(def => {
               const selected = filter === def.key
@@ -334,24 +341,58 @@ export function App() {
           </div>
 
           {workspaces.length > 1 ? (
-            <select
+            <div
+              role="tablist"
               aria-label="按项目筛选"
-              value={effectiveProject}
-              onChange={event => {
-                const next = event.target.value
-                startTransition(() => {
-                  setProject(next)
-                })
-              }}
-              className="select select-sm w-auto min-w-40 bg-base-100"
+              className="tabs tabs-border tabs-sm flex-wrap border-b border-base-300/80"
             >
-              <option value="all">全部项目 ({workspaces.length})</option>
-              {workspaces.map(ws => (
-                <option key={ws.path} value={ws.path}>
-                  {ws.label} ({ws.workItemCount})
-                </option>
-              ))}
-            </select>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={effectiveProject === 'all'}
+                className={`tab gap-1.5 font-mono text-xs ${
+                  effectiveProject === 'all'
+                    ? 'tab-active font-medium text-base-content'
+                    : 'text-base-content/65'
+                }`}
+                onClick={() => {
+                  startTransition(() => {
+                    setProject('all')
+                  })
+                }}
+              >
+                <span>全部项目</span>
+                <span className="tabular-nums opacity-65">{statusFilteredItems.length}</span>
+              </button>
+              {workspaces.map(ws => {
+                const selected = effectiveProject === ws.path
+                const tabCount = projectCounts.get(ws.path) ?? 0
+                return (
+                  <button
+                    key={ws.path}
+                    type="button"
+                    role="tab"
+                    aria-selected={selected}
+                    title={ws.path}
+                    className={`tab gap-1.5 font-mono text-xs ${
+                      selected
+                        ? 'tab-active font-medium text-base-content'
+                        : tabCount === 0
+                          ? 'text-base-content/40'
+                          : 'text-base-content/65'
+                    }`}
+                    onClick={() => {
+                      startTransition(() => {
+                        setProject(ws.path)
+                      })
+                    }}
+                  >
+                    <span>{ws.label}</span>
+                    <span className="tabular-nums opacity-65">{tabCount}</span>
+                  </button>
+                )
+              })}
+            </div>
           ) : null}
         </section>
 
