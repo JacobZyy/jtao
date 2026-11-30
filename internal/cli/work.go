@@ -309,7 +309,7 @@ func newSoloCmd(app *App) *cobra.Command {
 	}
 
 	var wiID, runIDFlag, provider, baseRef string
-	var useWorktree, dryRun, unattended, safeBypass bool
+	var useWorktree, disableWorktree, dryRun, unattended, safeBypass bool
 	var maxIter, timeoutSec, quotaMax, quotaWinMin, cadenceBaseSec, cadenceMaxSec, quietThreshold int
 	runCmd := &cobra.Command{
 		Use:   "run",
@@ -346,15 +346,16 @@ func newSoloCmd(app *App) *cobra.Command {
 				SafeBypass:     safeBypass,
 			}
 			res, err := svc.Run(cmd.Context(), scheduler.SoloRunInput{
-				WorkspaceRoot: app.Workspace,
-				WorkItemID:    wiID,
-				RunID:         runIDFlag,
-				Provider:      provider,
-				UseWorktree:   useWorktree,
-				BaseRef:       baseRef,
-				MaxIterations: maxIter,
-				TurnTimeout:   time.Duration(timeoutSec) * time.Second,
-				Pacing:        pacing,
+				WorkspaceRoot:   app.Workspace,
+				WorkItemID:      wiID,
+				RunID:           runIDFlag,
+				Provider:        provider,
+				UseWorktree:     useWorktree,
+				DisableWorktree: disableWorktree,
+				BaseRef:         baseRef,
+				MaxIterations:   maxIter,
+				TurnTimeout:     time.Duration(timeoutSec) * time.Second,
+				Pacing:          pacing,
 			})
 			if err != nil {
 				return err
@@ -367,8 +368,9 @@ func newSoloCmd(app *App) *cobra.Command {
 	runCmd.Flags().StringVar(&wiID, "work-item", "", "WorkItem ID (defaults to active)")
 	runCmd.Flags().StringVar(&runIDFlag, "run-id", "", "Optional pre-allocated Run ID")
 	runCmd.Flags().StringVar(&provider, "provider", "codex", "codex|claude")
-	runCmd.Flags().BoolVar(&useWorktree, "worktree", false, "Run inside an isolated git worktree")
-	runCmd.Flags().StringVar(&baseRef, "base-ref", "HEAD", "Base git ref for --worktree")
+	runCmd.Flags().BoolVar(&useWorktree, "worktree", false, "Explicitly require an isolated git worktree (enabled automatically in git repos unless --no-worktree)")
+	runCmd.Flags().BoolVar(&disableWorktree, "no-worktree", false, "Run directly in the primary workspace without git worktree isolation")
+	runCmd.Flags().StringVar(&baseRef, "base-ref", "HEAD", "Base git ref for worktree isolation")
 	runCmd.Flags().IntVar(&maxIter, "max-iterations", 20, "Maximum loop iterations")
 	runCmd.Flags().IntVar(&timeoutSec, "timeout-sec", 1800, "Per-turn timeout in seconds")
 	runCmd.Flags().BoolVar(&unattended, "unattended", false, "Enable unattended pacing gate (quota/cadence/quiet/safe-bypass)")

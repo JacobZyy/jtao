@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -18,17 +19,18 @@ const (
 
 // SoloRunInput configures a graph-driven Solo loop run.
 type SoloRunInput struct {
-	WorkspaceRoot  string
-	WorkItemID     string
-	RunID          string // Optional pre-allocated Run ID (auto-generated if empty)
-	Provider       string // codex | claude
-	UseWorktree    bool
-	BaseRef        string
-	MaxIterations  int
-	TurnTimeout    time.Duration
-	Pacing         PacingConfig
-	DryRun         bool
-	RunnerOverride runner.AgentRunner // Optional injection for tests
+	WorkspaceRoot   string
+	WorkItemID      string
+	RunID           string // Optional pre-allocated Run ID (auto-generated if empty)
+	Provider        string // codex | claude
+	UseWorktree     bool   // Explicitly require an isolated git worktree
+	DisableWorktree bool   // Explicitly opt out of automatic worktree isolation in git repos
+	BaseRef         string
+	MaxIterations   int
+	TurnTimeout     time.Duration
+	Pacing          PacingConfig
+	DryRun          bool
+	RunnerOverride  runner.AgentRunner // Optional injection for tests
 }
 
 // SoloReadinessReport describes preflight checks without invoking any model.
@@ -207,8 +209,14 @@ func (s *SoloService) Run(ctx context.Context, in SoloRunInput) (SoloRunResult, 
 		return SoloRunResult{}, fmt.Errorf("create solo run: %w", err)
 	}
 
-	if in.UseWorktree {
-		wt, err := s.Worktree.Prepare(in.WorkspaceRoot, run.ID, in.BaseRef)
+	effectiveWorktree := in.UseWorktree || (!in.DisableWorktree && runner.IsGitRepo(in.WorkspaceRoot))
+	if effectiveWorktree {
+		wt, err := s.Worktree.PrepareWithOptions(ctx, runner.WorktreePrepareOptions{
+			WorkspaceRoot: in.WorkspaceRoot,
+			RunID:         run.ID,
+			BaseRef:       in.BaseRef,
+			Provider:      run.Provider,
+		})
 		if err != nil {
 			run.Status = "failed"
 			run.SummaryText = err.Error()
@@ -242,6 +250,15 @@ func (s *SoloService) Resume(ctx context.Context, workspaceRoot, runID string, m
 		ag, err = runner.ResolveRunner(run.Provider)
 		if err != nil {
 			return SoloRunResult{}, err
+		}
+	}
+
+	if run.Worktree != nil && run.Worktree.Enabled {
+		if strings.TrimSpace(run.Worktree.Path) == "" {
+			return SoloRunResult{}, fmt.Errorf("cannot resume run %s: isolated worktree was already cleaned up", run.ID)
+		}
+		if info, statErr := os.Stat(run.Worktree.Path); statErr != nil || !info.IsDir() {
+			return SoloRunResult{}, fmt.Errorf("cannot resume run %s: preserved worktree missing at %s", run.ID, run.Worktree.Path)
 		}
 	}
 
@@ -676,12 +693,50 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 		finalNote = fmt.Sprintf("reached maxIterations (%d)", run.MaxIterations)
 	}
 
+	persistCtx := context.WithoutCancel(ctx)
 	if run.Worktree != nil && run.Worktree.Enabled {
-		finalWT, _ := s.Worktree.Finalize(workspaceRoot, *run.Worktree, run.Status, true, false)
-		run.Worktree = &finalWT
+		if run.Status == "done" {
+			workTitle := run.WorkItemID
+			if d, err := s.Workflow.GetWorkItem(persistCtx, workspaceRoot, run.WorkItemID); err == nil && d != nil && strings.TrimSpace(d.Title) != "" {
+				workTitle = d.Title
+			}
+			intRes, intErr := runner.IntegrateWorktree(persistCtx, runner.IntegrateWorktreeInput{
+				WorkspaceRoot: workspaceRoot,
+				Worktree:      *run.Worktree,
+				WorkItemID:    run.WorkItemID,
+				Title:         workTitle,
+			})
+			if intErr != nil {
+				run.Worktree.IntegrationError = intErr.Error()
+				finalWT, _ := s.Worktree.Finalize(workspaceRoot, *run.Worktree, "blocked", true, false)
+				run.Worktree = &finalWT
+				run.Status = "blocked"
+				finalNote = fmt.Sprintf("worktree integration error: %v", intErr)
+				_, _ = s.Workflow.SetWorkItemStatus(persistCtx, workspaceRoot, run.WorkItemID, workflow.WorkBlocked, true)
+			} else if intRes.Status == "integrated" || intRes.Status == "noop" {
+				run.Worktree.Integrated = true
+				run.Worktree.IntegratedCommit = intRes.CommitSHA
+				run.Worktree.IntegrationError = ""
+				finalWT, _ := s.Worktree.Finalize(workspaceRoot, *run.Worktree, "done", false, true)
+				run.Worktree = &finalWT
+				_, _ = s.Workflow.SetWorkItemStatus(persistCtx, workspaceRoot, run.WorkItemID, workflow.WorkDone, false)
+				if intRes.Status == "integrated" {
+					finalNote = fmt.Sprintf("%s; %s", strings.TrimSpace(finalNote), intRes.Reason)
+				}
+			} else {
+				run.Worktree.IntegrationError = intRes.Reason
+				finalWT, _ := s.Worktree.Finalize(workspaceRoot, *run.Worktree, "blocked", true, false)
+				run.Worktree = &finalWT
+				run.Status = "blocked"
+				finalNote = intRes.Reason
+				_, _ = s.Workflow.SetWorkItemStatus(persistCtx, workspaceRoot, run.WorkItemID, workflow.WorkBlocked, true)
+			}
+		} else {
+			finalWT, _ := s.Worktree.Finalize(workspaceRoot, *run.Worktree, run.Status, true, false)
+			run.Worktree = &finalWT
+		}
 	}
 
-	persistCtx := context.WithoutCancel(ctx)
 	run.SummaryText = finalNote
 	run.UpdatedAt = s.now().UTC().Format(time.RFC3339Nano)
 	_ = updateRun(persistCtx, db, run)

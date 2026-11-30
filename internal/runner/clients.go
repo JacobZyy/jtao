@@ -259,6 +259,11 @@ func (CodexRunner) RunTurn(ctx context.Context, in RunTurnInput) (RunTurnResult,
 	}()
 
 	args := []string{"exec", "--skip-git-repo-check", "--sandbox", "workspace-write"}
+	if IsLinkedWorktree(cwd) {
+		if commonDir, err := ResolveGitCommonDir(cwd); err == nil && commonDir != "" {
+			args = append(args, "--add-dir", commonDir)
+		}
+	}
 	lastMsgPath := ""
 
 	if len(in.OutputSchema) > 0 {

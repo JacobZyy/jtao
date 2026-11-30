@@ -610,8 +610,8 @@ type soloStartArgs struct {
 	WorkspaceRoot  string `json:"workspace_root,omitempty" jsonschema:"Absolute path to project workspace"`
 	WorkItemID     string `json:"work_item_id,omitempty" jsonschema:"WorkItem ID (defaults to active WorkItem)"`
 	Provider       string `json:"provider,omitempty" jsonschema:"Agent CLI provider: codex (default) | claude"`
-	UseWorktree    bool   `json:"use_worktree,omitempty" jsonschema:"Run inside an isolated git worktree"`
-	BaseRef        string `json:"base_ref,omitempty" jsonschema:"Base git ref when use_worktree is true (default: HEAD)"`
+	UseWorktree    *bool  `json:"use_worktree,omitempty" jsonschema:"Run inside an isolated git worktree (default: auto-enabled in git repos; pass false to edit primary workspace directly)"`
+	BaseRef        string `json:"base_ref,omitempty" jsonschema:"Base git ref for worktree isolation (default: HEAD)"`
 	MaxIterations  int    `json:"max_iterations,omitempty" jsonschema:"Maximum Solo iterations (default: 20)"`
 	TimeoutSec     int    `json:"timeout_sec,omitempty" jsonschema:"Per-turn timeout in seconds (default: 1800)"`
 	Unattended     bool   `json:"unattended,omitempty" jsonschema:"Enable unattended pacing gate (quota/cadence/quiet/safe-bypass)"`
@@ -674,12 +674,22 @@ func registerSchedulerTools(srv *mcp.Server, cfg Config) {
 		if err != nil {
 			return nil, scheduler.BackgroundStartResult{}, err
 		}
+		useWT := false
+		disableWT := false
+		if in.UseWorktree != nil {
+			if *in.UseWorktree {
+				useWT = true
+			} else {
+				disableWT = true
+			}
+		}
 		res, err := scheduler.StartBackgroundSolo(ctx, cfg.Workflow, scheduler.BackgroundSoloInput{
-			WorkspaceRoot:  ws,
-			WorkItemID:     in.WorkItemID,
-			Provider:       in.Provider,
-			UseWorktree:    in.UseWorktree,
-			BaseRef:        in.BaseRef,
+			WorkspaceRoot:   ws,
+			WorkItemID:      in.WorkItemID,
+			Provider:        in.Provider,
+			UseWorktree:     useWT,
+			DisableWorktree: disableWT,
+			BaseRef:         in.BaseRef,
 			MaxIterations:  in.MaxIterations,
 			TimeoutSec:     in.TimeoutSec,
 			Unattended:     in.Unattended,

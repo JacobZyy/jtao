@@ -22,11 +22,12 @@ const (
 
 // BackgroundSoloInput configures an asynchronous detached Solo loop launch.
 type BackgroundSoloInput struct {
-	WorkspaceRoot  string
-	WorkItemID     string
-	Provider       string
-	UseWorktree    bool
-	BaseRef        string
+	WorkspaceRoot   string
+	WorkItemID      string
+	Provider        string
+	UseWorktree     bool
+	DisableWorktree bool
+	BaseRef         string
 	MaxIterations  int
 	TimeoutSec     int
 	Unattended     bool
@@ -114,9 +115,12 @@ func StartBackgroundSolo(ctx context.Context, wf *workflow.SQLiteService, in Bac
 	}
 	if in.UseWorktree {
 		args = append(args, "--worktree")
-		if strings.TrimSpace(in.BaseRef) != "" {
-			args = append(args, "--base-ref", strings.TrimSpace(in.BaseRef))
-		}
+	}
+	if in.DisableWorktree {
+		args = append(args, "--no-worktree")
+	}
+	if strings.TrimSpace(in.BaseRef) != "" {
+		args = append(args, "--base-ref", strings.TrimSpace(in.BaseRef))
 	}
 	if in.MaxIterations > 0 {
 		args = append(args, "--max-iterations", strconv.Itoa(in.MaxIterations))
