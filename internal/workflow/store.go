@@ -119,17 +119,37 @@ func (s *SQLiteService) openDB(ctx context.Context, workspaceRoot string) (*sql.
 		_ = db.Close()
 		return nil, "", fmt.Errorf("migrate execution_receipts schema: %w", err)
 	}
+	if err := ensureWorkItemsDependsOnColumn(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, "", fmt.Errorf("migrate work_items schema: %w", err)
+	}
+	if err := ensureWorkItemsArchivedAtColumn(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, "", fmt.Errorf("migrate work_items archived_at: %w", err)
+	}
 
 	s.dbs[dbPath] = db
 	return db, wfDir, nil
 }
 
+func ensureWorkItemsDependsOnColumn(ctx context.Context, db *sql.DB) error {
+	return ensureTableColumn(ctx, db, "work_items", "depends_on_json", "TEXT NOT NULL DEFAULT '[]'")
+}
+
+func ensureWorkItemsArchivedAtColumn(ctx context.Context, db *sql.DB) error {
+	return ensureTableColumn(ctx, db, "work_items", "archived_at", "TEXT NOT NULL DEFAULT ''")
+}
+
 func ensureReceiptExecErrorColumn(ctx context.Context, db *sql.DB) error {
-	rows, err := db.QueryContext(ctx, `PRAGMA table_info(execution_receipts)`)
+	return ensureTableColumn(ctx, db, "execution_receipts", "exec_error", "TEXT NOT NULL DEFAULT ''")
+}
+
+func ensureTableColumn(ctx context.Context, db *sql.DB, tableName, colName, colDef string) error {
+	rows, err := db.QueryContext(ctx, fmt.Sprintf(`PRAGMA table_info(%s)`, tableName))
 	if err != nil {
 		return err
 	}
-	hasExecError := false
+	found := false
 	for rows.Next() {
 		var cid int
 		var name, colType string
@@ -139,8 +159,8 @@ func ensureReceiptExecErrorColumn(ctx context.Context, db *sql.DB) error {
 			_ = rows.Close()
 			return err
 		}
-		if name == "exec_error" {
-			hasExecError = true
+		if name == colName {
+			found = true
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -148,10 +168,10 @@ func ensureReceiptExecErrorColumn(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	_ = rows.Close()
-	if hasExecError {
+	if found {
 		return nil
 	}
-	_, err = db.ExecContext(ctx, `ALTER TABLE execution_receipts ADD COLUMN exec_error TEXT NOT NULL DEFAULT ''`)
+	_, err = db.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, tableName, colName, colDef))
 	return err
 }
 
@@ -200,6 +220,8 @@ CREATE TABLE IF NOT EXISTS work_items (
   origin_client       TEXT NOT NULL DEFAULT 'unknown',
   origin_session_id   TEXT NOT NULL DEFAULT '',
   plan_md_path        TEXT NOT NULL DEFAULT '',
+  depends_on_json     TEXT NOT NULL DEFAULT '[]',
+  archived_at         TEXT NOT NULL DEFAULT '',
   metadata_json       TEXT NOT NULL DEFAULT '{}',
   created_at          TEXT NOT NULL,
   updated_at          TEXT NOT NULL

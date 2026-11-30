@@ -22,7 +22,8 @@ func newWorkCmd(app *App) *cobra.Command {
 	}
 
 	// jtao work create
-	var id, title, objective, blueprint, graphFile string
+	var id, title, objective, blueprint, graphFile, originClient, originSessionID string
+	var dependsOnFlags []string
 	var setActive, exportMD bool
 	createCmd := &cobra.Command{
 		Use:   "create",
@@ -30,31 +31,44 @@ func newWorkCmd(app *App) *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			var nodes []workflow.TaskNode
 			var edges []workflow.TaskEdge
+			var dependsOn []workflow.WorkItemDependency
 			if strings.TrimSpace(graphFile) != "" {
 				raw, err := os.ReadFile(graphFile)
 				if err != nil {
 					return err
 				}
 				var parsed struct {
-					Nodes []workflow.TaskNode `json:"nodes"`
-					Edges []workflow.TaskEdge `json:"edges"`
+					Nodes     []workflow.TaskNode           `json:"nodes"`
+					Edges     []workflow.TaskEdge           `json:"edges"`
+					DependsOn []workflow.WorkItemDependency `json:"dependsOn"`
 				}
 				if err := json.Unmarshal(raw, &parsed); err != nil {
 					return fmt.Errorf("parse graph file: %w", err)
 				}
 				nodes = parsed.Nodes
 				edges = parsed.Edges
+				dependsOn = append(dependsOn, parsed.DependsOn...)
+			}
+			for _, rawDep := range dependsOnFlags {
+				trimmed := strings.TrimSpace(rawDep)
+				if trimmed == "" {
+					continue
+				}
+				dependsOn = append(dependsOn, workflow.WorkItemDependency{WorkItemID: trimmed})
 			}
 			detail, err := app.Workflow.CreateWorkItem(cmd.Context(), workflow.CreateWorkItemInput{
-				WorkspaceRoot:  app.Workspace,
-				ID:             id,
-				Title:          title,
-				Objective:      objective,
-				Blueprint:      blueprint,
-				Nodes:          nodes,
-				Edges:          edges,
-				SetActive:      setActive,
-				ExportMarkdown: exportMD,
+				WorkspaceRoot:   app.Workspace,
+				ID:              id,
+				Title:           title,
+				Objective:       objective,
+				Blueprint:       blueprint,
+				OriginClient:    originClient,
+				OriginSessionID: originSessionID,
+				DependsOn:       dependsOn,
+				Nodes:           nodes,
+				Edges:           edges,
+				SetActive:       setActive,
+				ExportMarkdown:  exportMD,
 			})
 			if err != nil {
 				return err
@@ -68,7 +82,10 @@ func newWorkCmd(app *App) *cobra.Command {
 	createCmd.Flags().StringVar(&title, "title", "", "WorkItem title")
 	createCmd.Flags().StringVar(&objective, "objective", "", "WorkItem objective")
 	createCmd.Flags().StringVar(&blueprint, "blueprint", "single", "single|feature|bugfix|refactor|security")
-	createCmd.Flags().StringVar(&graphFile, "graph", "", "Path to JSON file with {nodes, edges}")
+	createCmd.Flags().StringVar(&graphFile, "graph", "", "Path to JSON file with {nodes, edges, dependsOn}")
+	createCmd.Flags().StringVar(&originClient, "origin-client", "", "Origin client name (e.g. antigravity|codex|cli)")
+	createCmd.Flags().StringVar(&originSessionID, "origin-session-id", "", "Origin conversation/session ID")
+	createCmd.Flags().StringSliceVar(&dependsOnFlags, "depends-on", nil, "Upstream WorkItem IDs in this workspace")
 	createCmd.Flags().BoolVar(&setActive, "active", true, "Set as workspace active WorkItem")
 	createCmd.Flags().BoolVar(&exportMD, "export-md", true, "Project .jtao/workflow/plans/<date>-<id>.md")
 
@@ -309,7 +326,7 @@ func newSoloCmd(app *App) *cobra.Command {
 	}
 
 	var wiID, runIDFlag, provider, baseRef string
-	var useWorktree, disableWorktree, dryRun, unattended, safeBypass bool
+	var useWorktree, disableWorktree, ignoreDeps, dryRun, unattended, safeBypass bool
 	var maxIter, timeoutSec, quotaMax, quotaWinMin, cadenceBaseSec, cadenceMaxSec, quietThreshold int
 	runCmd := &cobra.Command{
 		Use:   "run",
@@ -346,16 +363,17 @@ func newSoloCmd(app *App) *cobra.Command {
 				SafeBypass:     safeBypass,
 			}
 			res, err := svc.Run(cmd.Context(), scheduler.SoloRunInput{
-				WorkspaceRoot:   app.Workspace,
-				WorkItemID:      wiID,
-				RunID:           runIDFlag,
-				Provider:        provider,
-				UseWorktree:     useWorktree,
-				DisableWorktree: disableWorktree,
-				BaseRef:         baseRef,
-				MaxIterations:   maxIter,
-				TurnTimeout:     time.Duration(timeoutSec) * time.Second,
-				Pacing:          pacing,
+				WorkspaceRoot:      app.Workspace,
+				WorkItemID:         wiID,
+				RunID:              runIDFlag,
+				Provider:           provider,
+				UseWorktree:        useWorktree,
+				DisableWorktree:    disableWorktree,
+				IgnoreDependencies: ignoreDeps,
+				BaseRef:            baseRef,
+				MaxIterations:      maxIter,
+				TurnTimeout:        time.Duration(timeoutSec) * time.Second,
+				Pacing:             pacing,
 			})
 			if err != nil {
 				return err
@@ -370,6 +388,7 @@ func newSoloCmd(app *App) *cobra.Command {
 	runCmd.Flags().StringVar(&provider, "provider", "codex", "codex|claude")
 	runCmd.Flags().BoolVar(&useWorktree, "worktree", false, "Explicitly require an isolated git worktree (enabled automatically in git repos unless --no-worktree)")
 	runCmd.Flags().BoolVar(&disableWorktree, "no-worktree", false, "Run directly in the primary workspace without git worktree isolation")
+	runCmd.Flags().BoolVar(&ignoreDeps, "ignore-dependencies", false, "Bypass upstream WorkItem dependency wait and start immediately")
 	runCmd.Flags().StringVar(&baseRef, "base-ref", "HEAD", "Base git ref for worktree isolation")
 	runCmd.Flags().IntVar(&maxIter, "max-iterations", 20, "Maximum loop iterations")
 	runCmd.Flags().IntVar(&timeoutSec, "timeout-sec", 1800, "Per-turn timeout in seconds")
@@ -384,13 +403,19 @@ func newSoloCmd(app *App) *cobra.Command {
 
 	var resumeRunID string
 	var resumeMax int
-	var resumeUnattended bool
+	var resumeUnattended, resumeIgnoreDeps bool
 	resumeCmd := &cobra.Command{
 		Use:   "resume",
 		Short: "Resume a stopped or crashed Solo run",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			pacing := scheduler.PacingConfig{Enabled: resumeUnattended, SafeBypass: resumeUnattended}
-			res, err := app.newSoloService().Resume(cmd.Context(), app.Workspace, resumeRunID, resumeMax, 0, pacing, nil)
+			res, err := app.newSoloService().ResumeWithOptions(cmd.Context(), scheduler.SoloResumeInput{
+				WorkspaceRoot:      app.Workspace,
+				RunID:              resumeRunID,
+				MaxIterations:      resumeMax,
+				Pacing:             pacing,
+				IgnoreDependencies: resumeIgnoreDeps,
+			})
 			if err != nil {
 				return err
 			}
@@ -402,6 +427,7 @@ func newSoloCmd(app *App) *cobra.Command {
 	resumeCmd.Flags().StringVar(&resumeRunID, "run", "", "Run ID to resume")
 	resumeCmd.Flags().IntVar(&resumeMax, "max-iterations", 0, "Optional updated max iterations")
 	resumeCmd.Flags().BoolVar(&resumeUnattended, "unattended", false, "Resume with unattended pacing gate enabled")
+	resumeCmd.Flags().BoolVar(&resumeIgnoreDeps, "ignore-dependencies", false, "Bypass upstream WorkItem dependency wait and start immediately")
 	_ = resumeCmd.MarkFlagRequired("run")
 
 	var stopRunID, stopReason string

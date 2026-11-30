@@ -19,18 +19,32 @@ const (
 
 // SoloRunInput configures a graph-driven Solo loop run.
 type SoloRunInput struct {
-	WorkspaceRoot   string
-	WorkItemID      string
-	RunID           string // Optional pre-allocated Run ID (auto-generated if empty)
-	Provider        string // codex | claude
-	UseWorktree     bool   // Explicitly require an isolated git worktree
-	DisableWorktree bool   // Explicitly opt out of automatic worktree isolation in git repos
-	BaseRef         string
-	MaxIterations   int
-	TurnTimeout     time.Duration
-	Pacing          PacingConfig
-	DryRun          bool
-	RunnerOverride  runner.AgentRunner // Optional injection for tests
+	WorkspaceRoot      string
+	WorkItemID         string
+	RunID              string // Optional pre-allocated Run ID (auto-generated if empty)
+	Provider           string // codex | claude
+	UseWorktree        bool   // Explicitly require an isolated git worktree
+	DisableWorktree    bool   // Explicitly opt out of automatic worktree isolation in git repos
+	IgnoreDependencies bool   // Bypass upstream WorkItem dependency waiting
+	BaseRef            string
+	MaxIterations      int
+	TurnTimeout        time.Duration
+	Pacing             PacingConfig
+	DryRun             bool
+	RunnerOverride     runner.AgentRunner // Optional injection for tests
+}
+
+// SoloResumeInput configures resuming an existing Solo run.
+type SoloResumeInput struct {
+	WorkspaceRoot      string
+	RunID              string
+	MaxIterations      int
+	TurnTimeout        time.Duration
+	Pacing             PacingConfig
+	IgnoreDependencies bool
+	UseWorktree        bool
+	DisableWorktree    bool
+	RunnerOverride     runner.AgentRunner
 }
 
 // SoloReadinessReport describes preflight checks without invoking any model.
@@ -80,10 +94,14 @@ var soloTurnOutputSchema = []byte(`{
     "selfReport": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["progressMade", "blockedReason", "summary"],
+      "required": ["progressMade", "blockedReason", "blockerKind", "summary"],
       "properties": {
         "progressMade": { "type": "boolean" },
         "blockedReason": { "type": "string" },
+        "blockerKind": {
+          "type": "string",
+          "enum": ["none", "retryable", "permission", "environment", "needs-input"]
+        },
         "summary": { "type": "string" }
       }
     }
@@ -190,13 +208,23 @@ func (s *SoloService) Run(ctx context.Context, in SoloRunInput) (SoloRunResult, 
 		runID = newRunID("run:solo")
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
+	initialStatus := "running"
+	initialSummary := ""
+	if !in.IgnoreDependencies && len(detail.DependsOn) > 0 {
+		eval := EvaluateWorkItemDependencies(ctx, s.Workflow, in.WorkspaceRoot, detail.DependsOn)
+		if !eval.AllSatisfied && !eval.Failed {
+			initialStatus = "waiting"
+			initialSummary = eval.WaitNote
+		}
+	}
 	run := RunRecord{
 		ID:            runID,
 		WorkItemID:    detail.ID,
 		Mode:          "solo",
 		Provider:      provider,
-		Status:        "running",
+		Status:        initialStatus,
 		MaxIterations: maxIter,
+		SummaryText:   initialSummary,
 		CreatedAt:     now,
 		UpdatedAt:     now,
 	}
@@ -210,42 +238,41 @@ func (s *SoloService) Run(ctx context.Context, in SoloRunInput) (SoloRunResult, 
 	}
 
 	effectiveWorktree := in.UseWorktree || (!in.DisableWorktree && runner.IsGitRepo(in.WorkspaceRoot))
-	if effectiveWorktree {
-		wt, err := s.Worktree.PrepareWithOptions(ctx, runner.WorktreePrepareOptions{
-			WorkspaceRoot: in.WorkspaceRoot,
-			RunID:         run.ID,
-			BaseRef:       in.BaseRef,
-			Provider:      run.Provider,
-		})
-		if err != nil {
-			run.Status = "failed"
-			run.SummaryText = err.Error()
-			run.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
-			_ = updateRun(ctx, db, run)
-			return SoloRunResult{Run: run, WorkItem: detail.WorkItem}, err
-		}
-		run.Worktree = &wt
-		_ = updateRun(ctx, db, run)
-	}
-
-	return s.executeLoop(ctx, in.WorkspaceRoot, run, ag, in.TurnTimeout, in.Pacing)
+	return s.executeLoop(ctx, in.WorkspaceRoot, run, ag, in.TurnTimeout, in.Pacing, soloLoopOptions{
+		IgnoreDependencies: in.IgnoreDependencies,
+		PrepareWorktree:    effectiveWorktree,
+		BaseRef:            in.BaseRef,
+	})
 }
 
 // Resume clears stop flags, reconciles crashed turns, and continues an existing Solo run.
 func (s *SoloService) Resume(ctx context.Context, workspaceRoot, runID string, maxIterations int, turnTimeout time.Duration, pacing PacingConfig, runnerOverride runner.AgentRunner) (SoloRunResult, error) {
+	return s.ResumeWithOptions(ctx, SoloResumeInput{
+		WorkspaceRoot:  workspaceRoot,
+		RunID:          runID,
+		MaxIterations:  maxIterations,
+		TurnTimeout:    turnTimeout,
+		Pacing:         pacing,
+		RunnerOverride: runnerOverride,
+	})
+}
+
+// ResumeWithOptions clears stop flags, reconciles crashed turns, and continues an existing Solo run.
+func (s *SoloService) ResumeWithOptions(ctx context.Context, in SoloResumeInput) (SoloRunResult, error) {
+	workspaceRoot := in.WorkspaceRoot
 	db, err := s.Workflow.DB(ctx, workspaceRoot)
 	if err != nil {
 		return SoloRunResult{}, err
 	}
-	run, err := loadRun(ctx, db, runID)
+	run, err := loadRun(ctx, db, in.RunID)
 	if err != nil {
 		return SoloRunResult{}, err
 	}
 	if run == nil {
-		return SoloRunResult{}, fmt.Errorf("run not found: %s", runID)
+		return SoloRunResult{}, fmt.Errorf("run not found: %s", in.RunID)
 	}
 
-	ag := runnerOverride
+	ag := in.RunnerOverride
 	if ag == nil {
 		ag, err = runner.ResolveRunner(run.Provider)
 		if err != nil {
@@ -287,15 +314,19 @@ func (s *SoloService) Resume(ctx context.Context, workspaceRoot, runID string, m
 	run.Status = "running"
 	run.Backoff.ConsecutiveFailures = 0
 	run.Backoff.LastFailureClass = ""
-	if maxIterations > 0 && maxIterations > run.CurrentIteration {
-		run.MaxIterations = maxIterations
+	if in.MaxIterations > 0 && in.MaxIterations > run.CurrentIteration {
+		run.MaxIterations = in.MaxIterations
 	}
 	run.UpdatedAt = now
 	if err := updateRun(ctx, db, *run); err != nil {
 		return SoloRunResult{}, err
 	}
 
-	return s.executeLoop(ctx, workspaceRoot, *run, ag, turnTimeout, pacing)
+	prepareWT := run.Worktree == nil && (in.UseWorktree || (!in.DisableWorktree && runner.IsGitRepo(workspaceRoot)))
+	return s.executeLoop(ctx, workspaceRoot, *run, ag, in.TurnTimeout, in.Pacing, soloLoopOptions{
+		IgnoreDependencies: in.IgnoreDependencies,
+		PrepareWorktree:    prepareWT,
+	})
 }
 
 // Stop flags a running Solo run to halt cleanly at the next boundary.
@@ -335,7 +366,13 @@ func (s *SoloService) Status(ctx context.Context, workspaceRoot, runID, workItem
 	return nil, fmt.Errorf("either runId or workItemId is required")
 }
 
-func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run RunRecord, ag runner.AgentRunner, turnTimeout time.Duration, pacing PacingConfig) (SoloRunResult, error) {
+type soloLoopOptions struct {
+	IgnoreDependencies bool
+	PrepareWorktree    bool
+	BaseRef            string
+}
+
+func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run RunRecord, ag runner.AgentRunner, turnTimeout time.Duration, pacing PacingConfig, opts soloLoopOptions) (SoloRunResult, error) {
 	db, err := s.Workflow.DB(ctx, workspaceRoot)
 	if err != nil {
 		return SoloRunResult{}, err
@@ -346,6 +383,49 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 		return SoloRunResult{Run: run}, err
 	}
 	defer lease.Release()
+
+	// Wait for upstream WorkItem dependencies BEFORE preparing worktree so this run
+	// always branches from the latest primary HEAD after upstream integration completes.
+	if !opts.IgnoreDependencies {
+		if detail, err := s.Workflow.GetWorkItem(ctx, workspaceRoot, run.WorkItemID); err == nil && detail != nil && len(detail.DependsOn) > 0 {
+			proceed, waitNote := waitForWorkItemDependencies(ctx, s.Workflow, db, &run, workspaceRoot, detail.DependsOn, s.SleepFunc, s.now)
+			if !proceed {
+				persistCtx := context.WithoutCancel(ctx)
+				run.SummaryText = waitNote
+				run.UpdatedAt = s.now().UTC().Format(time.RFC3339Nano)
+				_ = updateRun(persistCtx, db, run)
+				return SoloRunResult{
+					Run:       run,
+					WorkItem:  detail.WorkItem,
+					FinalNote: waitNote,
+				}, nil
+			}
+		}
+	}
+
+	if opts.PrepareWorktree && (run.Worktree == nil || !run.Worktree.Enabled) {
+		wt, wtErr := s.Worktree.PrepareWithOptions(ctx, runner.WorktreePrepareOptions{
+			WorkspaceRoot: workspaceRoot,
+			RunID:         run.ID,
+			BaseRef:       opts.BaseRef,
+			Provider:      run.Provider,
+		})
+		if wtErr != nil {
+			persistCtx := context.WithoutCancel(ctx)
+			run.Status = "failed"
+			run.SummaryText = wtErr.Error()
+			run.UpdatedAt = s.now().UTC().Format(time.RFC3339Nano)
+			_ = updateRun(persistCtx, db, run)
+			var wi workflow.WorkItem
+			if d, _ := s.Workflow.GetWorkItem(persistCtx, workspaceRoot, run.WorkItemID); d != nil {
+				wi = d.WorkItem
+			}
+			return SoloRunResult{Run: run, WorkItem: wi, FinalNote: wtErr.Error()}, wtErr
+		}
+		run.Worktree = &wt
+		run.UpdatedAt = s.now().UTC().Format(time.RFC3339Nano)
+		_ = updateRun(ctx, db, run)
+	}
 
 	sessionID := ""
 	if s.Memory != nil {
@@ -549,8 +629,15 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 				findings = append(findings, note)
 			}
 			var blockers []string
+			var nextSteps []string
 			handoffStatus := submitStatus
 			handoffSummary := summary
+			if reason := strings.TrimSpace(selfReport.BlockedReason); reason != "" {
+				blockers = append(blockers, reason)
+			}
+			if nextAct, ok := turnRes.ParsedJSON["nextAction"].(string); ok && strings.TrimSpace(nextAct) != "" {
+				nextSteps = append(nextSteps, strings.TrimSpace(nextAct))
+			}
 			if verifyExecErr != "" {
 				envReason := "verification environment error: " + verifyExecErr
 				handoffStatus = "blocked"
@@ -562,6 +649,7 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 				Summary:      handoffSummary,
 				Findings:     findings,
 				Blockers:     blockers,
+				NextSteps:    nextSteps,
 				EvidenceRefs: sanitized.Refs,
 			}
 			adv, advErr := s.Workflow.SubmitNodeResult(ctx, workflow.SubmitNodeResultInput{
@@ -588,8 +676,14 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 					finalNote = adv.Reason
 				case workflow.DecisionRetry:
 					outcome = OutcomeBlocked
-					shouldStop = false
-					summary = adv.Reason
+					if isNonRetryableBlockerKind(selfReport.BlockerKind) {
+						shouldStop = true
+						finalNote = summary
+						_, _ = s.Workflow.SetWorkItemStatus(context.WithoutCancel(ctx), workspaceRoot, run.WorkItemID, workflow.WorkBlocked, true)
+					} else {
+						shouldStop = false
+						summary = adv.Reason
+					}
 				case workflow.DecisionHumanGate:
 					outcome = OutcomeHumanGate
 					shouldStop = true
@@ -696,16 +790,7 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 	persistCtx := context.WithoutCancel(ctx)
 	if run.Worktree != nil && run.Worktree.Enabled {
 		if run.Status == "done" {
-			workTitle := run.WorkItemID
-			if d, err := s.Workflow.GetWorkItem(persistCtx, workspaceRoot, run.WorkItemID); err == nil && d != nil && strings.TrimSpace(d.Title) != "" {
-				workTitle = d.Title
-			}
-			intRes, intErr := runner.IntegrateWorktree(persistCtx, runner.IntegrateWorktreeInput{
-				WorkspaceRoot: workspaceRoot,
-				Worktree:      *run.Worktree,
-				WorkItemID:    run.WorkItemID,
-				Title:         workTitle,
-			})
+			intRes, intErr := s.integrateWorktreeWithAutoResolve(ctx, workspaceRoot, &run, ag, receiptExec, sessionID, turnTimeout)
 			if intErr != nil {
 				run.Worktree.IntegrationError = intErr.Error()
 				finalWT, _ := s.Worktree.Finalize(workspaceRoot, *run.Worktree, "blocked", true, false)
@@ -823,6 +908,7 @@ func buildSoloTurnPrompt(node workflow.TaskNode, iteration int, recalled string,
 		b.WriteString("\n" + recalled + "\n")
 	}
 	b.WriteString("\nReturn a single JSON object matching the required turn schema with `outcome`, `summary`, and `selfReport.progressMade`.\n")
+	b.WriteString("If blocked by sandbox/permission boundaries, missing external environment/dependencies, or a decision requiring the user, set `selfReport.blockerKind` to `permission`, `environment`, or `needs-input` and put the exact root cause in `selfReport.blockedReason` so the scheduler pauses cleanly instead of blindly retrying.\n")
 	b.WriteString(evidenceRefsPromptRule + "\n")
 	return b.String()
 }
@@ -866,13 +952,46 @@ func interpretTurnResult(res runner.RunTurnResult, runErr error) (Outcome, strin
 		report.Declared = true
 		report.ProgressMade, _ = sr["progressMade"].(bool)
 		report.BlockedReason, _ = sr["blockedReason"].(string)
+		report.BlockerKind, _ = sr["blockerKind"].(string)
 		report.Summary, _ = sr["summary"].(string)
+	}
+
+	failureClass := ""
+	kind := strings.ToLower(strings.TrimSpace(report.BlockerKind))
+	nonRetryable := false
+	if outcome == OutcomeBlocked {
+		switch kind {
+		case "permission":
+			failureClass = "permission-blocked"
+			nonRetryable = true
+		case "environment":
+			failureClass = "environment-error"
+			nonRetryable = true
+		case "needs-input":
+			outcome = OutcomeHumanGate
+			failureClass = "safety-gate"
+			nonRetryable = true
+		}
+	}
+	if (outcome == OutcomeBlocked || outcome == OutcomeHumanGate) && strings.TrimSpace(report.BlockedReason) != "" {
+		if !strings.Contains(summary, strings.TrimSpace(report.BlockedReason)) {
+			summary = strings.TrimSpace(report.BlockedReason)
+		}
 	}
 
 	refs := stringSliceField(res.ParsedJSON, "evidenceRefs")
 
-	shouldStop := TurnConsequences[outcome].StopByDefault
-	return outcome, "", summary, report, refs, shouldStop
+	shouldStop := TurnConsequences[outcome].StopByDefault || nonRetryable
+	return outcome, failureClass, summary, report, refs, shouldStop
+}
+
+func isNonRetryableBlockerKind(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "permission", "environment", "needs-input":
+		return true
+	default:
+		return false
+	}
 }
 
 func mapOutcomeToSubmitStatus(outcome Outcome) string {

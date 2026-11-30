@@ -147,21 +147,31 @@ type TaskEdge struct {
 	ToNodeID   string `json:"toNodeId"`
 }
 
+// WorkItemDependency declares an upstream WorkItem that must reach Require ("done" or "pushed")
+// before this WorkItem starts execution.
+type WorkItemDependency struct {
+	WorkspaceRoot string `json:"workspaceRoot,omitempty"`
+	WorkItemID    string `json:"workItemId"`
+	Require       string `json:"require,omitempty"` // "done" (default) | "pushed"
+}
+
 // WorkItem is the unified top-level plan and delivery ledger.
 type WorkItem struct {
-	ID                string         `json:"id"`
-	Title             string         `json:"title"`
-	Objective         string         `json:"objective"`
-	Route             string         `json:"route"`
-	Blueprint         string         `json:"blueprint"`
-	Status            WorkItemStatus `json:"status"`
-	IsActive          bool           `json:"isActive"`
-	BaselineReceiptID string         `json:"baselineReceiptId,omitempty"`
-	OriginClient      string         `json:"originClient"`
-	OriginSessionID   string         `json:"originSessionId,omitempty"`
-	PlanMDPath        string         `json:"planMdPath,omitempty"`
-	CreatedAt         string         `json:"createdAt"`
-	UpdatedAt         string         `json:"updatedAt"`
+	ID                string               `json:"id"`
+	Title             string               `json:"title"`
+	Objective         string               `json:"objective"`
+	Route             string               `json:"route"`
+	Blueprint         string               `json:"blueprint"`
+	Status            WorkItemStatus       `json:"status"`
+	IsActive          bool                 `json:"isActive"`
+	BaselineReceiptID string               `json:"baselineReceiptId,omitempty"`
+	OriginClient      string               `json:"originClient"`
+	OriginSessionID   string               `json:"originSessionId,omitempty"`
+	PlanMDPath        string               `json:"planMdPath,omitempty"`
+	DependsOn         []WorkItemDependency `json:"dependsOn,omitempty"`
+	ArchivedAt        string               `json:"archivedAt,omitempty"`
+	CreatedAt         string               `json:"createdAt"`
+	UpdatedAt         string               `json:"updatedAt"`
 }
 
 // WorkItemDetail bundles a WorkItem with its full DAG.
@@ -183,6 +193,7 @@ type CreateWorkItemInput struct {
 	BaselineSpec      *VerifyCommandSpec
 	OriginClient      string
 	OriginSessionID   string
+	DependsOn         []WorkItemDependency
 	Nodes             []TaskNode
 	Edges             []TaskEdge
 	SetActive         bool

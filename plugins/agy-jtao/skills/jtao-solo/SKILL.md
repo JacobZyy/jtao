@@ -12,14 +12,15 @@ Always pass the current repository's absolute path as `workspace_root` on every 
 
 ## Routing User Intent
 
-1. **Check progress / logs**: call `scheduler_status` (optionally with `run_id` or `work_item_id`). Report current status, worker liveness (`liveProcess`), iteration progress, WorkItem node states, and relevant `logTail` excerpt if blocked or failed.
+1. **Check progress / logs**: call `scheduler_status` (optionally with `run_id` or `work_item_id`; `workspace_root` can be omitted when `work_item_id` is provided). Report current status, worker liveness (`liveProcess`), iteration progress, WorkItem node states, and relevant `logTail` excerpt if blocked or failed.
 2. **Stop a running Solo loop**: call `scheduler_stop` (pass `immediate: true` if the user wants it terminated immediately rather than waiting for the current turn to finish).
-3. **Resume a stopped, blocked, or orphaned run**: call `scheduler_resume` (set `unattended: true` when requested).
+3. **Resume a stopped, blocked, waiting, or orphaned run**: call `scheduler_resume` (set `unattended: true` when requested, or `ignore_dependencies: true` to bypass waiting).
 4. **Start a new background Solo run**:
+   - **Single-repo rule**: one WorkItem edits only one repository (`workspace_root`). If the task spans multiple repositories (e.g. backend contract change → frontend sync/UI), create separate per-repo WorkItems and link the downstream WorkItem via `depends_on: [{ workspace_root, work_item_id, require: "done" | "pushed" }]`, then call `scheduler_solo_start` on both — the downstream run will wait cleanly in `waiting` state and create its worktree only after upstream completes.
    - First call `workflow_status` to see whether an unfinished active WorkItem already matches the user's request.
-   - If no matching WorkItem exists, create one via `workflow_work_create` (`set_active: true`, `export_markdown: true`) with clear node objectives, `acceptance`, and concrete `verify_spec` commands so the Solo loop verifies every step with real receipts.
+   - If no matching WorkItem exists, create one via `workflow_work_create` (`set_active: true`, `export_markdown: true`, ALWAYS passing `origin_client: "antigravity"` and `origin_session_id: "<current Conversation ID>"` so the desktop UI links back to this conversation) with clear node objectives, `acceptance`, and concrete `verify_spec` commands so the Solo loop verifies every step with real receipts.
    - Call `scheduler_solo_start` (non-blocking). Set:
      - `unattended: true` when the user wants unattended / overnight / hands-off pacing (quota, cadence backoff, quiet stop, read-only safe-bypass).
-     - Worktree isolation + repo setup (`.jtao/worktree-setup.sh` / `.codex/environments/environment.toml`) + auto-commit & rebase integration into the primary worktree are enabled by default in git repos; pass `use_worktree: false` only when the user explicitly wants edits directly in the primary workspace or when the current session is already running inside a dedicated worktree and should not create a nested worktree.
+     - Worktree isolation + repo setup (`.jtao/worktree-setup.sh` / `.codex/environments/environment.toml`) + auto-commit, rebase integration, and isolated conflict auto-resolution with verification re-runs are enabled by default in git repos; pass `use_worktree: false` only when the user explicitly wants edits directly in the primary workspace or when the current session is already running inside a dedicated worktree and should not create a nested worktree.
      - `max_iterations` / `provider` (`codex` default, or `claude`) if specified by the user.
    - Immediately report `runId`, `workItemId`, `pid`, `status`, and `logPath`, and remind the user they can keep working or check/stop/resume anytime in chat.

@@ -7,11 +7,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -37,19 +39,38 @@ type StopRequest struct {
 	Immediate     *bool  `json:"immediate,omitempty"`
 }
 
-// ResumeRequest resumes a paused or blocked Solo/Team run for a WorkItem.
+// ResumeRequest resumes a paused, blocked, or waiting Solo/Team run for a WorkItem.
 type ResumeRequest struct {
-	WorkspacePath string `json:"workspacePath"`
-	WorkItemID    string `json:"workItemId"`
-	RunID         string `json:"runId,omitempty"`
-	Force         bool   `json:"force,omitempty"`
+	WorkspacePath      string `json:"workspacePath"`
+	WorkItemID         string `json:"workItemId"`
+	RunID              string `json:"runId,omitempty"`
+	Force              bool   `json:"force,omitempty"`
+	IgnoreDependencies bool   `json:"ignoreDependencies,omitempty"`
 }
 
 // StartRequest starts a background Solo run for an idle WorkItem.
 type StartRequest struct {
+	WorkspacePath      string `json:"workspacePath"`
+	WorkItemID         string `json:"workItemId"`
+	Provider           string `json:"provider,omitempty"`
+	IgnoreDependencies bool   `json:"ignoreDependencies,omitempty"`
+}
+
+// ArchiveRequest archives or unarchives a terminal WorkItem.
+type ArchiveRequest struct {
 	WorkspacePath string `json:"workspacePath"`
 	WorkItemID    string `json:"workItemId"`
-	Provider      string `json:"provider,omitempty"`
+	Archived      bool   `json:"archived"`
+}
+
+// WorkItemLogResponse returns the recent tail of a WorkItem's latest run log.
+type WorkItemLogResponse struct {
+	LogPath     string `json:"logPath,omitempty"`
+	Content     string `json:"content"`
+	ByteSize    int64  `json:"byteSize"`
+	Truncated   bool   `json:"truncated"`
+	LiveProcess bool   `json:"liveProcess"`
+	UpdatedAt   string `json:"updatedAt,omitempty"`
 }
 
 // CancelRequest terminates a WorkItem into its final cancelled state and stops any running worker.
@@ -91,6 +112,7 @@ type Server struct {
 	StartFunc         func(ctx context.Context, req StartRequest) (scheduler.BackgroundStartResult, error)
 	CancelFunc        func(ctx context.Context, req CancelRequest) (*scheduler.CancelWorkItemResult, error)
 	PushFunc          func(ctx context.Context, req PushRequest) (runner.PushWorktreeResult, error)
+	ArchiveFunc       func(ctx context.Context, req ArchiveRequest) (workflow.WorkItemDetail, error)
 	ScanFunc          func(rootDir string, maxDepth int) ([]string, error)
 }
 
@@ -110,6 +132,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/workitems/start", s.handleStart)
 	mux.HandleFunc("/api/workitems/cancel", s.handleCancel)
 	mux.HandleFunc("/api/workitems/push", s.handlePush)
+	mux.HandleFunc("/api/workitems/archive", s.handleArchive)
+	mux.HandleFunc("/api/workitems/log", s.handleWorkItemLog)
 	mux.HandleFunc("/api/workspaces/scan", s.handleScan)
 	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -208,11 +232,12 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 		res, err = s.ResumeFunc(r.Context(), req)
 	} else {
 		res, err = scheduler.ResumeBackgroundRun(r.Context(), s.Workflow, scheduler.BackgroundResumeInput{
-			WorkspaceRoot: req.WorkspacePath,
-			WorkItemID:    req.WorkItemID,
-			RunID:         req.RunID,
-			Force:         req.Force,
-			BinaryPath:    s.BinaryPath,
+			WorkspaceRoot:      req.WorkspacePath,
+			WorkItemID:         req.WorkItemID,
+			RunID:              req.RunID,
+			Force:              req.Force,
+			IgnoreDependencies: req.IgnoreDependencies,
+			BinaryPath:         s.BinaryPath,
 		})
 	}
 	if err != nil {
@@ -243,10 +268,11 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 		res, err = s.StartFunc(r.Context(), req)
 	} else {
 		res, err = scheduler.StartBackgroundSolo(r.Context(), s.Workflow, scheduler.BackgroundSoloInput{
-			WorkspaceRoot: req.WorkspacePath,
-			WorkItemID:    req.WorkItemID,
-			Provider:      req.Provider,
-			BinaryPath:    s.BinaryPath,
+			WorkspaceRoot:      req.WorkspacePath,
+			WorkItemID:         req.WorkItemID,
+			Provider:           req.Provider,
+			IgnoreDependencies: req.IgnoreDependencies,
+			BinaryPath:         s.BinaryPath,
 		})
 	}
 	if err != nil {
@@ -316,6 +342,116 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleArchive(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req ArchiveRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if strings.TrimSpace(req.WorkspacePath) == "" || strings.TrimSpace(req.WorkItemID) == "" {
+		writeJSONError(w, http.StatusBadRequest, "workspacePath and workItemId are required")
+		return
+	}
+
+	var res workflow.WorkItemDetail
+	var err error
+	if s.ArchiveFunc != nil {
+		res, err = s.ArchiveFunc(r.Context(), req)
+	} else {
+		res, err = s.Workflow.SetWorkItemArchived(r.Context(), req.WorkspacePath, req.WorkItemID, req.Archived)
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleWorkItemLog(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	ws := strings.TrimSpace(r.URL.Query().Get("workspace"))
+	wiID := strings.TrimSpace(r.URL.Query().Get("workItemId"))
+	if ws == "" || wiID == "" {
+		writeJSONError(w, http.StatusBadRequest, "workspace and workItemId query parameters are required")
+		return
+	}
+	tailBytes := int64(32 * 1024)
+	if rawTail := strings.TrimSpace(r.URL.Query().Get("tailBytes")); rawTail != "" {
+		if parsed, err := strconv.ParseInt(rawTail, 10, 64); err == nil && parsed > 0 {
+			if parsed > 256*1024 {
+				parsed = 256 * 1024
+			}
+			tailBytes = parsed
+		}
+	}
+
+	snap, err := scheduler.InspectRun(r.Context(), s.Workflow, ws, "", wiID)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if snap == nil || strings.TrimSpace(snap.LogPath) == "" {
+		writeJSON(w, http.StatusOK, WorkItemLogResponse{Content: ""})
+		return
+	}
+
+	content, byteSize, truncated, modTime, readErr := readFileTail(snap.LogPath, tailBytes)
+	if readErr != nil && !os.IsNotExist(readErr) {
+		writeJSONError(w, http.StatusInternalServerError, readErr.Error())
+		return
+	}
+	updatedAt := ""
+	if !modTime.IsZero() {
+		updatedAt = modTime.UTC().Format(time.RFC3339)
+	}
+	writeJSON(w, http.StatusOK, WorkItemLogResponse{
+		LogPath:     snap.LogPath,
+		Content:     content,
+		ByteSize:    byteSize,
+		Truncated:   truncated,
+		LiveProcess: snap.LiveProcess,
+		UpdatedAt:   updatedAt,
+	})
+}
+
+func readFileTail(path string, maxBytes int64) (string, int64, bool, time.Time, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", 0, false, time.Time{}, err
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return "", 0, false, time.Time{}, err
+	}
+	size := info.Size()
+	if size == 0 {
+		return "", 0, false, info.ModTime(), nil
+	}
+	offset := int64(0)
+	truncated := false
+	if size > maxBytes {
+		offset = size - maxBytes
+		truncated = true
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			return "", size, false, info.ModTime(), err
+		}
+	}
+	buf, err := io.ReadAll(io.LimitReader(f, maxBytes))
+	if err != nil {
+		return "", size, truncated, info.ModTime(), err
+	}
+	return string(buf), size, truncated, info.ModTime(), nil
 }
 
 func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {

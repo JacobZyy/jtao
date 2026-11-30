@@ -8,6 +8,7 @@ import {
 } from './bridge/runtime'
 import { ThemeSwitcher } from './components/ThemeSwitcher'
 import { WorkItemCard } from './components/WorkItemCard'
+import { WorkItemDepGraph } from './components/WorkItemDepGraph'
 import { WorkItemInfoModal } from './components/WorkItemInfoModal'
 import { useOverviewStream } from './hooks/useOverviewStream'
 import type {
@@ -21,6 +22,7 @@ import { workItemKey } from './utils/format'
 type FilterKey =
   | 'all'
   | 'running'
+  | 'waiting'
   | 'blocked'
   | 'paused'
   | 'idle'
@@ -28,6 +30,9 @@ type FilterKey =
   | 'pushed'
   | 'done_other'
   | 'cancelled'
+  | 'archived'
+
+type ViewMode = 'list' | 'graph'
 
 interface FilterDef {
   key: FilterKey
@@ -39,6 +44,7 @@ interface FilterDef {
 const FILTER_DEFS: readonly FilterDef[] = [
   { key: 'all', label: '全部', alwaysShow: true },
   { key: 'running', label: '执行中', alwaysShow: true },
+  { key: 'waiting', label: '等待依赖', alwaysShow: false, highlightDotClass: 'status-info' },
   { key: 'blocked', label: '阻塞', alwaysShow: true },
   { key: 'paused', label: '已暂停', alwaysShow: false },
   { key: 'idle', label: '待开始', alwaysShow: true },
@@ -46,6 +52,7 @@ const FILTER_DEFS: readonly FilterDef[] = [
   { key: 'pushed', label: '已推送', alwaysShow: true },
   { key: 'done_other', label: '其他完成', alwaysShow: false },
   { key: 'cancelled', label: '已终止', alwaysShow: false },
+  { key: 'archived', label: '已归档', alwaysShow: false },
 ]
 
 function isDoneToPush(item: WorkItemProgress): boolean {
@@ -60,6 +67,12 @@ function isDonePushed(item: WorkItemProgress): boolean {
 }
 
 function matchesFilter(item: WorkItemProgress, key: FilterKey): boolean {
+  if (key === 'archived') {
+    return Boolean(item.archived)
+  }
+  if (item.archived) {
+    return false
+  }
   switch (key) {
     case 'all':
       return true
@@ -79,8 +92,11 @@ const ACTION_LABELS: Record<WorkItemActionKind, string> = {
   resume: '已继续后台执行',
   retry: '已重新拉起阻塞节点',
   start: '已启动后台执行',
+  start_now: '已跳过依赖等待，立即启动',
   cancel: '已标记终止，不再执行',
   push: '已推送主分支',
+  archive: '已归档工单',
+  unarchive: '已取消归档，恢复到看板',
 }
 
 interface ToastMessage {
@@ -93,6 +109,7 @@ export function App() {
   const { snapshot, connection, bootstrapError, refresh } = useOverviewStream()
   const [filter, setFilter] = useState<FilterKey>('all')
   const [project, setProject] = useState<string>('all')
+  const [viewMode, setViewMode] = useState<ViewMode>('list')
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => new Set())
   const [hasManualToggle, setHasManualToggle] = useState(false)
   const [busyKeys, setBusyKeys] = useState<Set<string>>(() => new Set())
@@ -117,7 +134,7 @@ export function App() {
     if (!snapshot || hasManualToggle || expandedKeys.size > 0) {
       return
     }
-    const firstRunning = snapshot.items.find(item => item.state === 'running')
+    const firstRunning = snapshot.items.find(item => !item.archived && item.state === 'running')
     if (!firstRunning) {
       return
     }
@@ -232,17 +249,20 @@ export function App() {
   const counts: OverviewCounts = snapshot?.counts ?? {
     total: 0,
     running: 0,
+    waiting: 0,
     blocked: 0,
     paused: 0,
     idle: 0,
     done: 0,
     cancelled: 0,
+    archived: 0,
   }
 
   const allItems = snapshot?.items ?? []
   const filterCounts: Record<FilterKey, number> = {
-    all: allItems.length,
+    all: 0,
     running: 0,
+    waiting: 0,
     blocked: 0,
     paused: 0,
     idle: 0,
@@ -250,8 +270,16 @@ export function App() {
     pushed: 0,
     done_other: 0,
     cancelled: 0,
+    archived: 0,
   }
+  let depEdgeCount = 0
   for (const item of allItems) {
+    if (item.archived) {
+      filterCounts.archived++
+      continue
+    }
+    filterCounts.all++
+    depEdgeCount += item.dependsOn?.length ?? 0
     if (item.state === 'done') {
       if (isDoneToPush(item)) {
         filterCounts.to_push++
@@ -282,6 +310,25 @@ export function App() {
       : statusFilteredItems.filter(
           item => (item.projectPath || item.workspacePath) === effectiveProject
         )
+
+  // Group archived items by project when viewing the Archived filter.
+  const archivedGroups: Array<{ projectKey: string; label: string; items: WorkItemProgress[] }> = []
+  if (filter === 'archived') {
+    const byProject = new Map<string, { label: string; items: WorkItemProgress[] }>()
+    for (const item of visibleItems) {
+      const pKey = item.projectPath || item.workspacePath
+      const existing = byProject.get(pKey)
+      if (existing) {
+        existing.items.push(item)
+      } else {
+        byProject.set(pKey, { label: item.projectLabel, items: [item] })
+      }
+    }
+    for (const [projectKey, group] of byProject.entries()) {
+      archivedGroups.push({ projectKey, label: group.label, items: group.items })
+    }
+    archivedGroups.sort((a, b) => a.label.localeCompare(b.label))
+  }
 
   const workspaceErrors = workspaces.filter(ws => Boolean(ws.error))
 
@@ -314,6 +361,7 @@ export function App() {
           <span className="hidden font-mono text-xs tabular-nums text-base-content/60 sm:inline">
             共 {counts.total} 单
             {counts.running > 0 ? ` · 执行中 ${counts.running}` : ''}
+            {counts.waiting > 0 ? ` · 等待依赖 ${counts.waiting}` : ''}
             {counts.blocked > 0 ? ` · 阻塞 ${counts.blocked}` : ''}
             {counts.paused > 0 ? ` · 已暂停 ${counts.paused}` : ''}
             {filterCounts.to_push > 0 ? (
@@ -322,6 +370,7 @@ export function App() {
             {` · 已推送 ${filterCounts.pushed}`}
             {filterCounts.done_other > 0 ? ` · 其他完成 ${filterCounts.done_other}` : ''}
             {counts.cancelled > 0 ? ` · 已终止 ${counts.cancelled}` : ''}
+            {filterCounts.archived > 0 ? ` · 归档 ${filterCounts.archived}` : ''}
           </span>
         </div>
 
@@ -379,31 +428,53 @@ export function App() {
         ) : null}
 
         <section className="space-y-2" aria-label="筛选条件">
-          <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="按状态筛选">
-            {visibleFilterDefs.map(def => {
-              const selected = filter === def.key
-              const count = filterCounts[def.key]
-              return (
-                <button
-                  key={def.key}
-                  type="button"
-                  role="tab"
-                  aria-selected={selected}
-                  className={`btn btn-xs ${selected ? 'btn-primary' : 'btn-ghost bg-base-100 border-base-300'}`}
-                  onClick={() => {
-                    startTransition(() => {
-                      setFilter(def.key)
-                    })
-                  }}
-                >
-                  {!selected && def.highlightDotClass && count > 0 ? (
-                    <span className={`status status-xs ${def.highlightDotClass}`} aria-hidden="true" />
-                  ) : null}
-                  <span>{def.label}</span>
-                  <span className="font-mono tabular-nums opacity-75">{count}</span>
-                </button>
-              )
-            })}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="按状态筛选">
+              {visibleFilterDefs.map(def => {
+                const selected = filter === def.key
+                const count = filterCounts[def.key]
+                return (
+                  <button
+                    key={def.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={selected}
+                    className={`btn btn-xs ${selected ? 'btn-primary' : 'btn-ghost bg-base-100 border-base-300'}`}
+                    onClick={() => {
+                      startTransition(() => {
+                        setFilter(def.key)
+                      })
+                    }}
+                  >
+                    {!selected && def.highlightDotClass && count > 0 ? (
+                      <span className={`status status-xs ${def.highlightDotClass}`} aria-hidden="true" />
+                    ) : null}
+                    <span>{def.label}</span>
+                    <span className="font-mono tabular-nums opacity-75">{count}</span>
+                  </button>
+                )
+              })}
+            </div>
+
+            <div className="join shrink-0" role="group" aria-label="视图切换">
+              <button
+                type="button"
+                className={`btn btn-xs join-item ${viewMode === 'list' ? 'btn-neutral' : 'btn-ghost bg-base-100 border-base-300'}`}
+                onClick={() => setViewMode('list')}
+              >
+                列表
+              </button>
+              <button
+                type="button"
+                className={`btn btn-xs join-item gap-1 ${viewMode === 'graph' ? 'btn-neutral' : 'btn-ghost bg-base-100 border-base-300'}`}
+                onClick={() => setViewMode('graph')}
+              >
+                <span>依赖图</span>
+                {depEdgeCount > 0 ? (
+                  <span className="font-mono text-[10px] opacity-80">{depEdgeCount}</span>
+                ) : null}
+              </button>
+            </div>
           </div>
 
           {workspaces.length > 1 ? (
@@ -499,6 +570,46 @@ export function App() {
             <div className="card-body items-center py-10 text-center text-xs text-base-content/60">
               当前筛选条件下暂无工单
             </div>
+          </div>
+        ) : viewMode === 'graph' ? (
+          <WorkItemDepGraph
+            items={visibleItems}
+            allItems={allItems}
+            onInspect={handleInspect}
+          />
+        ) : filter === 'archived' ? (
+          <div className="space-y-4">
+            {archivedGroups.map(group => (
+              <section key={group.projectKey} className="space-y-2">
+                <div className="flex items-center justify-between border-b border-base-300 pb-1.5">
+                  <div className="flex items-center gap-2">
+                    <span className="badge badge-sm badge-ghost font-mono text-xs font-semibold">
+                      {group.label}
+                    </span>
+                    <span className="font-mono text-xs text-base-content/55">
+                      {group.items.length} 个已归档工单
+                    </span>
+                  </div>
+                </div>
+                <div className="space-y-2.5">
+                  {group.items.map(item => {
+                    const key = workItemKey(item.workspacePath, item.id)
+                    return (
+                      <WorkItemCard
+                        key={key}
+                        item={item}
+                        expanded={expandedKeys.has(key)}
+                        busy={busyKeys.has(key)}
+                        onToggleExpand={handleToggleExpand}
+                        onAction={handleAction}
+                        onInspect={handleInspect}
+                        onCopyText={handleCopyText}
+                      />
+                    )
+                  })}
+                </div>
+              </section>
+            ))}
           </div>
         ) : (
           <div className="space-y-2.5">

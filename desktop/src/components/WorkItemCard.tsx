@@ -23,6 +23,12 @@ const STATE_VISUALS: Record<ProgressState, StateVisual> = {
     statusClass: 'status-success',
     pulse: true,
   },
+  waiting: {
+    label: '等待依赖',
+    badgeClass: 'badge-info',
+    statusClass: 'status-info',
+    pulse: true,
+  },
   blocked: {
     label: '已阻塞',
     badgeClass: 'badge-error',
@@ -101,6 +107,8 @@ function actionForItem(item: WorkItemProgress): ActionSpec | null {
   switch (item.state) {
     case 'running':
       return { kind: 'pause', label: '暂停', btnClass: 'btn-warning btn-soft' }
+    case 'waiting':
+      return { kind: 'start_now', label: '立即执行', btnClass: 'btn-info btn-soft' }
     case 'paused':
       return { kind: 'resume', label: '继续', btnClass: 'btn-primary btn-soft' }
     case 'blocked':
@@ -151,6 +159,7 @@ export const WorkItemCard = memo(function WorkItemCard({
     item.state === 'blocked' && integrationMeta ? integrationMeta.badgeLabel : visual.label
   const action = actionForItem(item)
   const canCancel = item.state !== 'done' && item.state !== 'cancelled'
+  const isTerminal = item.state === 'done' || item.state === 'cancelled'
 
   useEffect(() => {
     return () => {
@@ -355,11 +364,25 @@ export const WorkItemCard = memo(function WorkItemCard({
                 <span>推送</span>
               </button>
             ) : null}
+            {isTerminal && !confirmCancel ? (
+              <button
+                type="button"
+                disabled={busy}
+                className="btn btn-xs btn-ghost text-base-content/55 hover:text-base-content"
+                title={item.archived ? '移出归档，恢复到主看板' : '归档此终态工单'}
+                onClick={event => {
+                  event.stopPropagation()
+                  onAction(item, item.archived ? 'unarchive' : 'archive')
+                }}
+              >
+                {item.archived ? '取消归档' : '归档'}
+              </button>
+            ) : null}
             {!confirmCancel ? (
               <button
                 type="button"
                 className="btn btn-xs btn-ghost text-base-content/60 hover:text-base-content"
-                title="查看 runId、PID 与运行详情"
+                title="查看任务有向图、实时日志与运行信息"
                 onClick={event => {
                   event.stopPropagation()
                   onInspect(item)
@@ -410,6 +433,29 @@ export const WorkItemCard = memo(function WorkItemCard({
             {formatRelativeTime(item.updatedAt)}
           </span>
         </div>
+
+        {item.dependsOn && item.dependsOn.length > 0 && item.state !== 'done' ? (
+          <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-base-content/65">
+            <span className="shrink-0 text-base-content/50">前置依赖：</span>
+            {item.dependsOn.map(dep => (
+              <span
+                key={`${dep.workspacePath}::${dep.workItemId}`}
+                className={`badge badge-xs badge-soft font-mono ${
+                  dep.satisfied
+                    ? 'badge-success'
+                    : dep.failed
+                      ? 'badge-error'
+                      : 'badge-info'
+                }`}
+                title={`${dep.projectLabel}/${dep.workItemId} (${dep.reason || dep.status})`}
+              >
+                {dep.projectLabel}/{dep.workItemId}
+                {dep.require === 'pushed' ? ' · 需推送' : ''}
+                {dep.satisfied ? ' ✓' : ''}
+              </span>
+            ))}
+          </div>
+        ) : null}
 
         {item.integration && integrationMeta ? (
           <div

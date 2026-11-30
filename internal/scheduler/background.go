@@ -22,13 +22,14 @@ const (
 
 // BackgroundSoloInput configures an asynchronous detached Solo loop launch.
 type BackgroundSoloInput struct {
-	WorkspaceRoot   string
-	WorkItemID      string
-	Provider        string
-	UseWorktree     bool
-	DisableWorktree bool
-	BaseRef         string
-	MaxIterations  int
+	WorkspaceRoot      string
+	WorkItemID         string
+	Provider           string
+	UseWorktree        bool
+	DisableWorktree    bool
+	IgnoreDependencies bool
+	BaseRef            string
+	MaxIterations      int
 	TimeoutSec     int
 	Unattended     bool
 	Quota          int
@@ -55,16 +56,17 @@ type BackgroundTeamInput struct {
 
 // BackgroundResumeInput configures an asynchronous resume of a Solo or Team run.
 type BackgroundResumeInput struct {
-	WorkspaceRoot string
-	RunID         string
-	WorkItemID    string
-	Provider      string
-	MaxIterations int
-	Unattended    bool
-	Concurrency   int
-	UseWorktree   bool
-	Force         bool
-	BinaryPath    string
+	WorkspaceRoot      string
+	RunID              string
+	WorkItemID         string
+	Provider           string
+	MaxIterations      int
+	Unattended         bool
+	Concurrency        int
+	UseWorktree        bool
+	IgnoreDependencies bool
+	Force              bool
+	BinaryPath         string
 }
 
 // BackgroundStartResult reports the handle of a detached background run immediately after launch.
@@ -118,6 +120,9 @@ func StartBackgroundSolo(ctx context.Context, wf *workflow.SQLiteService, in Bac
 	}
 	if in.DisableWorktree {
 		args = append(args, "--no-worktree")
+	}
+	if in.IgnoreDependencies {
+		args = append(args, "--ignore-dependencies")
 	}
 	if strings.TrimSpace(in.BaseRef) != "" {
 		args = append(args, "--base-ref", strings.TrimSpace(in.BaseRef))
@@ -226,6 +231,17 @@ func ResumeBackgroundRun(ctx context.Context, wf *workflow.SQLiteService, in Bac
 	} else if wi != nil && wi.Status == workflow.WorkCancelled {
 		return BackgroundStartResult{}, fmt.Errorf("work item %s is cancelled and cannot be resumed", prior.WorkItemID)
 	}
+	if in.IgnoreDependencies && prior.Status == "waiting" {
+		_, _ = RequestStop(ctx, wf, ws, prior.ID, "", "ignore-dependencies-override", true)
+		// Wait briefly for the stopped waiting process to release its lease.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if ensureNoLiveLease(ctx, wf, ws, prior.WorkItemID) == nil {
+				break
+			}
+			time.Sleep(40 * time.Millisecond)
+		}
+	}
 	if err := ensureNoLiveLease(ctx, wf, ws, prior.WorkItemID); err != nil {
 		return BackgroundStartResult{}, err
 	}
@@ -289,6 +305,9 @@ func ResumeBackgroundRun(ctx context.Context, wf *workflow.SQLiteService, in Bac
 	}
 	if in.Unattended {
 		args = append(args, "--unattended")
+	}
+	if in.IgnoreDependencies {
+		args = append(args, "--ignore-dependencies")
 	}
 	return spawnDetachedRun(ctx, wf, ws, in.BinaryPath, prior.ID, prior.WorkItemID, "solo", provider, args, true)
 }

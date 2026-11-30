@@ -12,7 +12,11 @@ Always pass the current repository's absolute path as `workspace_root` on every 
 
 ## Workflow
 
-1. **Inspect existing state**: call `workflow_status` first.
+1. **Single-repo boundary, cross-repo chaining & origin session binding**:
+   - One WorkItem MUST edit only its own repository (`workspace_root`) so sandbox and worktree isolation stay clean. Never put external-repository file edits inside another repo's WorkItem.
+   - When a user requirement spans multiple repositories (for example, adding a backend DTO field in repo A and syncing/consuming it in frontend repo B), split it into separate per-repo WorkItems: create the upstream WorkItem first, then pass `depends_on: [{ workspace_root: "<repoA>", work_item_id: "<upstreamId>", require: "done" | "pushed" }]` when creating the downstream WorkItem.
+   - Always pass `origin_client: "antigravity"` and `origin_session_id: "<current Conversation ID>"` on `workflow_work_create` so the desktop UI links the WorkItem directly back to this conversation.
+2. **Inspect existing state**: call `workflow_status` first (`workspace_root` may be omitted when `work_item_id` is given — jtao searches registered workspaces automatically).
    - If the user asks about status or wants to continue the active WorkItem, show the DAG state, ready nodes, and `DoneGate` summary.
    - If starting a new requirement, create a WorkItem with `workflow_work_create` (`set_active: true`, `export_markdown: true`). Prefer concrete custom `nodes` with `depends_on`, `acceptance`, and real `verify_spec` commands (`go test`, `pnpm test`, `pytest`, etc.) when the task has clear steps; otherwise choose a blueprint (`feature`, `bugfix`, `refactor`, `security`, or `single`).
 2. **Execute step by step**:

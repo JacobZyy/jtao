@@ -337,26 +337,36 @@ type createWorkNodeArg struct {
 	DependsOn         []string                    `json:"depends_on,omitempty" jsonschema:"Upstream node IDs"`
 }
 
+type workDependencyArg struct {
+	WorkspaceRoot string `json:"workspace_root,omitempty" jsonschema:"Absolute path to upstream project workspace (defaults to current workspace)"`
+	WorkItemID    string `json:"work_item_id" jsonschema:"Upstream WorkItem ID that must finish before this WorkItem starts"`
+	Require       string `json:"require,omitempty" jsonschema:"done (default, completed and integrated into primary branch) | pushed (also pushed to remote)"`
+}
+
 type workCreateArgs struct {
-	WorkspaceRoot  string              `json:"workspace_root,omitempty" jsonschema:"Absolute path to project workspace"`
-	ID             string              `json:"id,omitempty" jsonschema:"Canonical slug ID"`
-	Title          string              `json:"title" jsonschema:"WorkItem title"`
-	Objective      string              `json:"objective,omitempty" jsonschema:"WorkItem objective"`
-	Blueprint      string              `json:"blueprint,omitempty" jsonschema:"single | feature | bugfix | refactor | security"`
-	Nodes          []createWorkNodeArg `json:"nodes,omitempty" jsonschema:"Custom DAG nodes (overrides blueprint)"`
-	SetActive      bool                `json:"set_active,omitempty" jsonschema:"Mark as workspace active WorkItem"`
-	ExportMarkdown bool                `json:"export_markdown,omitempty" jsonschema:"Also project .jtao/workflow/plans/<date>-<id>.md"`
+	WorkspaceRoot   string              `json:"workspace_root,omitempty" jsonschema:"Absolute path to project workspace"`
+	ID              string              `json:"id,omitempty" jsonschema:"Canonical slug ID"`
+	Title           string              `json:"title" jsonschema:"WorkItem title"`
+	Objective       string              `json:"objective,omitempty" jsonschema:"WorkItem objective"`
+	Blueprint       string              `json:"blueprint,omitempty" jsonschema:"single | feature | bugfix | refactor | security"`
+	OriginClient    string              `json:"origin_client,omitempty" jsonschema:"Originating client (e.g. antigravity | gemini | codex | claude)"`
+	OriginSessionID string              `json:"origin_session_id,omitempty" jsonschema:"Originating conversation or session ID so this WorkItem links back to the chat that created it"`
+	DependsOn       []workDependencyArg `json:"depends_on,omitempty" jsonschema:"Optional upstream WorkItem dependencies (same-repo or cross-repo)"`
+	Nodes           []createWorkNodeArg `json:"nodes,omitempty" jsonschema:"Custom DAG nodes (overrides blueprint)"`
+	SetActive       bool                `json:"set_active,omitempty" jsonschema:"Mark as workspace active WorkItem"`
+	ExportMarkdown  bool                `json:"export_markdown,omitempty" jsonschema:"Also project .jtao/workflow/plans/<date>-<id>.md"`
 }
 
 type workStatusArgs struct {
-	WorkspaceRoot string `json:"workspace_root,omitempty" jsonschema:"Absolute path to project workspace"`
+	WorkspaceRoot string `json:"workspace_root,omitempty" jsonschema:"Absolute path to project workspace (optional when work_item_id is given; auto-resolved across registered workspaces)"`
 	WorkItemID    string `json:"work_item_id,omitempty" jsonschema:"WorkItem ID (defaults to active WorkItem)"`
 }
 
 type workStatusOut struct {
-	WorkItem   *workflow.WorkItemDetail `json:"workItem,omitempty"`
-	ReadyNodes []workflow.TaskNode      `json:"readyNodes,omitempty"`
-	DoneGate   *workflow.DoneGateResult `json:"doneGate,omitempty"`
+	WorkspaceRoot string                   `json:"workspaceRoot,omitempty"`
+	WorkItem      *workflow.WorkItemDetail `json:"workItem,omitempty"`
+	ReadyNodes    []workflow.TaskNode      `json:"readyNodes,omitempty"`
+	DoneGate      *workflow.DoneGateResult `json:"doneGate,omitempty"`
 }
 
 type nodeClaimArgs struct {
@@ -468,27 +478,47 @@ func registerWorkflowTools(srv *mcp.Server, cfg Config) {
 				edges = append(edges, workflow.TaskEdge{FromNodeID: dep, ToNodeID: n.ID})
 			}
 		}
+		var deps []workflow.WorkItemDependency
+		for _, dep := range in.DependsOn {
+			deps = append(deps, workflow.WorkItemDependency{
+				WorkspaceRoot: dep.WorkspaceRoot,
+				WorkItemID:    dep.WorkItemID,
+				Require:       dep.Require,
+			})
+		}
+		originClient, originSession := resolveOriginSession(in.OriginClient, in.OriginSessionID)
 		detail, err := cfg.Workflow.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
-			WorkspaceRoot:  ws,
-			ID:             in.ID,
-			Title:          in.Title,
-			Objective:      in.Objective,
-			Blueprint:      in.Blueprint,
-			Nodes:          nodes,
-			Edges:          edges,
-			SetActive:      in.SetActive,
-			ExportMarkdown: in.ExportMarkdown,
+			WorkspaceRoot:   ws,
+			ID:              in.ID,
+			Title:           in.Title,
+			Objective:       in.Objective,
+			Blueprint:       in.Blueprint,
+			OriginClient:    originClient,
+			OriginSessionID: originSession,
+			DependsOn:       deps,
+			Nodes:           nodes,
+			Edges:           edges,
+			SetActive:       in.SetActive,
+			ExportMarkdown:  in.ExportMarkdown,
 		})
 		return nil, detail, err
 	})
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "workflow_status",
-		Description: "Inspect a WorkItem's task DAG, ready nodes, and DoneGate status.",
+		Description: "Inspect a WorkItem's task DAG, ready nodes, and DoneGate status. When work_item_id is given without a matching workspace_root, automatically searches registered workspaces.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in workStatusArgs) (*mcp.CallToolResult, workStatusOut, error) {
 		ws, err := resolveWS(in.WorkspaceRoot, cfg.DefaultWorkspace)
-		if err != nil {
+		if err != nil && strings.TrimSpace(in.WorkItemID) == "" {
 			return nil, workStatusOut{}, err
+		}
+		if strings.TrimSpace(in.WorkItemID) != "" {
+			if resolved, findErr := cfg.Workflow.FindWorkspaceForWorkItem(ctx, ws, in.WorkItemID); findErr == nil && resolved != "" {
+				ws = resolved
+			}
+		}
+		if strings.TrimSpace(ws) == "" {
+			return nil, workStatusOut{}, fmt.Errorf("workspace_root is required when work_item_id cannot be resolved")
 		}
 		var detail *workflow.WorkItemDetail
 		if strings.TrimSpace(in.WorkItemID) != "" {
@@ -501,7 +531,7 @@ func registerWorkflowTools(srv *mcp.Server, cfg Config) {
 		}
 		ready, _ := cfg.Workflow.ListReadyNodes(ctx, ws, detail.ID)
 		gate, _ := cfg.Workflow.EvaluateDoneGate(ctx, ws, detail.ID)
-		return nil, workStatusOut{WorkItem: detail, ReadyNodes: ready, DoneGate: &gate}, nil
+		return nil, workStatusOut{WorkspaceRoot: ws, WorkItem: detail, ReadyNodes: ready, DoneGate: &gate}, nil
 	})
 
 	mcp.AddTool(srv, &mcp.Tool{
@@ -607,20 +637,21 @@ func registerWorkflowTools(srv *mcp.Server, cfg Config) {
 // --- Scheduler MCP Tools (Non-Blocking Detached Background Orchestration) ---
 
 type soloStartArgs struct {
-	WorkspaceRoot  string `json:"workspace_root,omitempty" jsonschema:"Absolute path to project workspace"`
-	WorkItemID     string `json:"work_item_id,omitempty" jsonschema:"WorkItem ID (defaults to active WorkItem)"`
-	Provider       string `json:"provider,omitempty" jsonschema:"Agent CLI provider: codex (default) | claude"`
-	UseWorktree    *bool  `json:"use_worktree,omitempty" jsonschema:"Run inside an isolated git worktree (default: auto-enabled in git repos; pass false to edit primary workspace directly)"`
-	BaseRef        string `json:"base_ref,omitempty" jsonschema:"Base git ref for worktree isolation (default: HEAD)"`
-	MaxIterations  int    `json:"max_iterations,omitempty" jsonschema:"Maximum Solo iterations (default: 20)"`
-	TimeoutSec     int    `json:"timeout_sec,omitempty" jsonschema:"Per-turn timeout in seconds (default: 1800)"`
-	Unattended     bool   `json:"unattended,omitempty" jsonschema:"Enable unattended pacing gate (quota/cadence/quiet/safe-bypass)"`
-	Quota          int    `json:"quota,omitempty" jsonschema:"Max material turns per rolling quota window (0 = unlimited)"`
-	QuotaWindowMin int    `json:"quota_window_min,omitempty" jsonschema:"Rolling quota window in minutes (default: 60)"`
-	CadenceBaseSec int    `json:"cadence_base_sec,omitempty" jsonschema:"Base backoff seconds for monitor_wait cadence"`
-	CadenceMaxSec  int    `json:"cadence_max_sec,omitempty" jsonschema:"Max backoff seconds for monitor_wait cadence"`
-	QuietThreshold int    `json:"quiet_threshold,omitempty" jsonschema:"Consecutive noop turns before quiet stop"`
-	SafeBypass     *bool  `json:"safe_bypass,omitempty" jsonschema:"Grant one read-only probe turn before human-gate stop when unattended"`
+	WorkspaceRoot      string `json:"workspace_root,omitempty" jsonschema:"Absolute path to project workspace"`
+	WorkItemID         string `json:"work_item_id,omitempty" jsonschema:"WorkItem ID (defaults to active WorkItem)"`
+	Provider           string `json:"provider,omitempty" jsonschema:"Agent CLI provider: codex (default) | claude"`
+	UseWorktree        *bool  `json:"use_worktree,omitempty" jsonschema:"Run inside an isolated git worktree (default: auto-enabled in git repos; pass false to edit primary workspace directly)"`
+	IgnoreDependencies bool   `json:"ignore_dependencies,omitempty" jsonschema:"Bypass upstream WorkItem dependency waiting and start immediately"`
+	BaseRef            string `json:"base_ref,omitempty" jsonschema:"Base git ref for worktree isolation (default: HEAD)"`
+	MaxIterations      int    `json:"max_iterations,omitempty" jsonschema:"Maximum Solo iterations (default: 20)"`
+	TimeoutSec         int    `json:"timeout_sec,omitempty" jsonschema:"Per-turn timeout in seconds (default: 1800)"`
+	Unattended         bool   `json:"unattended,omitempty" jsonschema:"Enable unattended pacing gate (quota/cadence/quiet/safe-bypass)"`
+	Quota              int    `json:"quota,omitempty" jsonschema:"Max material turns per rolling quota window (0 = unlimited)"`
+	QuotaWindowMin     int    `json:"quota_window_min,omitempty" jsonschema:"Rolling quota window in minutes (default: 60)"`
+	CadenceBaseSec     int    `json:"cadence_base_sec,omitempty" jsonschema:"Base backoff seconds for monitor_wait cadence"`
+	CadenceMaxSec      int    `json:"cadence_max_sec,omitempty" jsonschema:"Max backoff seconds for monitor_wait cadence"`
+	QuietThreshold     int    `json:"quiet_threshold,omitempty" jsonschema:"Consecutive noop turns before quiet stop"`
+	SafeBypass         *bool  `json:"safe_bypass,omitempty" jsonschema:"Grant one read-only probe turn before human-gate stop when unattended"`
 }
 
 type teamStartArgs struct {
@@ -641,8 +672,9 @@ type schedulerStatusArgs struct {
 }
 
 type schedulerStatusOut struct {
-	Found    bool                   `json:"found"`
-	Snapshot *scheduler.RunSnapshot `json:"snapshot,omitempty"`
+	Found         bool                   `json:"found"`
+	WorkspaceRoot string                 `json:"workspaceRoot,omitempty"`
+	Snapshot      *scheduler.RunSnapshot `json:"snapshot,omitempty"`
 }
 
 type schedulerStopArgs struct {
@@ -654,15 +686,16 @@ type schedulerStopArgs struct {
 }
 
 type schedulerResumeArgs struct {
-	WorkspaceRoot string `json:"workspace_root,omitempty" jsonschema:"Absolute path to project workspace"`
-	RunID         string `json:"run_id,omitempty" jsonschema:"Run ID to resume or retry-blocked (defaults to latest run)"`
-	WorkItemID    string `json:"work_item_id,omitempty" jsonschema:"WorkItem ID to resolve latest run"`
-	Provider      string `json:"provider,omitempty" jsonschema:"Optional provider override (codex | claude)"`
-	MaxIterations int    `json:"max_iterations,omitempty" jsonschema:"Solo only: optional updated max iterations"`
-	Unattended    bool   `json:"unattended,omitempty" jsonschema:"Solo only: enable unattended pacing gate"`
-	Concurrency   int    `json:"concurrency,omitempty" jsonschema:"Team only: max concurrent agent nodes"`
-	UseWorktree   bool   `json:"use_worktree,omitempty" jsonschema:"Team only: isolate editable nodes in worktrees"`
-	Force         bool   `json:"force,omitempty" jsonschema:"Team only: override repeated-block instability guard"`
+	WorkspaceRoot      string `json:"workspace_root,omitempty" jsonschema:"Absolute path to project workspace"`
+	RunID              string `json:"run_id,omitempty" jsonschema:"Run ID to resume or retry-blocked (defaults to latest run)"`
+	WorkItemID         string `json:"work_item_id,omitempty" jsonschema:"WorkItem ID to resolve latest run"`
+	Provider           string `json:"provider,omitempty" jsonschema:"Optional provider override (codex | claude)"`
+	MaxIterations      int    `json:"max_iterations,omitempty" jsonschema:"Solo only: optional updated max iterations"`
+	Unattended         bool   `json:"unattended,omitempty" jsonschema:"Solo only: enable unattended pacing gate"`
+	Concurrency        int    `json:"concurrency,omitempty" jsonschema:"Team only: max concurrent agent nodes"`
+	UseWorktree        bool   `json:"use_worktree,omitempty" jsonschema:"Team only: isolate editable nodes in worktrees"`
+	IgnoreDependencies bool   `json:"ignore_dependencies,omitempty" jsonschema:"Solo only: bypass upstream WorkItem dependency waiting and start immediately"`
+	Force              bool   `json:"force,omitempty" jsonschema:"Team only: override repeated-block instability guard"`
 }
 
 func registerSchedulerTools(srv *mcp.Server, cfg Config) {
@@ -684,22 +717,23 @@ func registerSchedulerTools(srv *mcp.Server, cfg Config) {
 			}
 		}
 		res, err := scheduler.StartBackgroundSolo(ctx, cfg.Workflow, scheduler.BackgroundSoloInput{
-			WorkspaceRoot:   ws,
-			WorkItemID:      in.WorkItemID,
-			Provider:        in.Provider,
-			UseWorktree:     useWT,
-			DisableWorktree: disableWT,
-			BaseRef:         in.BaseRef,
-			MaxIterations:  in.MaxIterations,
-			TimeoutSec:     in.TimeoutSec,
-			Unattended:     in.Unattended,
-			Quota:          in.Quota,
-			QuotaWindowMin: in.QuotaWindowMin,
-			CadenceBaseSec: in.CadenceBaseSec,
-			CadenceMaxSec:  in.CadenceMaxSec,
-			QuietThreshold: in.QuietThreshold,
-			SafeBypass:     in.SafeBypass,
-			BinaryPath:     cfg.BinaryPath,
+			WorkspaceRoot:      ws,
+			WorkItemID:         in.WorkItemID,
+			Provider:           in.Provider,
+			UseWorktree:        useWT,
+			DisableWorktree:    disableWT,
+			IgnoreDependencies: in.IgnoreDependencies,
+			BaseRef:            in.BaseRef,
+			MaxIterations:      in.MaxIterations,
+			TimeoutSec:         in.TimeoutSec,
+			Unattended:         in.Unattended,
+			Quota:              in.Quota,
+			QuotaWindowMin:     in.QuotaWindowMin,
+			CadenceBaseSec:     in.CadenceBaseSec,
+			CadenceMaxSec:      in.CadenceMaxSec,
+			QuietThreshold:     in.QuietThreshold,
+			SafeBypass:         in.SafeBypass,
+			BinaryPath:         cfg.BinaryPath,
 		})
 		return nil, res, err
 	})
@@ -728,20 +762,28 @@ func registerSchedulerTools(srv *mcp.Server, cfg Config) {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "scheduler_status",
-		Description: "Inspect a background Solo or Team run's progress, live worker process liveness, DAG nodes, DoneGate, and recent log output.",
+		Description: "Inspect a background Solo or Team run's progress, live worker process liveness, DAG nodes, DoneGate, and recent log output. Automatically searches registered workspaces when work_item_id is given.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in schedulerStatusArgs) (*mcp.CallToolResult, schedulerStatusOut, error) {
 		ws, err := resolveWS(in.WorkspaceRoot, cfg.DefaultWorkspace)
-		if err != nil {
+		if err != nil && strings.TrimSpace(in.WorkItemID) == "" {
 			return nil, schedulerStatusOut{}, err
+		}
+		if strings.TrimSpace(in.WorkItemID) != "" {
+			if resolved, findErr := cfg.Workflow.FindWorkspaceForWorkItem(ctx, ws, in.WorkItemID); findErr == nil && resolved != "" {
+				ws = resolved
+			}
+		}
+		if strings.TrimSpace(ws) == "" {
+			return nil, schedulerStatusOut{}, fmt.Errorf("workspace_root is required when work_item_id cannot be resolved")
 		}
 		snap, err := scheduler.InspectRun(ctx, cfg.Workflow, ws, in.RunID, in.WorkItemID)
 		if err != nil {
 			return nil, schedulerStatusOut{}, err
 		}
 		if snap == nil {
-			return nil, schedulerStatusOut{Found: false}, nil
+			return nil, schedulerStatusOut{Found: false, WorkspaceRoot: ws}, nil
 		}
-		return nil, schedulerStatusOut{Found: true, Snapshot: snap}, nil
+		return nil, schedulerStatusOut{Found: true, WorkspaceRoot: ws, Snapshot: snap}, nil
 	})
 
 	mcp.AddTool(srv, &mcp.Tool{
@@ -765,17 +807,47 @@ func registerSchedulerTools(srv *mcp.Server, cfg Config) {
 			return nil, scheduler.BackgroundStartResult{}, err
 		}
 		res, err := scheduler.ResumeBackgroundRun(ctx, cfg.Workflow, scheduler.BackgroundResumeInput{
-			WorkspaceRoot: ws,
-			RunID:         in.RunID,
-			WorkItemID:    in.WorkItemID,
-			Provider:      in.Provider,
-			MaxIterations: in.MaxIterations,
-			Unattended:    in.Unattended,
-			Concurrency:   in.Concurrency,
-			UseWorktree:   in.UseWorktree,
-			Force:         in.Force,
-			BinaryPath:    cfg.BinaryPath,
+			WorkspaceRoot:      ws,
+			RunID:              in.RunID,
+			WorkItemID:         in.WorkItemID,
+			Provider:           in.Provider,
+			MaxIterations:      in.MaxIterations,
+			Unattended:         in.Unattended,
+			Concurrency:        in.Concurrency,
+			UseWorktree:        in.UseWorktree,
+			IgnoreDependencies: in.IgnoreDependencies,
+			Force:              in.Force,
+			BinaryPath:         cfg.BinaryPath,
 		})
 		return nil, res, err
 	})
+}
+
+func resolveOriginSession(client, sessionID string) (string, string) {
+	c := strings.TrimSpace(client)
+	s := strings.TrimSpace(sessionID)
+	if s == "" {
+		for _, envKey := range []string{"ANTIGRAVITY_CONVERSATION_ID", "GEMINI_CONVERSATION_ID", "CODEX_THREAD_ID", "CLAUDE_SESSION_ID"} {
+			if val := strings.TrimSpace(os.Getenv(envKey)); val != "" {
+				s = val
+				if c == "" {
+					switch envKey {
+					case "ANTIGRAVITY_CONVERSATION_ID":
+						c = "antigravity"
+					case "GEMINI_CONVERSATION_ID":
+						c = "gemini"
+					case "CODEX_THREAD_ID":
+						c = "codex"
+					case "CLAUDE_SESSION_ID":
+						c = "claude"
+					}
+				}
+				break
+			}
+		}
+	}
+	if c == "" {
+		c = "mcp"
+	}
+	return c, s
 }

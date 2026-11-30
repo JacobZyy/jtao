@@ -229,7 +229,25 @@ func renderWorkItemMarkdown(d WorkItemDetail) string {
 	fmt.Fprintf(&b, "# %s\n\n", d.Title)
 	fmt.Fprintf(&b, "> jtao WorkItem Projection (`%s`)\n", d.ID)
 	fmt.Fprintf(&b, "> status: `%s` | route: `%s` | blueprint: `%s`\n", d.Status, d.Route, d.Blueprint)
+	if d.OriginSessionID != "" {
+		fmt.Fprintf(&b, "> origin: `%s` / `%s`\n", d.OriginClient, d.OriginSessionID)
+	}
 	fmt.Fprintf(&b, "> updated: %s\n\n", d.UpdatedAt)
+	if len(d.DependsOn) > 0 {
+		b.WriteString("## Dependencies\n\n")
+		for _, dep := range d.DependsOn {
+			req := dep.Require
+			if req == "" {
+				req = "done"
+			}
+			if dep.WorkspaceRoot != "" {
+				fmt.Fprintf(&b, "- `%s` (`%s`, require=`%s`)\n", dep.WorkItemID, dep.WorkspaceRoot, req)
+			} else {
+				fmt.Fprintf(&b, "- `%s` (require=`%s`)\n", dep.WorkItemID, req)
+			}
+		}
+		b.WriteString("\n")
+	}
 	fmt.Fprintf(&b, "## Objective\n\n%s\n\n", d.Objective)
 
 	depsByNode := make(map[string][]string)

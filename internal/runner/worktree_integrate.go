@@ -45,6 +45,7 @@ type IntegrateWorktreeResult struct {
 	PrimaryHeadBefore string   `json:"primaryHeadBefore,omitempty"`
 	PrimaryHeadAfter  string   `json:"primaryHeadAfter,omitempty"`
 	CommittedFiles    []string `json:"committedFiles,omitempty"`
+	ConflictFiles     []string `json:"conflictFiles,omitempty"`
 	Reason            string   `json:"reason,omitempty"`
 }
 
@@ -317,7 +318,11 @@ func IntegrateWorktree(ctx context.Context, in IntegrateWorktreeInput) (Integrat
 
 		// Rebase only the task commits (currentBase..currentSourceHead) onto the latest primary HEAD.
 		if currentBase != primaryHead {
-			if _, rebaseErr := runGit(sourceDir, "rebase", "--onto", primaryHead, currentBase, currentSourceHead); rebaseErr != nil {
+			if rebaseOut, rebaseErr := runGit(sourceDir, "rebase", "--onto", primaryHead, currentBase, currentSourceHead); rebaseErr != nil {
+				conflictFiles := listConflictedFiles(sourceDir)
+				if len(conflictFiles) == 0 {
+					conflictFiles = parseConflictFilesFromOutput(rebaseOut + "\n" + rebaseErr.Error())
+				}
 				_, _ = runGit(sourceDir, "rebase", "--abort")
 				return IntegrateWorktreeResult{
 					Status:            "conflict",
@@ -326,6 +331,7 @@ func IntegrateWorktree(ctx context.Context, in IntegrateWorktreeInput) (Integrat
 					PrimaryBranch:     branch,
 					PrimaryHeadBefore: primaryHead,
 					CommittedFiles:    committedFiles,
+					ConflictFiles:     conflictFiles,
 					Reason: fmt.Sprintf(
 						"rebase onto primary %s (%s) conflicted; worktree preserved at %s (%v)",
 						branch, shortSHA(primaryHead), sourceDir, rebaseErr,
@@ -623,4 +629,130 @@ func summarizeFileList(files []string) string {
 		return strings.Join(files, ", ")
 	}
 	return fmt.Sprintf("%s (+%d more)", strings.Join(files[:3], ", "), len(files)-3)
+}
+
+// StartRebaseForResolution starts `git rebase --onto ontoCommit baseCommit sourceHead`
+// inside the isolated worktree without aborting on conflict so an agent can resolve markers.
+// Returns (resolvedCleanly, conflictFiles, err).
+func StartRebaseForResolution(sourceDir, ontoCommit, baseCommit, sourceHead string) (bool, []string, error) {
+	if strings.TrimSpace(sourceDir) == "" || strings.TrimSpace(ontoCommit) == "" || strings.TrimSpace(sourceHead) == "" {
+		return false, nil, fmt.Errorf("sourceDir, ontoCommit, and sourceHead are required")
+	}
+	if strings.TrimSpace(baseCommit) == "" {
+		baseCommit = sourceHead
+	}
+	// Clean any stale rebase state before starting.
+	if IsRebaseInProgress(sourceDir) {
+		_, _ = runGit(sourceDir, "rebase", "--abort")
+	}
+	out, err := runGit(sourceDir, "rebase", "--onto", ontoCommit, baseCommit, sourceHead)
+	if err == nil {
+		return true, nil, nil
+	}
+	files := listConflictedFiles(sourceDir)
+	if len(files) == 0 {
+		files = parseConflictFilesFromOutput(out + "\n" + err.Error())
+	}
+	if !IsRebaseInProgress(sourceDir) && len(files) == 0 {
+		return false, nil, err
+	}
+	return false, files, nil
+}
+
+// IsRebaseInProgress reports whether dir currently has an unfinished git rebase.
+func IsRebaseInProgress(dir string) bool {
+	gitDir, err := runGit(dir, "rev-parse", "--git-dir")
+	if err != nil || strings.TrimSpace(gitDir) == "" {
+		return false
+	}
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(dir, gitDir)
+	}
+	for _, marker := range []string{"rebase-merge", "rebase-apply"} {
+		if _, statErr := os.Stat(filepath.Join(gitDir, marker)); statErr == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// VerifyRebaseResolved verifies that no rebase is still in progress, the isolated worktree
+// has no uncommitted/unmerged files, and ontoCommit is an ancestor of the new HEAD.
+func VerifyRebaseResolved(sourceDir, ontoCommit string) (string, error) {
+	if IsRebaseInProgress(sourceDir) {
+		return "", fmt.Errorf("git rebase is still in progress in %s", sourceDir)
+	}
+	if unmerged := listConflictedFiles(sourceDir); len(unmerged) > 0 {
+		return "", fmt.Errorf("unmerged conflict files remain: %s", summarizeFileList(unmerged))
+	}
+	dirty, err := listPorcelainFiles(sourceDir)
+	if err != nil {
+		return "", fmt.Errorf("inspect worktree status after conflict resolution: %w", err)
+	}
+	if len(dirty) > 0 {
+		return "", fmt.Errorf("worktree still has uncommitted files after conflict resolution: %s", summarizeFileList(dirty))
+	}
+	newHead, err := runGit(sourceDir, "rev-parse", "HEAD")
+	if err != nil || strings.TrimSpace(newHead) == "" {
+		return "", fmt.Errorf("read resolved worktree HEAD: %w", err)
+	}
+	if strings.TrimSpace(ontoCommit) != "" {
+		if _, ancErr := runGit(sourceDir, "merge-base", "--is-ancestor", ontoCommit, newHead); ancErr != nil {
+			return "", fmt.Errorf("resolved HEAD %s does not descend from primary HEAD %s", shortSHA(newHead), shortSHA(ontoCommit))
+		}
+	}
+	return newHead, nil
+}
+
+// AbortAndResetWorktree aborts any active rebase and restores the isolated worktree
+// cleanly back to resetHead so no broken conflict markers remain.
+func AbortAndResetWorktree(sourceDir, resetHead string) error {
+	if IsRebaseInProgress(sourceDir) {
+		_, _ = runGit(sourceDir, "rebase", "--abort")
+	}
+	if strings.TrimSpace(resetHead) != "" {
+		if _, err := runGit(sourceDir, "checkout", "--detach", "--force", resetHead); err != nil {
+			return err
+		}
+		_, _ = runGit(sourceDir, "reset", "--hard", resetHead)
+	}
+	return nil
+}
+
+func listConflictedFiles(dir string) []string {
+	raw, err := runGitRaw(dir, "diff", "--name-only", "--diff-filter=U")
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, line := range strings.Split(raw, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func parseConflictFilesFromOutput(raw string) []string {
+	seen := make(map[string]struct{})
+	var files []string
+	normalized := strings.ReplaceAll(raw, "\r", "\n")
+	for _, line := range strings.Split(normalized, "\n") {
+		const marker = "Merge conflict in "
+		idx := strings.Index(line, marker)
+		if idx < 0 {
+			continue
+		}
+		file := strings.TrimRight(strings.TrimSpace(line[idx+len(marker):]), ").;")
+		if file == "" {
+			continue
+		}
+		if _, dup := seen[file]; dup {
+			continue
+		}
+		seen[file] = struct{}{}
+		files = append(files, file)
+	}
+	return files
 }

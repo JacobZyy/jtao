@@ -19,6 +19,7 @@ type ProgressState string
 
 const (
 	StateRunning   ProgressState = "running"
+	StateWaiting   ProgressState = "waiting"
 	StateBlocked   ProgressState = "blocked"
 	StatePaused    ProgressState = "paused"
 	StateIdle      ProgressState = "idle"
@@ -42,15 +43,17 @@ type WorkspaceSummary struct {
 	Error         string `json:"error,omitempty"`
 }
 
-// OverviewCounts aggregates WorkItems by derived ProgressState.
+// OverviewCounts aggregates unarchived WorkItems by derived ProgressState, plus Archived count.
 type OverviewCounts struct {
 	Total     int `json:"total"`
 	Running   int `json:"running"`
+	Waiting   int `json:"waiting"`
 	Blocked   int `json:"blocked"`
 	Paused    int `json:"paused"`
 	Idle      int `json:"idle"`
 	Done      int `json:"done"`
 	Cancelled int `json:"cancelled"`
+	Archived  int `json:"archived"`
 }
 
 // WorkItemCommit summarizes the Git commit produced by a WorkItem's isolated worktree integration.
@@ -75,39 +78,68 @@ type WorkItemIntegration struct {
 	WorktreePath  string   `json:"worktreePath,omitempty"`
 }
 
+// WorkItemEdge encodes a directed dependency edge between two nodes inside a WorkItem DAG.
+type WorkItemEdge struct {
+	FromNodeID string `json:"fromNodeId"`
+	ToNodeID   string `json:"toNodeId"`
+}
+
+// WorkItemDepProgress reports the live status of one upstream WorkItem dependency.
+type WorkItemDepProgress struct {
+	WorkspacePath string `json:"workspacePath"`
+	ProjectPath   string `json:"projectPath"`
+	ProjectLabel  string `json:"projectLabel"`
+	WorkItemID    string `json:"workItemId"`
+	Title         string `json:"title,omitempty"`
+	Require       string `json:"require"` // done | pushed
+	Status        string `json:"status"`  // running | waiting | blocked | paused | idle | done | cancelled | missing
+	Satisfied     bool   `json:"satisfied"`
+	Failed        bool   `json:"failed"`
+	Pushed        bool   `json:"pushed"`
+	Reason        string `json:"reason,omitempty"`
+}
+
 // WorkItemProgress summarizes one WorkItem's progress and its DAG nodes.
 type WorkItemProgress struct {
-	ID               string                  `json:"id"`
-	Title            string                  `json:"title"`
-	WorkspacePath    string                  `json:"workspacePath"`
-	ProjectPath      string                  `json:"projectPath"`
-	ProjectLabel     string                  `json:"projectLabel"`
-	IsGitRepo        bool                    `json:"isGitRepo"`
-	CanPush          bool                    `json:"canPush"`
-	PrimaryBranch    string                  `json:"primaryBranch,omitempty"`
-	PrimaryAhead     int                     `json:"primaryAhead,omitempty"`
-	WorkItemStatus   workflow.WorkItemStatus `json:"workItemStatus"`
-	State            ProgressState           `json:"state"`
-	RunID            string                  `json:"runId,omitempty"`
-	Mode             string                  `json:"mode,omitempty"`
-	Provider         string                  `json:"provider,omitempty"`
-	RunStatus        string                  `json:"runStatus,omitempty"`
-	LiveProcess      bool                    `json:"liveProcess"`
-	OwnerPID         int                     `json:"ownerPid,omitempty"`
-	WorktreePath     string                  `json:"worktreePath,omitempty"`
-	LogPath          string                  `json:"logPath,omitempty"`
-	CurrentIteration int                     `json:"currentIteration,omitempty"`
-	MaxIterations    int                     `json:"maxIterations,omitempty"`
-	DoneNodes        int                     `json:"doneNodes"`
-	TotalNodes       int                     `json:"totalNodes"`
-	ActiveNodeID     string                  `json:"activeNodeId,omitempty"`
-	ActiveStartedAt  string                  `json:"activeStartedAt,omitempty"`
-	TotalElapsedMs   int64                   `json:"totalElapsedMs"`
-	StatusLine       string                  `json:"statusLine"`
-	Commit           *WorkItemCommit         `json:"commit,omitempty"`
-	Integration      *WorkItemIntegration    `json:"integration,omitempty"`
-	UpdatedAt        string                  `json:"updatedAt"`
-	Nodes            []NodeProgress          `json:"nodes"`
+	ID                   string                  `json:"id"`
+	Title                string                  `json:"title"`
+	Objective            string                  `json:"objective,omitempty"`
+	WorkspacePath        string                  `json:"workspacePath"`
+	ProjectPath          string                  `json:"projectPath"`
+	ProjectLabel         string                  `json:"projectLabel"`
+	OriginClient         string                  `json:"originClient,omitempty"`
+	OriginSessionID      string                  `json:"originSessionId,omitempty"`
+	OriginTranscriptPath string                  `json:"originTranscriptPath,omitempty"`
+	Archived             bool                    `json:"archived,omitempty"`
+	ArchivedAt           string                  `json:"archivedAt,omitempty"`
+	IsGitRepo            bool                    `json:"isGitRepo"`
+	CanPush              bool                    `json:"canPush"`
+	PrimaryBranch        string                  `json:"primaryBranch,omitempty"`
+	PrimaryAhead         int                     `json:"primaryAhead,omitempty"`
+	WorkItemStatus       workflow.WorkItemStatus `json:"workItemStatus"`
+	State                ProgressState           `json:"state"`
+	RunID                string                  `json:"runId,omitempty"`
+	Mode                 string                  `json:"mode,omitempty"`
+	Provider             string                  `json:"provider,omitempty"`
+	RunStatus            string                  `json:"runStatus,omitempty"`
+	LiveProcess          bool                    `json:"liveProcess"`
+	OwnerPID             int                     `json:"ownerPid,omitempty"`
+	WorktreePath         string                  `json:"worktreePath,omitempty"`
+	LogPath              string                  `json:"logPath,omitempty"`
+	CurrentIteration     int                     `json:"currentIteration,omitempty"`
+	MaxIterations        int                     `json:"maxIterations,omitempty"`
+	DoneNodes            int                     `json:"doneNodes"`
+	TotalNodes           int                     `json:"totalNodes"`
+	ActiveNodeID         string                  `json:"activeNodeId,omitempty"`
+	ActiveStartedAt      string                  `json:"activeStartedAt,omitempty"`
+	TotalElapsedMs       int64                   `json:"totalElapsedMs"`
+	StatusLine           string                  `json:"statusLine"`
+	Commit               *WorkItemCommit         `json:"commit,omitempty"`
+	Integration          *WorkItemIntegration    `json:"integration,omitempty"`
+	DependsOn            []WorkItemDepProgress   `json:"dependsOn,omitempty"`
+	UpdatedAt            string                  `json:"updatedAt"`
+	Nodes                []NodeProgress          `json:"nodes"`
+	Edges                []WorkItemEdge          `json:"edges,omitempty"`
 }
 
 // NodeAttempt summarizes one executed scheduler turn for a DAG node.
@@ -135,6 +167,8 @@ type NodeProgress struct {
 	RetryCount       int                 `json:"retryCount"`
 	MaxRetries       int                 `json:"maxRetries"`
 	Summary          string              `json:"summary,omitempty"`
+	Acceptance       string              `json:"acceptance,omitempty"`
+	VerifyCommand    string              `json:"verifyCommand,omitempty"`
 	LastFailureLabel string              `json:"lastFailureLabel,omitempty"`
 	RetryReason      string              `json:"retryReason,omitempty"`
 	Attempts         []NodeAttempt       `json:"attempts,omitempty"`
@@ -229,9 +263,13 @@ func CollectOverview(ctx context.Context, wf *workflow.SQLiteService, workspaceP
 			if !ok {
 				continue
 			}
-			summary.WorkItemCount++
 			snap.Items = append(snap.Items, progress)
-			incrementCounts(&snap.Counts, progress.State)
+			if progress.Archived {
+				snap.Counts.Archived++
+			} else {
+				summary.WorkItemCount++
+				incrementCounts(&snap.Counts, progress.State)
+			}
 		}
 	}
 
@@ -308,16 +346,26 @@ func buildWorkItemProgress(
 			summary = timing.summary
 		}
 
+		verifyCmd := ""
+		if n.VerifySpec != nil && strings.TrimSpace(n.VerifySpec.Command) != "" {
+			if len(n.VerifySpec.Args) > 0 {
+				verifyCmd = strings.TrimSpace(n.VerifySpec.Command + " " + strings.Join(n.VerifySpec.Args, " "))
+			} else {
+				verifyCmd = strings.TrimSpace(n.VerifySpec.Command)
+			}
+		}
 		nodeProg := NodeProgress{
-			ID:         n.ID,
-			Title:      n.Title,
-			Role:       n.Role,
-			Status:     n.Status,
-			ElapsedMs:  timing.elapsedMs,
-			StartedAt:  timing.activeStartedAt,
-			RetryCount: n.RetryCount,
-			MaxRetries: n.MaxRetries,
-			Summary:    summary,
+			ID:            n.ID,
+			Title:         n.Title,
+			Role:          n.Role,
+			Status:        n.Status,
+			ElapsedMs:     timing.elapsedMs,
+			StartedAt:     timing.activeStartedAt,
+			RetryCount:    n.RetryCount,
+			MaxRetries:    n.MaxRetries,
+			Summary:       summary,
+			Acceptance:    strings.TrimSpace(n.Acceptance),
+			VerifyCommand: verifyCmd,
 		}
 		if n.RetryCount > 0 || n.Status == workflow.NodeBlocked || n.Status == workflow.NodeFailed {
 			nodeProg.LastFailureLabel = timing.lastFailureLabel
@@ -330,28 +378,71 @@ func buildWorkItemProgress(
 		nodes = append(nodes, nodeProg)
 	}
 
+	edges := make([]WorkItemEdge, 0, len(detail.Edges))
+	for _, e := range detail.Edges {
+		edges = append(edges, WorkItemEdge{
+			FromNodeID: e.FromNodeID,
+			ToNodeID:   e.ToNodeID,
+		})
+	}
+
 	state := deriveProgressState(*detail, runSnap, len(blockedNodes) > 0)
 	updatedAt := detail.UpdatedAt
 	if runSnap != nil && runSnap.Run.UpdatedAt > updatedAt {
 		updatedAt = runSnap.Run.UpdatedAt
 	}
 
+	var depProgress []WorkItemDepProgress
+	if len(detail.DependsOn) > 0 {
+		eval := scheduler.EvaluateWorkItemDependencies(ctx, wf, ws, detail.DependsOn)
+		depProgress = make([]WorkItemDepProgress, 0, len(eval.Items))
+		for _, depItem := range eval.Items {
+			depProjPath := depItem.WorkspaceRoot
+			if hasGitMarker(depItem.WorkspaceRoot) {
+				if primary, err := runner.ResolvePrimaryWorktree(depItem.WorkspaceRoot); err == nil && strings.TrimSpace(primary) != "" {
+					depProjPath = primary
+				}
+			}
+			depProgress = append(depProgress, WorkItemDepProgress{
+				WorkspacePath: depItem.WorkspaceRoot,
+				ProjectPath:   depProjPath,
+				ProjectLabel:  filepath.Base(depProjPath),
+				WorkItemID:    depItem.WorkItemID,
+				Title:         depItem.Title,
+				Require:       depItem.Require,
+				Status:        depItem.Status,
+				Satisfied:     depItem.Satisfied,
+				Failed:        depItem.Failed,
+				Pushed:        depItem.Pushed,
+				Reason:        depItem.Reason,
+			})
+		}
+	}
+
 	out := WorkItemProgress{
-		ID:             detail.ID,
-		Title:          detail.Title,
-		WorkspacePath:  ws,
-		ProjectPath:    projectPath,
-		ProjectLabel:   projectLabel,
-		IsGitRepo:      isGit,
-		PrimaryBranch:  gitSync.Branch,
-		PrimaryAhead:   gitSync.AheadCount,
-		WorkItemStatus: detail.Status,
-		State:          state,
-		DoneNodes:      doneCount,
-		TotalNodes:     len(detail.Nodes),
-		TotalElapsedMs: turnTiming.totalElapsedMs,
-		UpdatedAt:      updatedAt,
-		Nodes:          nodes,
+		ID:                   detail.ID,
+		Title:                detail.Title,
+		Objective:            strings.TrimSpace(detail.Objective),
+		WorkspacePath:        ws,
+		ProjectPath:          projectPath,
+		ProjectLabel:         projectLabel,
+		OriginClient:         strings.TrimSpace(detail.OriginClient),
+		OriginSessionID:      strings.TrimSpace(detail.OriginSessionID),
+		OriginTranscriptPath: resolveAntigravityTranscript(detail.OriginSessionID),
+		Archived:             strings.TrimSpace(detail.ArchivedAt) != "",
+		ArchivedAt:           strings.TrimSpace(detail.ArchivedAt),
+		IsGitRepo:            isGit,
+		PrimaryBranch:        gitSync.Branch,
+		PrimaryAhead:         gitSync.AheadCount,
+		WorkItemStatus:       detail.Status,
+		State:                state,
+		DoneNodes:            doneCount,
+		TotalNodes:           len(detail.Nodes),
+		TotalElapsedMs:       turnTiming.totalElapsedMs,
+		DependsOn:            depProgress,
+		UpdatedAt:            updatedAt,
+		Nodes:                nodes,
+		Edges:                edges,
 	}
 
 	if runSnap != nil {
@@ -560,6 +651,9 @@ func deriveProgressState(detail workflow.WorkItemDetail, runSnap *scheduler.RunS
 		return StateCancelled
 	}
 	if runSnap != nil && runSnap.LiveProcess {
+		if runSnap.Run.Status == "waiting" {
+			return StateWaiting
+		}
 		return StateRunning
 	}
 	if detail.Status == workflow.WorkBlocked || hasBlockedNode {
@@ -569,7 +663,7 @@ func deriveProgressState(detail workflow.WorkItemDetail, runSnap *scheduler.RunS
 		switch runSnap.Run.Status {
 		case "blocked", "failed", "human-gate":
 			return StateBlocked
-		case "stopped", "crashed", "running":
+		case "stopped", "crashed", "running", "waiting":
 			return StatePaused
 		}
 	}
@@ -588,6 +682,12 @@ func deriveStatusLine(
 	integration *WorkItemIntegration,
 ) string {
 	switch state {
+	case StateWaiting:
+		if runSnap != nil && strings.TrimSpace(runSnap.Run.SummaryText) != "" {
+			return strings.TrimSpace(runSnap.Run.SummaryText)
+		}
+		return "等待前置依赖工单完成"
+
 	case StateRunning:
 		if len(activeNodes) == 1 {
 			return fmt.Sprintf("正在执行 %s · %s", activeNodes[0].ID, activeNodes[0].Title)
@@ -652,6 +752,8 @@ func incrementCounts(c *OverviewCounts, state ProgressState) {
 	switch state {
 	case StateRunning:
 		c.Running++
+	case StateWaiting:
+		c.Waiting++
 	case StateBlocked:
 		c.Blocked++
 	case StatePaused:
@@ -669,19 +771,37 @@ func stateSortRank(state ProgressState) int {
 	switch state {
 	case StateRunning:
 		return 0
-	case StateBlocked:
+	case StateWaiting:
 		return 1
-	case StatePaused:
+	case StateBlocked:
 		return 2
-	case StateIdle:
+	case StatePaused:
 		return 3
-	case StateDone:
+	case StateIdle:
 		return 4
-	case StateCancelled:
+	case StateDone:
 		return 5
-	default:
+	case StateCancelled:
 		return 6
+	default:
+		return 7
 	}
+}
+
+func resolveAntigravityTranscript(sessionID string) string {
+	trimmed := strings.TrimSpace(sessionID)
+	if trimmed == "" || strings.Contains(trimmed, "/") || strings.Contains(trimmed, "\\") || strings.Contains(trimmed, "..") {
+		return ""
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	candidate := filepath.Join(home, ".gemini", "antigravity", "brain", trimmed, ".system_generated", "logs", "transcript.jsonl")
+	if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+		return candidate
+	}
+	return ""
 }
 
 func normalizeUniquePaths(paths []string) []string {

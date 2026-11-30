@@ -1,4 +1,11 @@
-export type ProgressState = 'running' | 'blocked' | 'paused' | 'idle' | 'done' | 'cancelled'
+export type ProgressState =
+  | 'running'
+  | 'waiting'
+  | 'blocked'
+  | 'paused'
+  | 'idle'
+  | 'done'
+  | 'cancelled'
 
 export type NodeStatus = 'pending' | 'active' | 'done' | 'blocked' | 'skipped' | 'failed'
 
@@ -12,11 +19,13 @@ export interface WorkspaceSummary {
 export interface OverviewCounts {
   total: number
   running: number
+  waiting: number
   blocked: number
   paused: number
   idle: number
   done: number
   cancelled: number
+  archived: number
 }
 
 export interface NodeAttempt {
@@ -42,9 +51,30 @@ export interface NodeProgress {
   retryCount: number
   maxRetries: number
   summary?: string
+  acceptance?: string
+  verifyCommand?: string
   lastFailureLabel?: string
   retryReason?: string
   attempts?: NodeAttempt[]
+}
+
+export interface WorkItemEdge {
+  fromNodeId: string
+  toNodeId: string
+}
+
+export interface WorkItemDepProgress {
+  workspacePath: string
+  projectPath: string
+  projectLabel: string
+  workItemId: string
+  title?: string
+  require: 'done' | 'pushed' | string
+  status: string
+  satisfied: boolean
+  failed: boolean
+  pushed: boolean
+  reason?: string
 }
 
 export interface WorkItemCommit {
@@ -72,9 +102,15 @@ export interface WorkItemIntegration {
 export interface WorkItemProgress {
   id: string
   title: string
+  objective?: string
   workspacePath: string
   projectPath: string
   projectLabel: string
+  originClient?: string
+  originSessionId?: string
+  originTranscriptPath?: string
+  archived?: boolean
+  archivedAt?: string
   isGitRepo: boolean
   canPush: boolean
   primaryBranch?: string
@@ -99,8 +135,10 @@ export interface WorkItemProgress {
   statusLine: string
   commit?: WorkItemCommit
   integration?: WorkItemIntegration
+  dependsOn?: WorkItemDepProgress[]
   updatedAt: string
   nodes: NodeProgress[]
+  edges?: WorkItemEdge[]
 }
 
 export interface OverviewSnapshot {
@@ -110,7 +148,16 @@ export interface OverviewSnapshot {
   items: WorkItemProgress[]
 }
 
-export type WorkItemActionKind = 'pause' | 'resume' | 'retry' | 'start' | 'cancel' | 'push'
+export type WorkItemActionKind =
+  | 'pause'
+  | 'resume'
+  | 'retry'
+  | 'start'
+  | 'start_now'
+  | 'cancel'
+  | 'push'
+  | 'archive'
+  | 'unarchive'
 
 export interface PushWorktreeResult {
   primaryWorktree: string
@@ -118,6 +165,15 @@ export interface PushWorktreeResult {
   remote?: string
   alreadyUpToDate: boolean
   output?: string
+}
+
+export interface WorkItemLogResponse {
+  logPath?: string
+  content: string
+  byteSize: number
+  truncated: boolean
+  liveProcess: boolean
+  updatedAt?: string
 }
 
 export interface ScanResponse {

@@ -35,6 +35,7 @@ type SelfReport struct {
 	Declared      bool   `json:"declared"`
 	ProgressMade  bool   `json:"progressMade"`
 	BlockedReason string `json:"blockedReason,omitempty"`
+	BlockerKind   string `json:"blockerKind,omitempty"` // none | retryable | permission | environment | needs-input
 	Summary       string `json:"summary,omitempty"`
 }
 

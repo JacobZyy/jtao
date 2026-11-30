@@ -3,6 +3,7 @@ import type {
   PushWorktreeResult,
   ScanResponse,
   WorkItemActionKind,
+  WorkItemLogResponse,
   WorkItemProgress,
 } from '../types/overview'
 
@@ -105,6 +106,19 @@ export function fetchOverview(): Promise<OverviewSnapshot> {
   return requestJson<OverviewSnapshot>('/api/overview')
 }
 
+export function fetchWorkItemLog(
+  workspacePath: string,
+  workItemId: string,
+  tailBytes = 32768
+): Promise<WorkItemLogResponse> {
+  const params = new URLSearchParams({
+    workspace: workspacePath,
+    workItemId,
+    tailBytes: String(tailBytes),
+  })
+  return requestJson<WorkItemLogResponse>(`/api/workitems/log?${params.toString()}`)
+}
+
 export function performWorkItemAction(item: WorkItemProgress, action: WorkItemActionKind): Promise<unknown> {
   if (action === 'pause') {
     return requestJson('/api/workitems/stop', {
@@ -129,6 +143,29 @@ export function performWorkItemAction(item: WorkItemProgress, action: WorkItemAc
       }),
     })
   }
+  if (action === 'start_now') {
+    if (item.runId) {
+      return requestJson('/api/workitems/resume', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          workspacePath: item.workspacePath,
+          workItemId: item.id,
+          runId: item.runId,
+          ignoreDependencies: true,
+        }),
+      })
+    }
+    return requestJson('/api/workitems/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workspacePath: item.workspacePath,
+        workItemId: item.id,
+        ignoreDependencies: true,
+      }),
+    })
+  }
   if (action === 'cancel') {
     return requestJson('/api/workitems/cancel', {
       method: 'POST',
@@ -148,6 +185,17 @@ export function performWorkItemAction(item: WorkItemProgress, action: WorkItemAc
       body: JSON.stringify({
         workspacePath: item.workspacePath,
         workItemId: item.id,
+      }),
+    })
+  }
+  if (action === 'archive' || action === 'unarchive') {
+    return requestJson('/api/workitems/archive', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workspacePath: item.workspacePath,
+        workItemId: item.id,
+        archived: action === 'archive',
       }),
     })
   }

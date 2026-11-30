@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -176,6 +177,12 @@ func (s *SQLiteService) CreateWorkItem(ctx context.Context, in CreateWorkItemInp
 		return WorkItemDetail{}, err
 	}
 
+	normalizedDeps, err := s.normalizeAndValidateWorkItemDependencies(ctx, in.WorkspaceRoot, id, in.DependsOn)
+	if err != nil {
+		return WorkItemDetail{}, err
+	}
+	depsJSON := marshalJSON(normalizedDeps, "[]")
+
 	route := strings.TrimSpace(in.Route)
 	if route == "" {
 		route = "implement"
@@ -209,10 +216,10 @@ func (s *SQLiteService) CreateWorkItem(ctx context.Context, in CreateWorkItemInp
 		INSERT INTO work_items (
 			id, title, objective, route, blueprint, status, is_active,
 			baseline_receipt_id, origin_client, origin_session_id, plan_md_path,
-			metadata_json, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '{}', ?, ?)
+			depends_on_json, metadata_json, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, '{}', ?, ?)
 	`, id, title, objective, route, blueprint, string(WorkActive), activeInt,
-		strings.TrimSpace(in.BaselineReceiptID), client, strings.TrimSpace(in.OriginSessionID), now, now)
+		strings.TrimSpace(in.BaselineReceiptID), client, strings.TrimSpace(in.OriginSessionID), depsJSON, now, now)
 	if err != nil {
 		return WorkItemDetail{}, fmt.Errorf("insert work_items: %w", err)
 	}
@@ -271,17 +278,17 @@ func (s *SQLiteService) GetWorkItem(ctx context.Context, workspaceRoot, workItem
 		return nil, err
 	}
 	var wi WorkItem
-	var statusStr string
+	var statusStr, depsRaw string
 	var isActiveInt int
 	err = db.QueryRowContext(ctx, `
 		SELECT id, title, objective, route, blueprint, status, is_active,
 		       baseline_receipt_id, origin_client, origin_session_id, plan_md_path,
-		       created_at, updated_at
+		       depends_on_json, archived_at, created_at, updated_at
 		FROM work_items WHERE id = ?
 	`, strings.TrimSpace(workItemID)).Scan(
 		&wi.ID, &wi.Title, &wi.Objective, &wi.Route, &wi.Blueprint, &statusStr, &isActiveInt,
 		&wi.BaselineReceiptID, &wi.OriginClient, &wi.OriginSessionID, &wi.PlanMDPath,
-		&wi.CreatedAt, &wi.UpdatedAt,
+		&depsRaw, &wi.ArchivedAt, &wi.CreatedAt, &wi.UpdatedAt,
 	)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -291,6 +298,7 @@ func (s *SQLiteService) GetWorkItem(ctx context.Context, workspaceRoot, workItem
 	}
 	wi.Status = WorkItemStatus(statusStr)
 	wi.IsActive = isActiveInt != 0
+	wi.DependsOn = unmarshalDependencies(depsRaw)
 
 	nodes, err := loadNodes(ctx, db, wi.ID)
 	if err != nil {
@@ -332,7 +340,7 @@ func (s *SQLiteService) ListWorkItems(ctx context.Context, workspaceRoot string,
 	query := `
 		SELECT id, title, objective, route, blueprint, status, is_active,
 		       baseline_receipt_id, origin_client, origin_session_id, plan_md_path,
-		       created_at, updated_at
+		       depends_on_json, archived_at, created_at, updated_at
 		FROM work_items
 	`
 	var args []any
@@ -356,17 +364,18 @@ func (s *SQLiteService) ListWorkItems(ctx context.Context, workspaceRoot string,
 	var out []WorkItem
 	for rows.Next() {
 		var wi WorkItem
-		var statusStr string
+		var statusStr, depsRaw string
 		var isActiveInt int
 		if err := rows.Scan(
 			&wi.ID, &wi.Title, &wi.Objective, &wi.Route, &wi.Blueprint, &statusStr, &isActiveInt,
 			&wi.BaselineReceiptID, &wi.OriginClient, &wi.OriginSessionID, &wi.PlanMDPath,
-			&wi.CreatedAt, &wi.UpdatedAt,
+			&depsRaw, &wi.ArchivedAt, &wi.CreatedAt, &wi.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
 		wi.Status = WorkItemStatus(statusStr)
 		wi.IsActive = isActiveInt != 0
+		wi.DependsOn = unmarshalDependencies(depsRaw)
 		out = append(out, wi)
 	}
 	return out, rows.Err()
@@ -401,6 +410,38 @@ func (s *SQLiteService) SetWorkItemStatus(ctx context.Context, workspaceRoot, wo
 		return WorkItemDetail{}, fmt.Errorf("work item not found: %s", workItemID)
 	}
 	detail, err := s.GetWorkItem(ctx, workspaceRoot, workItemID)
+	if err != nil {
+		return WorkItemDetail{}, err
+	}
+	return *detail, nil
+}
+
+// SetWorkItemArchived marks a terminal WorkItem (done or cancelled) as archived or unarchived.
+func (s *SQLiteService) SetWorkItemArchived(ctx context.Context, workspaceRoot, workItemID string, archived bool) (WorkItemDetail, error) {
+	existing, err := s.GetWorkItem(ctx, workspaceRoot, workItemID)
+	if err != nil {
+		return WorkItemDetail{}, err
+	}
+	if existing == nil {
+		return WorkItemDetail{}, fmt.Errorf("work item not found: %s", workItemID)
+	}
+	if archived && existing.Status != WorkDone && existing.Status != WorkCancelled {
+		return WorkItemDetail{}, fmt.Errorf("only terminal work items (done or cancelled) can be archived; current status=%s", existing.Status)
+	}
+
+	db, _, err := s.openDB(ctx, workspaceRoot)
+	if err != nil {
+		return WorkItemDetail{}, err
+	}
+	archivedAt := ""
+	if archived {
+		archivedAt = s.nowISO()
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE work_items SET archived_at = ?, is_active = CASE WHEN ? != '' THEN 0 ELSE is_active END, updated_at = ? WHERE id = ?`,
+		archivedAt, archivedAt, s.nowISO(), existing.ID); err != nil {
+		return WorkItemDetail{}, err
+	}
+	detail, err := s.GetWorkItem(ctx, workspaceRoot, existing.ID)
 	if err != nil {
 		return WorkItemDetail{}, err
 	}
@@ -971,4 +1012,160 @@ func mergeUniqueStrings(base, extra []string) []string {
 		}
 	}
 	return out
+}
+
+func unmarshalDependencies(raw string) []WorkItemDependency {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "[]" || trimmed == "null" {
+		return nil
+	}
+	var out []WorkItemDependency
+	if err := json.Unmarshal([]byte(trimmed), &out); err != nil {
+		return nil
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (s *SQLiteService) normalizeAndValidateWorkItemDependencies(
+	ctx context.Context,
+	workspaceRoot string,
+	selfID string,
+	deps []WorkItemDependency,
+) ([]WorkItemDependency, error) {
+	if len(deps) == 0 {
+		return nil, nil
+	}
+	absSelfWS, err := filepath.Abs(strings.TrimSpace(workspaceRoot))
+	if err != nil {
+		return nil, fmt.Errorf("resolve workspaceRoot for dependsOn: %w", err)
+	}
+	selfKey := absSelfWS + "::" + selfID
+	seen := make(map[string]struct{}, len(deps))
+	normalized := make([]WorkItemDependency, 0, len(deps))
+
+	for _, rawDep := range deps {
+		depID, err := CanonicalWorkItemID(rawDep.WorkItemID)
+		if err != nil {
+			return nil, fmt.Errorf("invalid dependsOn workItemId %q: %w", rawDep.WorkItemID, err)
+		}
+		depWS := strings.TrimSpace(rawDep.WorkspaceRoot)
+		if depWS == "" {
+			depWS = absSelfWS
+		} else {
+			depWS, err = filepath.Abs(depWS)
+			if err != nil {
+				return nil, fmt.Errorf("resolve dependsOn workspaceRoot %q: %w", rawDep.WorkspaceRoot, err)
+			}
+		}
+		req := strings.ToLower(strings.TrimSpace(rawDep.Require))
+		if req == "" {
+			req = "done"
+		}
+		if req != "done" && req != "pushed" {
+			return nil, fmt.Errorf("invalid dependsOn require %q (expected done or pushed)", rawDep.Require)
+		}
+
+		depKey := depWS + "::" + depID
+		if depKey == selfKey {
+			return nil, fmt.Errorf("work item %s cannot depend on itself", selfID)
+		}
+		if _, dup := seen[depKey]; dup {
+			continue
+		}
+		seen[depKey] = struct{}{}
+
+		if !HasWorkflowDB(depWS) {
+			return nil, fmt.Errorf("upstream work item %s not found in %s (no workflow.db)", depID, depWS)
+		}
+		upstream, err := s.GetWorkItem(ctx, depWS, depID)
+		if err != nil {
+			return nil, fmt.Errorf("load upstream work item %s in %s: %w", depID, depWS, err)
+		}
+		if upstream == nil {
+			return nil, fmt.Errorf("upstream work item %s not found in %s", depID, depWS)
+		}
+
+		// DFS cycle check across workspaces to prevent circular WorkItem dependencies.
+		visited := map[string]bool{selfKey: true}
+		if err := s.checkWorkItemCycle(ctx, depWS, upstream, selfKey, visited); err != nil {
+			return nil, err
+		}
+
+		normalized = append(normalized, WorkItemDependency{
+			WorkspaceRoot: depWS,
+			WorkItemID:    depID,
+			Require:       req,
+		})
+	}
+	return normalized, nil
+}
+
+func (s *SQLiteService) checkWorkItemCycle(
+	ctx context.Context,
+	currentWS string,
+	current *WorkItemDetail,
+	targetKey string,
+	visited map[string]bool,
+) error {
+	if current == nil {
+		return nil
+	}
+	currKey := currentWS + "::" + current.ID
+	if visited[currKey] {
+		return nil
+	}
+	visited[currKey] = true
+	for _, dep := range current.DependsOn {
+		depWS := strings.TrimSpace(dep.WorkspaceRoot)
+		if depWS == "" {
+			depWS = currentWS
+		} else if abs, err := filepath.Abs(depWS); err == nil {
+			depWS = abs
+		}
+		depKey := depWS + "::" + dep.WorkItemID
+		if depKey == targetKey {
+			return fmt.Errorf("work item dependency cycle detected via %s (%s)", dep.WorkItemID, depWS)
+		}
+		if !HasWorkflowDB(depWS) {
+			continue
+		}
+		next, err := s.GetWorkItem(ctx, depWS, dep.WorkItemID)
+		if err != nil || next == nil {
+			continue
+		}
+		if err := s.checkWorkItemCycle(ctx, depWS, next, targetKey, visited); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// FindWorkspaceForWorkItem locates the registered workspace containing workItemID
+// without creating workflow.db files in workspaces that do not already have one.
+func (s *SQLiteService) FindWorkspaceForWorkItem(ctx context.Context, preferredWorkspace, workItemID string) (string, error) {
+	trimmedID := strings.TrimSpace(workItemID)
+	if trimmedID == "" {
+		return strings.TrimSpace(preferredWorkspace), nil
+	}
+	if pref := strings.TrimSpace(preferredWorkspace); pref != "" && HasWorkflowDB(pref) {
+		if wi, err := s.GetWorkItem(ctx, pref, trimmedID); err == nil && wi != nil {
+			return pref, nil
+		}
+	}
+	workspaces, err := ListRegisteredWorkspaces()
+	if err != nil {
+		return strings.TrimSpace(preferredWorkspace), nil
+	}
+	for _, ws := range workspaces {
+		if !HasWorkflowDB(ws) {
+			continue
+		}
+		if wi, err := s.GetWorkItem(ctx, ws, trimmedID); err == nil && wi != nil {
+			return ws, nil
+		}
+	}
+	return strings.TrimSpace(preferredWorkspace), nil
 }

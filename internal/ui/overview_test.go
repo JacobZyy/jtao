@@ -850,3 +850,109 @@ func TestCollectOverviewSurfacesNodeRetryReasonAndAttempts(t *testing.T) {
 		t.Fatalf("unexpected attempt payloads: %+v", node.Attempts)
 	}
 }
+
+func TestServerArchiveAndWorkItemLogEndpoints(t *testing.T) {
+	ctx := context.Background()
+	wf := workflow.NewService()
+	defer wf.Close()
+
+	ws := t.TempDir()
+	if _, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+		WorkspaceRoot:   ws,
+		ID:              "wi-archive-test",
+		Title:           "Archive & Log Test",
+		Objective:       "Test archive and log tail",
+		OriginClient:    "antigravity",
+		OriginSessionID: "sess-1234",
+		Nodes: []workflow.TaskNode{
+			{ID: "n1", Title: "Step 1", Role: "implementer"},
+			{ID: "n2", Title: "Step 2", Role: "verifier"},
+		},
+		Edges: []workflow.TaskEdge{{FromNodeID: "n1", ToNodeID: "n2"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Write a fake run and log file.
+	db, err := wf.DB(ctx, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO runs (id, work_item_id, mode, provider, status, created_at, updated_at)
+		VALUES ('run:solo:logtest', 'wi-archive-test', 'solo', 'codex', 'done', ?, ?)
+	`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	wfDir, err := workflow.ResolveWorkflowDir(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logPath := scheduler.RunLogPath(wfDir, "run:solo:logtest")
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(logPath, []byte("line-1\nline-2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := &Server{
+		Workflow: wf,
+		ResolveWorkspaces: func() ([]string, error) {
+			return []string{ws}, nil
+		},
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Archiving non-terminal work item must be rejected (409).
+	body := strings.NewReader(`{"workspacePath":"` + ws + `","workItemId":"wi-archive-test","archived":true}`)
+	resp, err := http.Post(ts.URL+"/api/workitems/archive", "application/json", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 when archiving active work item, got %d", resp.StatusCode)
+	}
+
+	// Mark terminal done, then archive succeeds.
+	if _, err := wf.SetWorkItemStatus(ctx, ws, "wi-archive-test", workflow.WorkDone, true); err != nil {
+		t.Fatal(err)
+	}
+	body = strings.NewReader(`{"workspacePath":"` + ws + `","workItemId":"wi-archive-test","archived":true}`)
+	resp, err = http.Post(ts.URL+"/api/workitems/archive", "application/json", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 archiving done work item, got %d", resp.StatusCode)
+	}
+
+	snap := CollectOverview(ctx, wf, []string{ws})
+	if snap.Counts.Archived != 1 || snap.Counts.Total != 0 {
+		t.Fatalf("expected Counts.Archived=1 and Counts.Total=0, got %+v", snap.Counts)
+	}
+	if len(snap.Items) != 1 || !snap.Items[0].Archived || len(snap.Items[0].Edges) != 1 || snap.Items[0].OriginSessionID != "sess-1234" {
+		t.Fatalf("unexpected overview item metadata: %+v", snap.Items)
+	}
+
+	// Fetch log endpoint.
+	logResp, err := http.Get(ts.URL + "/api/workitems/log?workspace=" + ws + "&workItemId=wi-archive-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logResp.Body.Close()
+	if logResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from /api/workitems/log, got %d", logResp.StatusCode)
+	}
+	var logPayload WorkItemLogResponse
+	if err := json.NewDecoder(logResp.Body).Decode(&logPayload); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(logPayload.Content, "line-2") {
+		t.Fatalf("expected log content to include line-2, got %q", logPayload.Content)
+	}
+}
