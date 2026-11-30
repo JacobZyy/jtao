@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/JacobZyy/jtao/internal/runner"
 	"github.com/JacobZyy/jtao/internal/scheduler"
 	"github.com/JacobZyy/jtao/internal/workflow"
 )
@@ -59,6 +60,7 @@ type WorkItemCommit struct {
 	Message    string `json:"message,omitempty"`
 	Branch     string `json:"branch,omitempty"`
 	Integrated bool   `json:"integrated"`
+	Pushed     bool   `json:"pushed"`
 }
 
 // WorkItemProgress summarizes one WorkItem's progress and its DAG nodes.
@@ -68,6 +70,9 @@ type WorkItemProgress struct {
 	WorkspacePath    string                  `json:"workspacePath"`
 	ProjectLabel     string                  `json:"projectLabel"`
 	IsGitRepo        bool                    `json:"isGitRepo"`
+	CanPush          bool                    `json:"canPush"`
+	PrimaryBranch    string                  `json:"primaryBranch,omitempty"`
+	PrimaryAhead     int                     `json:"primaryAhead,omitempty"`
 	WorkItemStatus   workflow.WorkItemStatus `json:"workItemStatus"`
 	State            ProgressState           `json:"state"`
 	RunID            string                  `json:"runId,omitempty"`
@@ -133,8 +138,14 @@ func CollectOverview(ctx context.Context, wf *workflow.SQLiteService, workspaceP
 		summary.WorkItemCount = len(items)
 		snap.Workspaces = append(snap.Workspaces, summary)
 
+		var gitSync runner.PrimaryGitSync
+		isGit := hasGitMarker(ws)
+		if isGit {
+			gitSync = runner.InspectPrimaryGitSync(ws)
+		}
+
 		for _, wi := range items {
-			progress, ok := buildWorkItemProgress(ctx, wf, ws, labels[ws], wi)
+			progress, ok := buildWorkItemProgress(ctx, wf, ws, labels[ws], isGit, gitSync, wi)
 			if !ok {
 				continue
 			}
@@ -162,6 +173,8 @@ func buildWorkItemProgress(
 	wf *workflow.SQLiteService,
 	ws string,
 	projectLabel string,
+	isGit bool,
+	gitSync runner.PrimaryGitSync,
 	wi workflow.WorkItem,
 ) (WorkItemProgress, bool) {
 	runSnap, _ := scheduler.InspectRun(ctx, wf, ws, "", wi.ID)
@@ -225,7 +238,9 @@ func buildWorkItemProgress(
 		Title:          detail.Title,
 		WorkspacePath:  ws,
 		ProjectLabel:   projectLabel,
-		IsGitRepo:      hasGitMarker(ws),
+		IsGitRepo:      isGit,
+		PrimaryBranch:  gitSync.Branch,
+		PrimaryAhead:   gitSync.AheadCount,
 		WorkItemStatus: detail.Status,
 		State:          state,
 		DoneNodes:      doneCount,
@@ -252,13 +267,23 @@ func buildWorkItemProgress(
 			if len(short) > 8 {
 				short = short[:8]
 			}
+			pushed := wt.Integrated && runner.IsCommitPushed(gitSync.PrimaryWorktree, hash, gitSync.RemoteRef)
 			out.Commit = &WorkItemCommit{
 				Hash:       hash,
 				ShortHash:  short,
 				Message:    strings.TrimSpace(wt.IntegratedMessage),
 				Branch:     strings.TrimSpace(wt.IntegratedBranch),
 				Integrated: wt.Integrated,
+				Pushed:     pushed,
 			}
+		}
+	}
+
+	if isGit && gitSync.HasRemote && gitSync.Branch != "" {
+		if out.Commit != nil {
+			out.CanPush = out.Commit.Integrated && !out.Commit.Pushed
+		} else {
+			out.CanPush = gitSync.RemoteRef == "" || gitSync.AheadCount > 0
 		}
 	}
 

@@ -37,6 +37,7 @@ export interface WorkItemCommit {
   message?: string
   branch?: string
   integrated: boolean
+  pushed: boolean
 }
 
 export interface WorkItemProgress {
@@ -45,6 +46,9 @@ export interface WorkItemProgress {
   workspacePath: string
   projectLabel: string
   isGitRepo: boolean
+  canPush: boolean
+  primaryBranch?: string
+  primaryAhead?: number
   workItemStatus: string
   state: ProgressState
   runId?: string

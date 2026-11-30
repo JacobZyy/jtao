@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -455,4 +456,90 @@ func TestCancelWorkItemTransitionsToTerminalStateAndBlocksRestart(t *testing.T) 
 func jsonQuote(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
+}
+
+func TestOverviewCommitPushedStatusHidesPushButton(t *testing.T) {
+	ctx := context.Background()
+	repo := t.TempDir()
+	bare := t.TempDir()
+
+	runGitCmd := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v in %s failed: %v (%s)", args, dir, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	runGitCmd(bare, "init", "--bare")
+	runGitCmd(repo, "init", "-b", "main")
+	runGitCmd(repo, "config", "user.name", "Test User")
+	runGitCmd(repo, "config", "user.email", "test@example.com")
+	runGitCmd(repo, "remote", "add", "origin", bare)
+	if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(repo, "add", "a.txt")
+	runGitCmd(repo, "commit", "-m", "chore: init")
+	runGitCmd(repo, "push", "-u", "origin", "main")
+
+	// Create a new local commit that has NOT been pushed to origin yet.
+	if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(repo, "commit", "-am", "feat(jtao): integrated local commit")
+	commitSHA := runGitCmd(repo, "rev-parse", "HEAD")
+
+	wf := workflow.NewService()
+	defer wf.Close()
+	if _, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+		WorkspaceRoot: repo,
+		ID:            "wi-push-state",
+		Title:         "Push state verification",
+		Objective:     "Verify committed vs pushed status",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wf.SetWorkItemStatus(ctx, repo, "wi-push-state", workflow.WorkDone, true); err != nil {
+		t.Fatal(err)
+	}
+	db, err := wf.DB(ctx, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wtJSON, _ := json.Marshal(runner.WorktreeHandle{
+		Enabled:           true,
+		Integrated:        true,
+		IntegratedCommit:  commitSHA,
+		IntegratedMessage: "feat(jtao): integrated local commit",
+		IntegratedBranch:  "main",
+	})
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO runs (id, work_item_id, mode, provider, status, worktree_json, created_at, updated_at)
+		VALUES ('run:solo:pushed', 'wi-push-state', 'solo', 'codex', 'done', ?, ?, ?)
+	`, string(wtJSON), now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Before push: integrated=true, pushed=false, canPush=true.
+	before := CollectOverview(ctx, wf, []string{repo})
+	if len(before.Items) != 1 || before.Items[0].Commit == nil {
+		t.Fatalf("expected item with commit metadata, got %+v", before.Items)
+	}
+	if !before.Items[0].Commit.Integrated || before.Items[0].Commit.Pushed || !before.Items[0].CanPush {
+		t.Fatalf("expected committed-not-pushed before push, got canPush=%v commit=%+v", before.Items[0].CanPush, before.Items[0].Commit)
+	}
+
+	// Push primary worktree -> now pushed=true and canPush=false (Push button hidden).
+	if _, err := runner.PushPrimaryWorktree(ctx, repo); err != nil {
+		t.Fatalf("PushPrimaryWorktree: %v", err)
+	}
+	after := CollectOverview(ctx, wf, []string{repo})
+	if !after.Items[0].Commit.Pushed || after.Items[0].CanPush {
+		t.Fatalf("expected pushed=true and canPush=false after push, got canPush=%v commit=%+v", after.Items[0].CanPush, after.Items[0].Commit)
+	}
 }

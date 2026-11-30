@@ -244,11 +244,17 @@ export const WorkItemCard = memo(function WorkItemCard({
                 </button>
               )
             ) : null}
-            {item.isGitRepo && !confirmCancel ? (
+            {item.canPush && !confirmCancel ? (
               <button
                 type="button"
                 disabled={busy}
-                title="推送主 worktree 当前分支到远端 (git push)"
+                title={
+                  item.primaryBranch
+                    ? `推送主 worktree 分支 ${item.primaryBranch}${
+                        item.primaryAhead && item.primaryAhead > 0 ? `（待推送 ${item.primaryAhead} 个提交）` : ''
+                      }`
+                    : '推送主 worktree 当前分支到远端 (git push)'
+                }
                 className="btn btn-xs btn-info btn-soft"
                 onClick={event => {
                   event.stopPropagation()
@@ -310,7 +316,11 @@ export const WorkItemCard = memo(function WorkItemCard({
             <button
               type="button"
               className={`badge badge-xs badge-soft shrink-0 cursor-pointer gap-1 font-mono ${
-                item.commit.integrated ? 'badge-success' : 'badge-warning'
+                !item.commit.integrated
+                  ? 'badge-warning'
+                  : item.commit.pushed
+                    ? 'badge-success'
+                    : 'badge-info'
               }`}
               title={`点击复制完整提交哈希：${item.commit.hash}`}
               onClick={event => {
@@ -318,7 +328,9 @@ export const WorkItemCard = memo(function WorkItemCard({
                 onCopyHash(item.commit!.hash, item.commit!.shortHash)
               }}
             >
-              <span>{item.commit.integrated ? '已合入' : '待合入'}</span>
+              <span>
+                {!item.commit.integrated ? '待合入' : item.commit.pushed ? '已推送' : '已提交待推送'}
+              </span>
               <span>{item.commit.shortHash}</span>
             </button>
             {item.commit.branch ? (

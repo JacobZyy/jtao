@@ -57,6 +57,74 @@ type PushWorktreeResult struct {
 	Output          string `json:"output,omitempty"`
 }
 
+// PrimaryGitSync describes the local push/sync status of a repository's primary worktree
+// using only local Git refs (zero network I/O).
+type PrimaryGitSync struct {
+	PrimaryWorktree string
+	Branch          string
+	RemoteRef       string
+	HasRemote       bool
+	AheadCount      int
+}
+
+// InspectPrimaryGitSync inspects the primary worktree's branch and local remote-tracking ref
+// to determine whether commits are pending push without making any network calls.
+func InspectPrimaryGitSync(workspacePath string) PrimaryGitSync {
+	primaryDir, err := ResolvePrimaryWorktree(workspacePath)
+	if err != nil {
+		return PrimaryGitSync{}
+	}
+	branch, err := runGit(primaryDir, "symbolic-ref", "--quiet", "--short", "HEAD")
+	if err != nil || strings.TrimSpace(branch) == "" {
+		return PrimaryGitSync{PrimaryWorktree: primaryDir}
+	}
+
+	sync := PrimaryGitSync{
+		PrimaryWorktree: primaryDir,
+		Branch:          branch,
+	}
+
+	if upstream, uErr := runGit(primaryDir, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"); uErr == nil && strings.TrimSpace(upstream) != "" {
+		sync.RemoteRef = strings.TrimSpace(upstream)
+		sync.HasRemote = true
+	} else {
+		originRef := "refs/remotes/origin/" + branch
+		if _, vErr := runGit(primaryDir, "rev-parse", "--verify", "--quiet", originRef); vErr == nil {
+			sync.RemoteRef = originRef
+			sync.HasRemote = true
+		} else if _, rErr := runGit(primaryDir, "remote", "get-url", "origin"); rErr == nil {
+			sync.HasRemote = true
+		}
+	}
+
+	if sync.RemoteRef != "" {
+		if countOut, cErr := runGit(primaryDir, "rev-list", "--count", sync.RemoteRef+"..HEAD"); cErr == nil {
+			var count int
+			if _, scanErr := fmt.Sscanf(strings.TrimSpace(countOut), "%d", &count); scanErr == nil && count >= 0 {
+				sync.AheadCount = count
+			}
+		}
+	} else if sync.HasRemote {
+		if countOut, cErr := runGit(primaryDir, "rev-list", "--count", "HEAD"); cErr == nil {
+			var count int
+			if _, scanErr := fmt.Sscanf(strings.TrimSpace(countOut), "%d", &count); scanErr == nil && count >= 0 {
+				sync.AheadCount = count
+			}
+		}
+	}
+
+	return sync
+}
+
+// IsCommitPushed reports whether commitSHA is already contained in remoteRef locally.
+func IsCommitPushed(primaryDir, commitSHA, remoteRef string) bool {
+	if strings.TrimSpace(primaryDir) == "" || strings.TrimSpace(commitSHA) == "" || strings.TrimSpace(remoteRef) == "" {
+		return false
+	}
+	_, err := runGit(primaryDir, "merge-base", "--is-ancestor", commitSHA, remoteRef)
+	return err == nil
+}
+
 // ResolvePrimaryWorktree returns the repository's primary (main) worktree directory
 // whether dir is already the primary worktree or a linked worktree.
 func ResolvePrimaryWorktree(dir string) (string, error) {
