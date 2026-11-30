@@ -3,6 +3,8 @@
   themes:
     light --default,
     dark --prefersdark,
+    caramellatte,
+    garden,
     silk,
     nord,
     lofi,
@@ -16,6 +18,8 @@
     coffee,
     abyss;
 }
+@plugin "./themes/catppuccin.mjs";
+@import "./themes/eyecare.css";
 
 @layer base {
   html,
