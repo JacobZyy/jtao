@@ -513,41 +513,80 @@ export const WorkItemCard = memo(function WorkItemCard({
         ) : null}
 
         {expanded && item.nodes.length > 0 ? (
-          <div className="mt-1 grid grid-cols-1 gap-x-5 gap-y-1.5 border-t border-base-300 pt-3 sm:grid-cols-2">
+          <div className="mt-1 grid grid-cols-1 gap-x-5 gap-y-2 border-t border-base-300 pt-3 sm:grid-cols-2">
             {item.nodes.map(node => {
               const nodeVis = NODE_VISUALS[node.status]
               const isLiveNode = node.status === 'active' && Boolean(node.startedAt) && item.liveProcess
+              const retryTooltip = node.retryReason
+                ? `第 ${node.retryCount} 次重试（上限 ${node.maxRetries} 次）\n上次原因：${
+                    node.lastFailureLabel ? `[${node.lastFailureLabel}] ` : ''
+                  }${node.retryReason}\n点击查看每次尝试详情`
+                : `第 ${node.retryCount} 次重试（上限 ${node.maxRetries} 次），点击查看详情`
               return (
-                <div
-                  key={node.id}
-                  className="flex min-w-0 items-center justify-between gap-2 text-xs"
-                  title={node.summary || node.title}
-                >
-                  <span className="flex min-w-0 items-center gap-1.5">
-                    <span className={`w-3 shrink-0 text-center font-mono ${nodeVis.glyphClass}`}>
-                      {nodeVis.glyph}
-                    </span>
-                    <span className="shrink-0 font-mono text-base-content/50">{node.id}</span>
-                    <span
-                      className={`truncate ${
-                        node.status === 'pending' ? 'text-base-content/55' : 'text-base-content'
-                      }`}
-                    >
-                      {node.title}
-                    </span>
-                  </span>
-                  <span className="flex shrink-0 items-center gap-1.5 font-mono tabular-nums text-base-content/55">
-                    {node.retryCount > 0 ? (
-                      <span className="text-warning">
-                        retry {node.retryCount}/{node.maxRetries}
+                <div key={node.id} className="min-w-0 space-y-0.5 text-xs">
+                  <div
+                    className="flex min-w-0 items-center justify-between gap-2"
+                    title={node.summary || node.title}
+                  >
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <span className={`w-3 shrink-0 text-center font-mono ${nodeVis.glyphClass}`}>
+                        {nodeVis.glyph}
                       </span>
-                    ) : null}
-                    <LiveElapsed
-                      startedAt={node.startedAt}
-                      baseElapsedMs={node.elapsedMs}
-                      active={isLiveNode}
-                    />
-                  </span>
+                      <span className="shrink-0 font-mono text-base-content/50">{node.id}</span>
+                      <span
+                        className={`truncate ${
+                          node.status === 'pending' ? 'text-base-content/55' : 'text-base-content'
+                        }`}
+                      >
+                        {node.title}
+                      </span>
+                    </span>
+                    <span className="flex shrink-0 items-center gap-1.5 font-mono tabular-nums text-base-content/55">
+                      {node.retryCount > 0 ? (
+                        <button
+                          type="button"
+                          className="badge badge-xs badge-soft badge-warning cursor-pointer font-mono"
+                          title={retryTooltip}
+                          onClick={event => {
+                            event.stopPropagation()
+                            onInspect(item)
+                          }}
+                        >
+                          重试 {node.retryCount}/{node.maxRetries}
+                        </button>
+                      ) : null}
+                      <span
+                        title={
+                          node.retryCount > 0
+                            ? '该节点所有尝试的累计耗时（点击「重试」查看各次明细）'
+                            : undefined
+                        }
+                      >
+                        <LiveElapsed
+                          startedAt={node.startedAt}
+                          baseElapsedMs={node.elapsedMs}
+                          active={isLiveNode}
+                        />
+                      </span>
+                    </span>
+                  </div>
+                  {node.retryCount > 0 && (node.lastFailureLabel || node.retryReason) ? (
+                    <button
+                      type="button"
+                      className="flex w-full cursor-pointer items-center gap-1 pl-4.5 text-left text-[11px] text-warning/85 hover:text-warning"
+                      title={retryTooltip}
+                      onClick={event => {
+                        event.stopPropagation()
+                        onInspect(item)
+                      }}
+                    >
+                      <span className="shrink-0">↳</span>
+                      <span className="truncate">
+                        {node.lastFailureLabel ? `${node.lastFailureLabel}：` : '上次重试：'}
+                        {node.retryReason || '点击查看详情'}
+                      </span>
+                    </button>
+                  ) : null}
                 </div>
               )
             })}

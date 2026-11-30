@@ -149,6 +149,9 @@ export const WorkItemInfoModal = memo(function WorkItemInfoModal({
   )
 
   const stateMeta = item ? STATE_META[item.state] : null
+  const retriedNodes = item
+    ? item.nodes.filter(node => node.retryCount > 0 || (node.attempts && node.attempts.length > 1))
+    : []
   const modalStateLabel =
     item && stateMeta
       ? item.state === 'blocked' && item.integration
@@ -242,6 +245,80 @@ export const WorkItemInfoModal = memo(function WorkItemInfoModal({
                   <pre className="max-h-40 overflow-auto rounded bg-base-100/90 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-base-content/85">
                     {item.integration.detail}
                   </pre>
+                </div>
+              ) : null}
+              {retriedNodes.length > 0 ? (
+                <div className="space-y-2 rounded-box border border-warning/30 bg-warning/8 p-3">
+                  <div className="text-xs font-semibold text-warning">节点重试记录</div>
+                  <div className="space-y-2">
+                    {retriedNodes.map(node => (
+                      <div key={node.id} className="space-y-1.5 rounded bg-base-100/85 p-2.5 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="min-w-0 truncate font-mono font-medium text-base-content">
+                            {node.id}
+                          </span>
+                          <span className="badge badge-xs badge-soft badge-warning shrink-0 font-mono">
+                            重试 {node.retryCount}/{node.maxRetries}
+                          </span>
+                        </div>
+                        {node.attempts && node.attempts.length > 0 ? (
+                          <div className="space-y-1.5">
+                            {node.attempts.map(attempt => {
+                              const isRunningAttempt = attempt.phaseState === 'started'
+                              const isSuccessAttempt = attempt.outcome === 'success'
+                              return (
+                                <div
+                                  key={`${node.id}-${attempt.attempt}-${attempt.iteration}`}
+                                  className="rounded bg-base-200/70 px-2.5 py-1.5 text-[11px]"
+                                >
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <span className="flex items-center gap-1.5 font-mono text-base-content/80">
+                                      <span>第 {attempt.attempt} 次</span>
+                                      {isRunningAttempt ? (
+                                        <span className="badge badge-xs badge-soft badge-primary">
+                                          执行中
+                                        </span>
+                                      ) : isSuccessAttempt ? (
+                                        <span className="badge badge-xs badge-soft badge-success">
+                                          通过
+                                        </span>
+                                      ) : (
+                                        <span className="badge badge-xs badge-soft badge-warning">
+                                          {attempt.failureLabel || attempt.outcome || attempt.phaseState}
+                                        </span>
+                                      )}
+                                      {attempt.failureClass && attempt.failureClass !== 'none' ? (
+                                        <span className="text-base-content/45">
+                                          ({attempt.failureClass})
+                                        </span>
+                                      ) : null}
+                                    </span>
+                                    <span className="font-mono tabular-nums text-base-content/55">
+                                      {attempt.elapsedMs > 0
+                                        ? formatDurationMs(attempt.elapsedMs)
+                                        : isRunningAttempt
+                                          ? '进行中'
+                                          : '—'}
+                                    </span>
+                                  </div>
+                                  {attempt.reason ? (
+                                    <p className="mt-1 whitespace-pre-wrap break-words text-base-content/75">
+                                      {attempt.reason}
+                                    </p>
+                                  ) : null}
+                                </div>
+                              )
+                            })}
+                          </div>
+                        ) : node.retryReason ? (
+                          <p className="whitespace-pre-wrap break-words text-[11px] text-base-content/75">
+                            {node.lastFailureLabel ? `[${node.lastFailureLabel}] ` : ''}
+                            {node.retryReason}
+                          </p>
+                        ) : null}
+                      </div>
+                    ))}
+                  </div>
                 </div>
               ) : null}
               <InfoRow

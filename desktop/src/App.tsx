@@ -12,19 +12,28 @@ import { WorkItemInfoModal } from './components/WorkItemInfoModal'
 import { useOverviewStream } from './hooks/useOverviewStream'
 import type {
   OverviewCounts,
-  ProgressState,
   PushWorktreeResult,
   WorkItemActionKind,
   WorkItemProgress,
 } from './types/overview'
 import { workItemKey } from './utils/format'
 
-type FilterKey = 'all' | ProgressState
+type FilterKey =
+  | 'all'
+  | 'running'
+  | 'blocked'
+  | 'paused'
+  | 'idle'
+  | 'to_push'
+  | 'pushed'
+  | 'done_other'
+  | 'cancelled'
 
 interface FilterDef {
   key: FilterKey
   label: string
   alwaysShow: boolean
+  highlightDotClass?: string
 }
 
 const FILTER_DEFS: readonly FilterDef[] = [
@@ -33,9 +42,37 @@ const FILTER_DEFS: readonly FilterDef[] = [
   { key: 'blocked', label: '阻塞', alwaysShow: true },
   { key: 'paused', label: '已暂停', alwaysShow: false },
   { key: 'idle', label: '待开始', alwaysShow: true },
-  { key: 'done', label: '已完成', alwaysShow: true },
+  { key: 'to_push', label: '待推送', alwaysShow: true, highlightDotClass: 'status-info' },
+  { key: 'pushed', label: '已推送', alwaysShow: true },
+  { key: 'done_other', label: '其他完成', alwaysShow: false },
   { key: 'cancelled', label: '已终止', alwaysShow: false },
 ]
+
+function isDoneToPush(item: WorkItemProgress): boolean {
+  if (item.state !== 'done') {
+    return false
+  }
+  return item.canPush || Boolean(item.commit?.integrated && !item.commit.pushed)
+}
+
+function isDonePushed(item: WorkItemProgress): boolean {
+  return item.state === 'done' && Boolean(item.commit?.pushed)
+}
+
+function matchesFilter(item: WorkItemProgress, key: FilterKey): boolean {
+  switch (key) {
+    case 'all':
+      return true
+    case 'to_push':
+      return isDoneToPush(item)
+    case 'pushed':
+      return isDonePushed(item)
+    case 'done_other':
+      return item.state === 'done' && !isDoneToPush(item) && !isDonePushed(item)
+    default:
+      return item.state === key
+  }
+}
 
 const ACTION_LABELS: Record<WorkItemActionKind, string> = {
   pause: '已发送暂停信号',
@@ -50,13 +87,6 @@ interface ToastMessage {
   id: number
   kind: 'success' | 'error'
   text: string
-}
-
-function countForFilter(counts: OverviewCounts, key: FilterKey): number {
-  if (key === 'all') {
-    return counts.total
-  }
-  return counts[key]
 }
 
 export function App() {
@@ -209,12 +239,36 @@ export function App() {
     cancelled: 0,
   }
 
+  const allItems = snapshot?.items ?? []
+  const filterCounts: Record<FilterKey, number> = {
+    all: allItems.length,
+    running: 0,
+    blocked: 0,
+    paused: 0,
+    idle: 0,
+    to_push: 0,
+    pushed: 0,
+    done_other: 0,
+    cancelled: 0,
+  }
+  for (const item of allItems) {
+    if (item.state === 'done') {
+      if (isDoneToPush(item)) {
+        filterCounts.to_push++
+      } else if (isDonePushed(item)) {
+        filterCounts.pushed++
+      } else {
+        filterCounts.done_other++
+      }
+    } else {
+      filterCounts[item.state]++
+    }
+  }
+
   const effectiveProject =
     project !== 'all' && workspaces.some(ws => ws.path === project) ? project : 'all'
 
-  const statusFilteredItems = (snapshot?.items ?? []).filter(
-    item => filter === 'all' || item.state === filter
-  )
+  const statusFilteredItems = allItems.filter(item => matchesFilter(item, filter))
 
   const projectCounts = new Map<string, number>()
   for (const item of statusFilteredItems) {
@@ -232,7 +286,7 @@ export function App() {
   const workspaceErrors = workspaces.filter(ws => Boolean(ws.error))
 
   const visibleFilterDefs = FILTER_DEFS.filter(
-    def => def.alwaysShow || countForFilter(counts, def.key) > 0 || filter === def.key
+    def => def.alwaysShow || filterCounts[def.key] > 0 || filter === def.key
   )
 
   const inspectItem =
@@ -262,7 +316,11 @@ export function App() {
             {counts.running > 0 ? ` · 执行中 ${counts.running}` : ''}
             {counts.blocked > 0 ? ` · 阻塞 ${counts.blocked}` : ''}
             {counts.paused > 0 ? ` · 已暂停 ${counts.paused}` : ''}
-            {` · 已完成 ${counts.done}`}
+            {filterCounts.to_push > 0 ? (
+              <span className="text-info">{` · 待推送 ${filterCounts.to_push}`}</span>
+            ) : null}
+            {` · 已推送 ${filterCounts.pushed}`}
+            {filterCounts.done_other > 0 ? ` · 其他完成 ${filterCounts.done_other}` : ''}
             {counts.cancelled > 0 ? ` · 已终止 ${counts.cancelled}` : ''}
           </span>
         </div>
@@ -324,7 +382,7 @@ export function App() {
           <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="按状态筛选">
             {visibleFilterDefs.map(def => {
               const selected = filter === def.key
-              const count = countForFilter(counts, def.key)
+              const count = filterCounts[def.key]
               return (
                 <button
                   key={def.key}
@@ -338,6 +396,9 @@ export function App() {
                     })
                   }}
                 >
+                  {!selected && def.highlightDotClass && count > 0 ? (
+                    <span className={`status status-xs ${def.highlightDotClass}`} aria-hidden="true" />
+                  ) : null}
                   <span>{def.label}</span>
                   <span className="font-mono tabular-nums opacity-75">{count}</span>
                 </button>

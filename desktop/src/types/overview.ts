@@ -19,6 +19,19 @@ export interface OverviewCounts {
   cancelled: number
 }
 
+export interface NodeAttempt {
+  attempt: number
+  iteration: number
+  phaseState: string
+  outcome?: string
+  failureClass?: string
+  failureLabel?: string
+  elapsedMs: number
+  startedAt?: string
+  finishedAt?: string
+  reason?: string
+}
+
 export interface NodeProgress {
   id: string
   title: string
@@ -29,6 +42,9 @@ export interface NodeProgress {
   retryCount: number
   maxRetries: number
   summary?: string
+  lastFailureLabel?: string
+  retryReason?: string
+  attempts?: NodeAttempt[]
 }
 
 export interface WorkItemCommit {

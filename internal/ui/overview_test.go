@@ -787,3 +787,66 @@ func TestCollectOverviewCanPushOnlyForTaskWithOwnUnpushedHeadCommit(t *testing.T
 		t.Fatalf("expected work item integrated on another branch to have CanPush=false")
 	}
 }
+
+func TestCollectOverviewSurfacesNodeRetryReasonAndAttempts(t *testing.T) {
+	ctx := context.Background()
+	wf := workflow.NewService()
+	defer wf.Close()
+
+	ws := t.TempDir()
+	if _, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+		WorkspaceRoot: ws,
+		ID:            "wi-retry",
+		Title:         "Retry Visibility",
+		Objective:     "Verify retry details",
+		Nodes: []workflow.TaskNode{
+			{ID: "n1", Title: "Align backend", Role: "implementer", MaxRetries: 2},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := wf.DB(ctx, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	handoffJSON := `{"status":"blocked","summary":"Maven verify failed on attempt 1","blockers":["missing addressId field in response DTO"]}`
+	if _, err := db.ExecContext(ctx, `
+		UPDATE task_nodes SET status = 'active', retry_count = 1, max_retries = 2 WHERE work_item_id = 'wi-retry' AND id = 'n1'
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO runs (id, work_item_id, mode, provider, status, current_iteration, max_iterations, created_at, updated_at)
+		VALUES ('run:solo:retry', 'wi-retry', 'solo', 'codex', 'running', 2, 20, ?, ?)
+	`, now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO run_turns (id, run_id, work_item_id, node_id, iteration, phase_state, outcome, failure_class, elapsed_ms, handoff_json, started_at, finished_at)
+		VALUES
+		  ('t1', 'run:solo:retry', 'wi-retry', 'n1', 1, 'completed', 'blocked', 'no-progress', 520000, ?, ?, ?),
+		  ('t2', 'run:solo:retry', 'wi-retry', 'n1', 2, 'started', '', 'none', 0, 'null', ?, '')
+	`, handoffJSON, now.Add(-10*time.Minute).Format(time.RFC3339Nano), now.Add(-2*time.Minute).Format(time.RFC3339Nano), now.Add(-2*time.Minute).Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+
+	snap := CollectOverview(ctx, wf, []string{ws})
+	if len(snap.Items) != 1 || len(snap.Items[0].Nodes) != 1 {
+		t.Fatalf("expected 1 item with 1 node, got %+v", snap.Items)
+	}
+	node := snap.Items[0].Nodes[0]
+	if node.LastFailureLabel != "未通过/上报阻塞" {
+		t.Fatalf("expected LastFailureLabel=未通过/上报阻塞, got %q", node.LastFailureLabel)
+	}
+	if node.RetryReason != "missing addressId field in response DTO" {
+		t.Fatalf("expected RetryReason from blocker, got %q", node.RetryReason)
+	}
+	if len(node.Attempts) != 2 || node.Attempts[0].Attempt != 1 || node.Attempts[1].Attempt != 2 {
+		t.Fatalf("expected 2 chronological attempts, got %+v", node.Attempts)
+	}
+	if node.Attempts[0].ElapsedMs != 520000 || node.Attempts[1].PhaseState != "started" {
+		t.Fatalf("unexpected attempt payloads: %+v", node.Attempts)
+	}
+}

@@ -110,17 +110,34 @@ type WorkItemProgress struct {
 	Nodes            []NodeProgress          `json:"nodes"`
 }
 
+// NodeAttempt summarizes one executed scheduler turn for a DAG node.
+type NodeAttempt struct {
+	Attempt      int    `json:"attempt"`
+	Iteration    int    `json:"iteration"`
+	PhaseState   string `json:"phaseState"`
+	Outcome      string `json:"outcome,omitempty"`
+	FailureClass string `json:"failureClass,omitempty"`
+	FailureLabel string `json:"failureLabel,omitempty"`
+	ElapsedMs    int64  `json:"elapsedMs"`
+	StartedAt    string `json:"startedAt,omitempty"`
+	FinishedAt   string `json:"finishedAt,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+}
+
 // NodeProgress captures concise per-node status for the inline node checklist.
 type NodeProgress struct {
-	ID         string              `json:"id"`
-	Title      string              `json:"title"`
-	Role       string              `json:"role"`
-	Status     workflow.NodeStatus `json:"status"`
-	ElapsedMs  int64               `json:"elapsedMs"`
-	StartedAt  string              `json:"startedAt,omitempty"`
-	RetryCount int                 `json:"retryCount"`
-	MaxRetries int                 `json:"maxRetries"`
-	Summary    string              `json:"summary,omitempty"`
+	ID               string              `json:"id"`
+	Title            string              `json:"title"`
+	Role             string              `json:"role"`
+	Status           workflow.NodeStatus `json:"status"`
+	ElapsedMs        int64               `json:"elapsedMs"`
+	StartedAt        string              `json:"startedAt,omitempty"`
+	RetryCount       int                 `json:"retryCount"`
+	MaxRetries       int                 `json:"maxRetries"`
+	Summary          string              `json:"summary,omitempty"`
+	LastFailureLabel string              `json:"lastFailureLabel,omitempty"`
+	RetryReason      string              `json:"retryReason,omitempty"`
+	Attempts         []NodeAttempt       `json:"attempts,omitempty"`
 }
 
 // CollectOverview aggregates read-only WorkItem progress across all given workspaces.
@@ -291,7 +308,7 @@ func buildWorkItemProgress(
 			summary = timing.summary
 		}
 
-		nodes = append(nodes, NodeProgress{
+		nodeProg := NodeProgress{
 			ID:         n.ID,
 			Title:      n.Title,
 			Role:       n.Role,
@@ -301,7 +318,16 @@ func buildWorkItemProgress(
 			RetryCount: n.RetryCount,
 			MaxRetries: n.MaxRetries,
 			Summary:    summary,
-		})
+		}
+		if n.RetryCount > 0 || n.Status == workflow.NodeBlocked || n.Status == workflow.NodeFailed {
+			nodeProg.LastFailureLabel = timing.lastFailureLabel
+			nodeProg.RetryReason = timing.retryReason
+		}
+		if n.RetryCount > 0 || len(timing.attempts) > 1 {
+			nodeProg.Attempts = timing.attempts
+		}
+
+		nodes = append(nodes, nodeProg)
 	}
 
 	state := deriveProgressState(*detail, runSnap, len(blockedNodes) > 0)
@@ -387,9 +413,12 @@ func buildWorkItemProgress(
 }
 
 type nodeTurnTiming struct {
-	elapsedMs       int64
-	activeStartedAt string
-	summary         string
+	elapsedMs        int64
+	activeStartedAt  string
+	summary          string
+	lastFailureLabel string
+	retryReason      string
+	attempts         []NodeAttempt
 }
 
 type runTurnTimings struct {
@@ -402,7 +431,16 @@ func collectTurnTimings(runSnap *scheduler.RunSnapshot) runTurnTimings {
 	if runSnap == nil {
 		return res
 	}
-	for _, turn := range runSnap.Turns {
+	turns := make([]scheduler.TurnRecord, len(runSnap.Turns))
+	copy(turns, runSnap.Turns)
+	sort.SliceStable(turns, func(i, j int) bool {
+		if turns[i].Iteration != turns[j].Iteration {
+			return turns[i].Iteration < turns[j].Iteration
+		}
+		return turns[i].StartedAt < turns[j].StartedAt
+	})
+
+	for _, turn := range turns {
 		entry := res.byNode[turn.NodeID]
 		if turn.ElapsedMs > 0 {
 			entry.elapsedMs += turn.ElapsedMs
@@ -411,12 +449,107 @@ func collectTurnTimings(runSnap *scheduler.RunSnapshot) runTurnTimings {
 		if turn.PhaseState == "started" && turn.StartedAt != "" {
 			entry.activeStartedAt = turn.StartedAt
 		}
+		reason := extractTurnReason(turn.Handoff)
 		if turn.Handoff != nil && strings.TrimSpace(turn.Handoff.Summary) != "" {
 			entry.summary = strings.TrimSpace(turn.Handoff.Summary)
 		}
+
+		failureLabel := formatTurnFailureLabel(turn.PhaseState, turn.Outcome, turn.FailureClass)
+		attempt := NodeAttempt{
+			Attempt:      len(entry.attempts) + 1,
+			Iteration:    turn.Iteration,
+			PhaseState:   turn.PhaseState,
+			Outcome:      string(turn.Outcome),
+			FailureClass: turn.FailureClass,
+			FailureLabel: failureLabel,
+			ElapsedMs:    turn.ElapsedMs,
+			StartedAt:    turn.StartedAt,
+			FinishedAt:   turn.FinishedAt,
+			Reason:       reason,
+		}
+		entry.attempts = append(entry.attempts, attempt)
+
+		if isRetryableOrFailedTurn(turn) {
+			if failureLabel != "" {
+				entry.lastFailureLabel = failureLabel
+			}
+			if reason != "" {
+				entry.retryReason = reason
+			} else if failureLabel != "" {
+				entry.retryReason = failureLabel
+			}
+		}
+
 		res.byNode[turn.NodeID] = entry
 	}
 	return res
+}
+
+func isRetryableOrFailedTurn(turn scheduler.TurnRecord) bool {
+	if turn.PhaseState == "crashed" {
+		return true
+	}
+	switch turn.Outcome {
+	case scheduler.OutcomeBlocked, scheduler.OutcomeInfraRetry, scheduler.OutcomeFailed, scheduler.OutcomeHumanGate:
+		return true
+	default:
+		return false
+	}
+}
+
+func extractTurnReason(handoff *workflow.NodeHandoff) string {
+	if handoff == nil {
+		return ""
+	}
+	for _, b := range handoff.Blockers {
+		if trimmed := strings.TrimSpace(b); trimmed != "" {
+			return trimmed
+		}
+	}
+	return strings.TrimSpace(handoff.Summary)
+}
+
+func formatTurnFailureLabel(phaseState string, outcome scheduler.Outcome, failureClass string) string {
+	if phaseState == "crashed" {
+		return "进程异常退出"
+	}
+	switch strings.ToLower(strings.TrimSpace(failureClass)) {
+	case "verify-failed", "verification-failed":
+		return "校验未通过"
+	case "no-progress":
+		if outcome == scheduler.OutcomeBlocked {
+			return "未通过/上报阻塞"
+		}
+		return "未产生进展"
+	case "runtime-error":
+		return "运行异常"
+	case "tool-error":
+		return "工具调用异常"
+	case "rate-limited":
+		return "触发限流退避"
+	case "provider-overloaded":
+		return "模型过载退避"
+	case "ownership-gate":
+		return "文件归属拦截"
+	case "safety-gate":
+		return "安全门禁拦截"
+	case "budget-exhausted":
+		return "预算耗尽"
+	case "stop-requested":
+		return "已暂停"
+	}
+	switch outcome {
+	case scheduler.OutcomeBlocked:
+		return "上报阻塞"
+	case scheduler.OutcomeInfraRetry:
+		return "自动退避重试"
+	case scheduler.OutcomeFailed:
+		return "执行失败"
+	case scheduler.OutcomeHumanGate:
+		return "需人工介入"
+	default:
+		return ""
+	}
 }
 
 func deriveProgressState(detail workflow.WorkItemDetail, runSnap *scheduler.RunSnapshot, hasBlockedNode bool) ProgressState {
