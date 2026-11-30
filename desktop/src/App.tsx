@@ -30,7 +30,7 @@ const FILTER_DEFS: readonly FilterDef[] = [
   { key: 'paused', label: '已暂停', alwaysShow: false },
   { key: 'idle', label: '待开始', alwaysShow: true },
   { key: 'done', label: '已完成', alwaysShow: true },
-  { key: 'cancelled', label: '已取消', alwaysShow: false },
+  { key: 'cancelled', label: '已终止', alwaysShow: false },
 ]
 
 const ACTION_LABELS: Record<WorkItemActionKind, string> = {
@@ -38,6 +38,7 @@ const ACTION_LABELS: Record<WorkItemActionKind, string> = {
   resume: '已继续后台执行',
   retry: '已重新拉起阻塞节点',
   start: '已启动后台执行',
+  cancel: '已标记终止，不再执行',
 }
 
 interface ToastMessage {
@@ -212,6 +213,7 @@ export function App() {
             {counts.blocked > 0 ? ` · 阻塞 ${counts.blocked}` : ''}
             {counts.paused > 0 ? ` · 已暂停 ${counts.paused}` : ''}
             {` · 已完成 ${counts.done}`}
+            {counts.cancelled > 0 ? ` · 已终止 ${counts.cancelled}` : ''}
           </span>
         </div>
 

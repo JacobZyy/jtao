@@ -280,7 +280,25 @@ func newWorkCmd(app *App) *cobra.Command {
 	}
 	exportMDCmd.Flags().StringVar(&mdID, "id", "", "WorkItem ID (defaults to active)")
 
-	workCmd.AddCommand(createCmd, statusCmd, listCmd, claimCmd, submitCmd, receiptCmd, exportMDCmd)
+	// jtao work cancel
+	var cancelID, cancelReason string
+	cancelCmd := &cobra.Command{
+		Use:   "cancel",
+		Short: "Stop any running worker and mark a WorkItem as terminally cancelled",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			res, err := scheduler.CancelWorkItem(cmd.Context(), app.Workflow, app.Workspace, cancelID, "", cancelReason)
+			if err != nil {
+				return err
+			}
+			return app.printResult(cmd, res, func() string {
+				return fmt.Sprintf("work item cancelled: %s [%s]", res.WorkItem.ID, res.WorkItem.Status)
+			})
+		},
+	}
+	cancelCmd.Flags().StringVar(&cancelID, "id", "", "WorkItem ID (defaults to active)")
+	cancelCmd.Flags().StringVar(&cancelReason, "reason", "operator-cancelled", "Cancellation reason")
+
+	workCmd.AddCommand(createCmd, statusCmd, listCmd, claimCmd, submitCmd, receiptCmd, exportMDCmd, cancelCmd)
 	return workCmd
 }
 

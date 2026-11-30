@@ -110,6 +110,11 @@ func (s *SoloService) DryRun(ctx context.Context, in SoloRunInput) (SoloReadines
 		report.NextActions = append(report.NextActions, "Create a work item via `jtao work create` first.")
 		return report, nil
 	}
+	if detail.Status == workflow.WorkCancelled {
+		report.Verdict = "blocked"
+		report.Reasons = append(report.Reasons, fmt.Sprintf("work item %s is cancelled and cannot be run", in.WorkItemID))
+		return report, nil
+	}
 
 	readyNodes, err := s.Workflow.ListReadyNodes(ctx, in.WorkspaceRoot, in.WorkItemID)
 	if err != nil {
@@ -168,6 +173,9 @@ func (s *SoloService) Run(ctx context.Context, in SoloRunInput) (SoloRunResult, 
 	}
 	if detail == nil {
 		return SoloRunResult{}, fmt.Errorf("work item not found: %s", in.WorkItemID)
+	}
+	if detail.Status == workflow.WorkCancelled {
+		return SoloRunResult{}, fmt.Errorf("work item %s is cancelled and cannot be run", in.WorkItemID)
 	}
 
 	maxIter := in.MaxIterations
@@ -241,6 +249,9 @@ func (s *SoloService) Resume(ctx context.Context, workspaceRoot, runID string, m
 	_, _ = markIncompleteTurnsCrashed(ctx, db, run.ID, now)
 
 	if detail, err := s.Workflow.GetWorkItem(ctx, workspaceRoot, run.WorkItemID); err == nil && detail != nil {
+		if detail.Status == workflow.WorkCancelled {
+			return SoloRunResult{}, fmt.Errorf("work item %s is cancelled and cannot be resumed", run.WorkItemID)
+		}
 		reopen := make(map[string]bool)
 		for _, n := range detail.Nodes {
 			if n.Status == workflow.NodeBlocked || n.Status == workflow.NodeFailed {

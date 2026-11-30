@@ -282,14 +282,14 @@ func collectTurnTimings(runSnap *scheduler.RunSnapshot) runTurnTimings {
 }
 
 func deriveProgressState(detail workflow.WorkItemDetail, runSnap *scheduler.RunSnapshot, hasBlockedNode bool) ProgressState {
-	if runSnap != nil && runSnap.LiveProcess {
-		return StateRunning
-	}
 	if detail.Status == workflow.WorkDone {
 		return StateDone
 	}
 	if detail.Status == workflow.WorkCancelled {
 		return StateCancelled
+	}
+	if runSnap != nil && runSnap.LiveProcess {
+		return StateRunning
 	}
 	if detail.Status == workflow.WorkBlocked || hasBlockedNode {
 		return StateBlocked
@@ -365,7 +365,7 @@ func deriveStatusLine(
 		return fmt.Sprintf("全部 %d 个节点已完成", len(detail.Nodes))
 
 	case StateCancelled:
-		return "工单已取消"
+		return "已手动终止，不再继续执行"
 
 	default:
 		return fmt.Sprintf("已建单待执行 · 共 %d 个节点", len(detail.Nodes))

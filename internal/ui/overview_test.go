@@ -362,3 +362,71 @@ func TestServerControlEndpointsAndCORS(t *testing.T) {
 		t.Fatalf("unexpected scan result: status=%d root=%q out=%+v", scanRes.StatusCode, scannedRoot, scanOut)
 	}
 }
+
+func TestCancelWorkItemTransitionsToTerminalStateAndBlocksRestart(t *testing.T) {
+	ctx := context.Background()
+	wf := workflow.NewService()
+	defer wf.Close()
+
+	ws := t.TempDir()
+	if _, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+		WorkspaceRoot: ws,
+		ID:            "wi-stuck",
+		Title:         "Stuck WorkItem",
+		Objective:     "Manually resolved elsewhere",
+		SetActive:     true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wf.SetWorkItemStatus(ctx, ws, "wi-stuck", workflow.WorkBlocked, true); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := &Server{
+		Workflow: wf,
+		ResolveWorkspaces: func() ([]string, error) {
+			return []string{ws}, nil
+		},
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	res, err := http.Post(ts.URL+"/api/workitems/cancel", "application/json",
+		strings.NewReader(`{"workspacePath":`+jsonQuote(ws)+`,"workItemId":"wi-stuck","reason":"resolved-manually"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/workitems/cancel status=%d, want 200", res.StatusCode)
+	}
+
+	// WorkItem is now terminal cancelled and no longer workspace active.
+	active, err := wf.GetActiveWorkItem(ctx, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if active != nil {
+		t.Fatalf("cancelled work item must not remain active, got %s", active.ID)
+	}
+
+	snap := CollectOverview(ctx, wf, []string{ws})
+	if snap.Counts.Cancelled != 1 || snap.Counts.Blocked != 0 || snap.Items[0].State != StateCancelled {
+		t.Fatalf("unexpected overview after cancel: counts=%+v item=%+v", snap.Counts, snap.Items[0])
+	}
+
+	// Solo DryRun refuses to run a cancelled WorkItem.
+	soloSvc := &scheduler.SoloService{Workflow: wf}
+	rep, err := soloSvc.DryRun(ctx, scheduler.SoloRunInput{WorkspaceRoot: ws, WorkItemID: "wi-stuck"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Verdict != "blocked" {
+		t.Fatalf("expected cancelled work item DryRun blocked, got %+v", rep)
+	}
+}
+
+func jsonQuote(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}

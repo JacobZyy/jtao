@@ -387,7 +387,12 @@ func (s *SQLiteService) SetWorkItemStatus(ctx context.Context, workspaceRoot, wo
 	if err != nil {
 		return WorkItemDetail{}, err
 	}
-	res, err := db.ExecContext(ctx, `UPDATE work_items SET status = ?, updated_at = ? WHERE id = ?`, string(status), s.nowISO(), workItemID)
+	var res sql.Result
+	if status == WorkDone || status == WorkCancelled {
+		res, err = db.ExecContext(ctx, `UPDATE work_items SET status = ?, is_active = 0, updated_at = ? WHERE id = ?`, string(status), s.nowISO(), workItemID)
+	} else {
+		res, err = db.ExecContext(ctx, `UPDATE work_items SET status = ?, updated_at = ? WHERE id = ?`, string(status), s.nowISO(), workItemID)
+	}
 	if err != nil {
 		return WorkItemDetail{}, err
 	}

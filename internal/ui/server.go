@@ -51,6 +51,14 @@ type StartRequest struct {
 	Provider      string `json:"provider,omitempty"`
 }
 
+// CancelRequest terminates a WorkItem into its final cancelled state and stops any running worker.
+type CancelRequest struct {
+	WorkspacePath string `json:"workspacePath"`
+	WorkItemID    string `json:"workItemId"`
+	RunID         string `json:"runId,omitempty"`
+	Reason        string `json:"reason,omitempty"`
+}
+
 // ScanRequest discovers existing .jtao/workflow/workflow.db repositories under RootDir.
 type ScanRequest struct {
 	RootDir  string `json:"rootDir"`
@@ -74,6 +82,7 @@ type Server struct {
 	StopFunc          func(ctx context.Context, req StopRequest) (*scheduler.StopRunResult, error)
 	ResumeFunc        func(ctx context.Context, req ResumeRequest) (scheduler.BackgroundStartResult, error)
 	StartFunc         func(ctx context.Context, req StartRequest) (scheduler.BackgroundStartResult, error)
+	CancelFunc        func(ctx context.Context, req CancelRequest) (*scheduler.CancelWorkItemResult, error)
 	ScanFunc          func(rootDir string, maxDepth int) ([]string, error)
 }
 
@@ -91,6 +100,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/workitems/stop", s.handleStop)
 	mux.HandleFunc("/api/workitems/resume", s.handleResume)
 	mux.HandleFunc("/api/workitems/start", s.handleStart)
+	mux.HandleFunc("/api/workitems/cancel", s.handleCancel)
 	mux.HandleFunc("/api/workspaces/scan", s.handleScan)
 	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -229,6 +239,39 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 			Provider:      req.Provider,
 			BinaryPath:    s.BinaryPath,
 		})
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req CancelRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if strings.TrimSpace(req.WorkspacePath) == "" || strings.TrimSpace(req.WorkItemID) == "" {
+		writeJSONError(w, http.StatusBadRequest, "workspacePath and workItemId are required")
+		return
+	}
+	reason := strings.TrimSpace(req.Reason)
+	if reason == "" {
+		reason = "ui-cancelled"
+	}
+
+	var res *scheduler.CancelWorkItemResult
+	var err error
+	if s.CancelFunc != nil {
+		res, err = s.CancelFunc(r.Context(), req)
+	} else {
+		res, err = scheduler.CancelWorkItem(r.Context(), s.Workflow, req.WorkspacePath, req.WorkItemID, req.RunID, reason)
 	}
 	if err != nil {
 		writeJSONError(w, http.StatusConflict, err.Error())

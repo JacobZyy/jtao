@@ -63,7 +63,7 @@ export interface OverviewSnapshot {
   items: WorkItemProgress[]
 }
 
-export type WorkItemActionKind = 'pause' | 'resume' | 'retry' | 'start'
+export type WorkItemActionKind = 'pause' | 'resume' | 'retry' | 'start' | 'cancel'
 
 export interface ScanResponse {
   discovered: number

@@ -217,6 +217,11 @@ func ResumeBackgroundRun(ctx context.Context, wf *workflow.SQLiteService, in Bac
 	if prior == nil {
 		return BackgroundStartResult{}, fmt.Errorf("no prior run found to resume")
 	}
+	if wi, err := wf.GetWorkItem(ctx, ws, prior.WorkItemID); err != nil {
+		return BackgroundStartResult{}, err
+	} else if wi != nil && wi.Status == workflow.WorkCancelled {
+		return BackgroundStartResult{}, fmt.Errorf("work item %s is cancelled and cannot be resumed", prior.WorkItemID)
+	}
 	if err := ensureNoLiveLease(ctx, wf, ws, prior.WorkItemID); err != nil {
 		return BackgroundStartResult{}, err
 	}

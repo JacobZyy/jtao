@@ -75,6 +75,18 @@ export function performWorkItemAction(item: WorkItemProgress, action: WorkItemAc
       }),
     })
   }
+  if (action === 'cancel') {
+    return requestJson('/api/workitems/cancel', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workspacePath: item.workspacePath,
+        workItemId: item.id,
+        runId: item.runId,
+        reason: 'ui-cancelled',
+      }),
+    })
+  }
   return requestJson('/api/workitems/resume', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

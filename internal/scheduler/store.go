@@ -298,6 +298,12 @@ type StopRunResult struct {
 	Immediate   bool      `json:"immediate"`
 }
 
+// CancelWorkItemResult captures the outcome of terminating a WorkItem into its final cancelled state.
+type CancelWorkItemResult struct {
+	WorkItem   workflow.WorkItemDetail `json:"workItem"`
+	StopResult *StopRunResult          `json:"stopResult,omitempty"`
+}
+
 // RunLogPath returns the canonical detached worker log path for a run inside <wfDir>/logs/.
 func RunLogPath(wfDir, runID string) string {
 	replacer := strings.NewReplacer(":", "_", "/", "_", "\\", "_", " ", "_")
@@ -463,6 +469,39 @@ func RequestStop(ctx context.Context, wf *workflow.SQLiteService, workspaceRoot,
 		Run:         *run,
 		SignaledPID: signaledPID,
 		Immediate:   immediate || run.Mode == "team",
+	}, nil
+}
+
+// CancelWorkItem stops any active background run for workItemID and marks the WorkItem
+// as terminally cancelled (clearing is_active so it will not be resumed or injected by hooks).
+func CancelWorkItem(ctx context.Context, wf *workflow.SQLiteService, workspaceRoot, workItemID, runID, reason string) (*CancelWorkItemResult, error) {
+	ws, detail, err := resolveTargetWorkItem(ctx, wf, workspaceRoot, workItemID)
+	if err != nil {
+		return nil, err
+	}
+	if detail.Status == workflow.WorkDone {
+		return nil, fmt.Errorf("work item %s is already done", detail.ID)
+	}
+	if strings.TrimSpace(reason) == "" {
+		reason = "operator-cancelled"
+	}
+
+	var stopRes *StopRunResult
+	if existingRun, runErr := LatestRun(ctx, wf, ws, runID, detail.ID); runErr == nil && existingRun != nil {
+		res, stopErr := RequestStop(ctx, wf, ws, existingRun.ID, detail.ID, reason, true)
+		if stopErr != nil {
+			return nil, stopErr
+		}
+		stopRes = res
+	}
+
+	updated, err := wf.SetWorkItemStatus(ctx, ws, detail.ID, workflow.WorkCancelled, true)
+	if err != nil {
+		return nil, err
+	}
+	return &CancelWorkItemResult{
+		WorkItem:   updated,
+		StopResult: stopRes,
 	}, nil
 }
 

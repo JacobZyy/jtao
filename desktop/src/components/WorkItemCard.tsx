@@ -1,4 +1,4 @@
-import { memo } from 'react'
+import { memo, useEffect, useState } from 'react'
 import type {
   NodeStatus,
   ProgressState,
@@ -47,7 +47,7 @@ const STATE_VISUALS: Record<ProgressState, StateVisual> = {
     pulse: false,
   },
   cancelled: {
-    label: '已取消',
+    label: '已终止',
     badgeClass: 'badge-ghost',
     statusClass: 'status-neutral',
     pulse: false,
@@ -116,8 +116,28 @@ export const WorkItemCard = memo(function WorkItemCard({
   onToggleExpand,
   onAction,
 }: WorkItemCardProps) {
+  const [confirmCancel, setConfirmCancel] = useState(false)
   const visual = STATE_VISUALS[item.state]
   const action = actionForState(item.state)
+  const canCancel = item.state !== 'done' && item.state !== 'cancelled'
+
+  useEffect(() => {
+    if (!confirmCancel) {
+      return
+    }
+    const timer = window.setTimeout(() => {
+      setConfirmCancel(false)
+    }, 4500)
+    return () => {
+      window.clearTimeout(timer)
+    }
+  }, [confirmCancel])
+
+  useEffect(() => {
+    if (!canCancel) {
+      setConfirmCancel(false)
+    }
+  }, [canCancel])
 
   function handleCardClick() {
     onToggleExpand(item.workspacePath, item.id)
@@ -166,7 +186,7 @@ export const WorkItemCard = memo(function WorkItemCard({
             <span className="min-w-9 text-right font-mono text-xs font-semibold tabular-nums">
               {item.doneNodes}/{item.totalNodes}
             </span>
-            {action ? (
+            {action && !confirmCancel ? (
               <button
                 type="button"
                 disabled={busy}
@@ -179,6 +199,48 @@ export const WorkItemCard = memo(function WorkItemCard({
                 {busy ? <span className="loading loading-spinner loading-xs" /> : null}
                 <span>{action.label}</span>
               </button>
+            ) : null}
+            {canCancel ? (
+              confirmCancel ? (
+                <span className="inline-flex items-center gap-1">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    className="btn btn-xs btn-error btn-soft"
+                    onClick={event => {
+                      event.stopPropagation()
+                      setConfirmCancel(false)
+                      onAction(item, 'cancel')
+                    }}
+                  >
+                    {busy ? <span className="loading loading-spinner loading-xs" /> : null}
+                    <span>确认终止</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    className="btn btn-xs btn-ghost"
+                    onClick={event => {
+                      event.stopPropagation()
+                      setConfirmCancel(false)
+                    }}
+                  >
+                    取消
+                  </button>
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  disabled={busy}
+                  className="btn btn-xs btn-ghost text-base-content/55 hover:text-error"
+                  onClick={event => {
+                    event.stopPropagation()
+                    setConfirmCancel(true)
+                  }}
+                >
+                  终止
+                </button>
+              )
             ) : null}
           </div>
         </div>

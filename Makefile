@@ -8,7 +8,7 @@ ui-embed:
 desktop-dev: install
 	cd desktop && pnpm tauri dev
 
-desktop-build: install ui-embed
+desktop-build: ui-embed install
 	cd desktop && pnpm tauri build --bundles app
 
 desktop-install: desktop-build
