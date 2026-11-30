@@ -22,9 +22,11 @@ type WorktreeHandle struct {
 	SetupSource      string `json:"setupSource,omitempty"`
 	Preserved        bool   `json:"preserved"`
 	CleanupReason    string `json:"cleanupReason,omitempty"`
-	Integrated       bool   `json:"integrated,omitempty"`
-	IntegratedCommit string `json:"integratedCommit,omitempty"`
-	IntegrationError string `json:"integrationError,omitempty"`
+	Integrated        bool   `json:"integrated,omitempty"`
+	IntegratedCommit  string `json:"integratedCommit,omitempty"`
+	IntegratedMessage string `json:"integratedMessage,omitempty"`
+	IntegratedBranch  string `json:"integratedBranch,omitempty"`
+	IntegrationError  string `json:"integrationError,omitempty"`
 }
 
 // WorktreePrepareOptions configures host-aware worktree creation and setup execution.

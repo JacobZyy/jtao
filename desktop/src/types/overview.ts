@@ -31,6 +31,14 @@ export interface NodeProgress {
   summary?: string
 }
 
+export interface WorkItemCommit {
+  hash: string
+  shortHash: string
+  message?: string
+  branch?: string
+  integrated: boolean
+}
+
 export interface WorkItemProgress {
   id: string
   title: string
@@ -53,6 +61,7 @@ export interface WorkItemProgress {
   activeStartedAt?: string
   totalElapsedMs: number
   statusLine: string
+  commit?: WorkItemCommit
   updatedAt: string
   nodes: NodeProgress[]
 }

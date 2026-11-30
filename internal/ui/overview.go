@@ -52,6 +52,15 @@ type OverviewCounts struct {
 	Cancelled int `json:"cancelled"`
 }
 
+// WorkItemCommit summarizes the Git commit produced by a WorkItem's isolated worktree integration.
+type WorkItemCommit struct {
+	Hash       string `json:"hash"`
+	ShortHash  string `json:"shortHash"`
+	Message    string `json:"message,omitempty"`
+	Branch     string `json:"branch,omitempty"`
+	Integrated bool   `json:"integrated"`
+}
+
 // WorkItemProgress summarizes one WorkItem's progress and its DAG nodes.
 type WorkItemProgress struct {
 	ID               string                  `json:"id"`
@@ -75,6 +84,7 @@ type WorkItemProgress struct {
 	ActiveStartedAt  string                  `json:"activeStartedAt,omitempty"`
 	TotalElapsedMs   int64                   `json:"totalElapsedMs"`
 	StatusLine       string                  `json:"statusLine"`
+	Commit           *WorkItemCommit         `json:"commit,omitempty"`
 	UpdatedAt        string                  `json:"updatedAt"`
 	Nodes            []NodeProgress          `json:"nodes"`
 }
@@ -235,6 +245,20 @@ func buildWorkItemProgress(
 		out.MaxIterations = runSnap.Run.MaxIterations
 		if runSnap.Lease != nil && runSnap.LiveProcess {
 			out.OwnerPID = runSnap.Lease.OwnerPID
+		}
+		if wt := runSnap.Run.Worktree; wt != nil && strings.TrimSpace(wt.IntegratedCommit) != "" {
+			hash := strings.TrimSpace(wt.IntegratedCommit)
+			short := hash
+			if len(short) > 8 {
+				short = short[:8]
+			}
+			out.Commit = &WorkItemCommit{
+				Hash:       hash,
+				ShortHash:  short,
+				Message:    strings.TrimSpace(wt.IntegratedMessage),
+				Branch:     strings.TrimSpace(wt.IntegratedBranch),
+				Integrated: wt.Integrated,
+			}
 		}
 	}
 

@@ -91,6 +91,16 @@ export function App() {
     setExpandedKeys(new Set([key]))
   }, [snapshot, hasManualToggle, expandedKeys.size])
 
+  const handleCopyHash = useCallback(
+    (hash: string, shortHash: string) => {
+      void navigator.clipboard
+        .writeText(hash)
+        .then(() => showToast('success', `已复制提交哈希 ${shortHash}`))
+        .catch(() => showToast('error', `复制失败：${shortHash}`))
+    },
+    [showToast]
+  )
+
   const handleToggleExpand = useCallback((workspacePath: string, workItemId: string) => {
     const key = workItemKey(workspacePath, workItemId)
     setHasManualToggle(true)
@@ -376,6 +386,7 @@ export function App() {
                   busy={busyKeys.has(key)}
                   onToggleExpand={handleToggleExpand}
                   onAction={handleAction}
+                  onCopyHash={handleCopyHash}
                 />
               )
             })}

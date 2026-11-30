@@ -123,6 +123,9 @@ func TestSoloAutoWorktreeSetupAndRebaseIntegration(t *testing.T) {
 	if res.Run.Worktree == nil || !res.Run.Worktree.Integrated || res.Run.Worktree.IntegratedCommit == "" {
 		t.Fatalf("expected integrated worktree metadata, got %+v", res.Run.Worktree)
 	}
+	if res.Run.Worktree.IntegratedMessage == "" || res.Run.Worktree.IntegratedBranch != "main" {
+		t.Fatalf("expected integrated commit message and branch recorded, got %+v", res.Run.Worktree)
+	}
 	if res.Run.Worktree.Path != "" {
 		t.Fatalf("expected temporary worktree cleaned up after integration, got %q", res.Run.Worktree.Path)
 	}

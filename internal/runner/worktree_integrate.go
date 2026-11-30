@@ -40,6 +40,7 @@ type IntegrateWorktreeInput struct {
 type IntegrateWorktreeResult struct {
 	Status            string   `json:"status"` // integrated | noop | blocked | conflict
 	CommitSHA         string   `json:"commitSha,omitempty"`
+	CommitMessage     string   `json:"commitMessage,omitempty"`
 	PrimaryBranch     string   `json:"primaryBranch,omitempty"`
 	PrimaryHeadBefore string   `json:"primaryHeadBefore,omitempty"`
 	PrimaryHeadAfter  string   `json:"primaryHeadAfter,omitempty"`
@@ -170,14 +171,16 @@ func IntegrateWorktree(ctx context.Context, in IntegrateWorktreeInput) (Integrat
 			Reason: "no file changes or commits to integrate",
 		}, nil
 	}
+	commitSubject := readCommitSubject(sourceDir, sourceHead)
 
 	// 2. Acquire the repository-wide atomic integration lock under <git-common-dir>.
 	commonDir, err := ResolveGitCommonDir(primaryDir)
 	if err != nil {
 		return IntegrateWorktreeResult{
-			Status:    "blocked",
-			CommitSHA: sourceHead,
-			Reason:    fmt.Sprintf("resolve git common dir: %v", err),
+			Status:        "blocked",
+			CommitSHA:     sourceHead,
+			CommitMessage: commitSubject,
+			Reason:        fmt.Sprintf("resolve git common dir: %v", err),
 		}, nil
 	}
 	lockName := strings.TrimSpace(in.LockName)
@@ -194,6 +197,7 @@ func IntegrateWorktree(ctx context.Context, in IntegrateWorktreeInput) (Integrat
 		return IntegrateWorktreeResult{
 			Status:         "blocked",
 			CommitSHA:      sourceHead,
+			CommitMessage:  commitSubject,
 			CommittedFiles: committedFiles,
 			Reason:         fmt.Sprintf("acquire integration lock %s: %v", lockName, err),
 		}, nil
@@ -214,6 +218,7 @@ func IntegrateWorktree(ctx context.Context, in IntegrateWorktreeInput) (Integrat
 			return IntegrateWorktreeResult{
 				Status:         "blocked",
 				CommitSHA:      currentSourceHead,
+				CommitMessage:  commitSubject,
 				CommittedFiles: committedFiles,
 				Reason:         inspectErr.Error(),
 			}, nil
@@ -222,6 +227,7 @@ func IntegrateWorktree(ctx context.Context, in IntegrateWorktreeInput) (Integrat
 			return IntegrateWorktreeResult{
 				Status:            "blocked",
 				CommitSHA:         currentSourceHead,
+				CommitMessage:     commitSubject,
 				PrimaryBranch:     branch,
 				PrimaryHeadBefore: primaryHead,
 				CommittedFiles:    committedFiles,
@@ -239,6 +245,7 @@ func IntegrateWorktree(ctx context.Context, in IntegrateWorktreeInput) (Integrat
 				return IntegrateWorktreeResult{
 					Status:            "conflict",
 					CommitSHA:         currentSourceHead,
+					CommitMessage:     commitSubject,
 					PrimaryBranch:     branch,
 					PrimaryHeadBefore: primaryHead,
 					CommittedFiles:    committedFiles,
@@ -253,6 +260,7 @@ func IntegrateWorktree(ctx context.Context, in IntegrateWorktreeInput) (Integrat
 				return IntegrateWorktreeResult{
 					Status:         "blocked",
 					CommitSHA:      currentSourceHead,
+					CommitMessage:  commitSubject,
 					PrimaryBranch:  branch,
 					CommittedFiles: committedFiles,
 					Reason:         fmt.Sprintf("read rebased HEAD: %v", headErr),
@@ -268,6 +276,7 @@ func IntegrateWorktree(ctx context.Context, in IntegrateWorktreeInput) (Integrat
 			return IntegrateWorktreeResult{
 				Status:         "blocked",
 				CommitSHA:      currentSourceHead,
+				CommitMessage:  commitSubject,
 				CommittedFiles: committedFiles,
 				Reason:         recheckErr.Error(),
 			}, nil
@@ -276,6 +285,7 @@ func IntegrateWorktree(ctx context.Context, in IntegrateWorktreeInput) (Integrat
 			return IntegrateWorktreeResult{
 				Status:            "blocked",
 				CommitSHA:         currentSourceHead,
+				CommitMessage:     commitSubject,
 				PrimaryBranch:     branchAfter,
 				PrimaryHeadBefore: headAfter,
 				CommittedFiles:    committedFiles,
@@ -289,6 +299,7 @@ func IntegrateWorktree(ctx context.Context, in IntegrateWorktreeInput) (Integrat
 			return IntegrateWorktreeResult{
 				Status:            "blocked",
 				CommitSHA:         currentSourceHead,
+				CommitMessage:     commitSubject,
 				PrimaryBranch:     branchAfter,
 				PrimaryHeadBefore: headAfter,
 				CommittedFiles:    committedFiles,
@@ -313,6 +324,7 @@ func IntegrateWorktree(ctx context.Context, in IntegrateWorktreeInput) (Integrat
 			return IntegrateWorktreeResult{
 				Status:            "blocked",
 				CommitSHA:         currentSourceHead,
+				CommitMessage:     commitSubject,
 				PrimaryBranch:     branch,
 				PrimaryHeadBefore: primaryHead,
 				CommittedFiles:    committedFiles,
@@ -325,6 +337,7 @@ func IntegrateWorktree(ctx context.Context, in IntegrateWorktreeInput) (Integrat
 			return IntegrateWorktreeResult{
 				Status:            "blocked",
 				CommitSHA:         currentSourceHead,
+				CommitMessage:     commitSubject,
 				PrimaryBranch:     branch,
 				PrimaryHeadBefore: primaryHead,
 				PrimaryHeadAfter:  finalPrimaryHead,
@@ -336,6 +349,7 @@ func IntegrateWorktree(ctx context.Context, in IntegrateWorktreeInput) (Integrat
 		return IntegrateWorktreeResult{
 			Status:            "integrated",
 			CommitSHA:         currentSourceHead,
+			CommitMessage:     readCommitSubject(primaryDir, finalPrimaryHead),
 			PrimaryBranch:     branch,
 			PrimaryHeadBefore: primaryHead,
 			PrimaryHeadAfter:  finalPrimaryHead,
@@ -347,6 +361,7 @@ func IntegrateWorktree(ctx context.Context, in IntegrateWorktreeInput) (Integrat
 	return IntegrateWorktreeResult{
 		Status:         "blocked",
 		CommitSHA:      currentSourceHead,
+		CommitMessage:  commitSubject,
 		CommittedFiles: committedFiles,
 		Reason:         fmt.Sprintf("primary HEAD kept advancing across %d rebase attempts; worktree preserved at %s", maxAttempts, sourceDir),
 	}, nil
@@ -505,6 +520,17 @@ func isLocalPIDAlive(pid int) bool {
 	}
 	err := syscall.Kill(pid, 0)
 	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
+func readCommitSubject(dir, sha string) string {
+	if strings.TrimSpace(sha) == "" {
+		return ""
+	}
+	subj, err := runGit(dir, "log", "-1", "--format=%s", sha)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(subj)
 }
 
 func shortSHA(sha string) string {

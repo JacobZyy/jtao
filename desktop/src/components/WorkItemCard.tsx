@@ -107,6 +107,7 @@ interface WorkItemCardProps {
   busy: boolean
   onToggleExpand: (workspacePath: string, workItemId: string) => void
   onAction: (item: WorkItemProgress, action: WorkItemActionKind) => void
+  onCopyHash: (hash: string, shortHash: string) => void
 }
 
 export const WorkItemCard = memo(function WorkItemCard({
@@ -115,6 +116,7 @@ export const WorkItemCard = memo(function WorkItemCard({
   busy,
   onToggleExpand,
   onAction,
+  onCopyHash,
 }: WorkItemCardProps) {
   const [confirmCancel, setConfirmCancel] = useState(false)
   const visual = STATE_VISUALS[item.state]
@@ -299,6 +301,36 @@ export const WorkItemCard = memo(function WorkItemCard({
             {formatRelativeTime(item.updatedAt)}
           </span>
         </div>
+
+        {item.commit ? (
+          <div
+            className="flex min-w-0 items-center gap-2 text-xs text-base-content/75"
+            title={`${item.commit.hash}${item.commit.message ? `\n${item.commit.message}` : ''}`}
+          >
+            <button
+              type="button"
+              className={`badge badge-xs badge-soft shrink-0 cursor-pointer gap-1 font-mono ${
+                item.commit.integrated ? 'badge-success' : 'badge-warning'
+              }`}
+              title={`点击复制完整提交哈希：${item.commit.hash}`}
+              onClick={event => {
+                event.stopPropagation()
+                onCopyHash(item.commit!.hash, item.commit!.shortHash)
+              }}
+            >
+              <span>{item.commit.integrated ? '已合入' : '待合入'}</span>
+              <span>{item.commit.shortHash}</span>
+            </button>
+            {item.commit.branch ? (
+              <span className="shrink-0 font-mono text-base-content/50">
+                {item.commit.branch}
+              </span>
+            ) : null}
+            {item.commit.message ? (
+              <span className="truncate text-base-content/70">{item.commit.message}</span>
+            ) : null}
+          </div>
+        ) : null}
 
         {expanded && item.nodes.length > 0 ? (
           <div className="mt-1 grid grid-cols-1 gap-x-5 gap-y-1.5 border-t border-base-300 pt-3 sm:grid-cols-2">

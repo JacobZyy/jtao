@@ -716,6 +716,8 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 			} else if intRes.Status == "integrated" || intRes.Status == "noop" {
 				run.Worktree.Integrated = true
 				run.Worktree.IntegratedCommit = intRes.CommitSHA
+				run.Worktree.IntegratedMessage = intRes.CommitMessage
+				run.Worktree.IntegratedBranch = intRes.PrimaryBranch
 				run.Worktree.IntegrationError = ""
 				finalWT, _ := s.Worktree.Finalize(workspaceRoot, *run.Worktree, "done", false, true)
 				run.Worktree = &finalWT
@@ -724,6 +726,12 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 					finalNote = fmt.Sprintf("%s; %s", strings.TrimSpace(finalNote), intRes.Reason)
 				}
 			} else {
+				run.Worktree.Integrated = false
+				if intRes.CommitSHA != "" {
+					run.Worktree.IntegratedCommit = intRes.CommitSHA
+					run.Worktree.IntegratedMessage = intRes.CommitMessage
+					run.Worktree.IntegratedBranch = intRes.PrimaryBranch
+				}
 				run.Worktree.IntegrationError = intRes.Reason
 				finalWT, _ := s.Worktree.Finalize(workspaceRoot, *run.Worktree, "blocked", true, false)
 				run.Worktree = &finalWT
