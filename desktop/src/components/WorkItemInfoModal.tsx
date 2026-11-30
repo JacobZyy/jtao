@@ -133,6 +133,14 @@ export const WorkItemInfoModal = memo(function WorkItemInfoModal({
   )
 
   const stateMeta = item ? STATE_META[item.state] : null
+  const modalStateLabel =
+    item && stateMeta
+      ? item.state === 'blocked' && item.integration
+        ? item.integration.status === 'conflict'
+          ? '合入冲突'
+          : '合入阻塞'
+        : stateMeta.label
+      : ''
 
   return (
     <dialog
@@ -149,7 +157,7 @@ export const WorkItemInfoModal = memo(function WorkItemInfoModal({
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="badge badge-xs badge-ghost font-mono">{item.projectLabel}</span>
                   <span className={`badge badge-xs badge-soft ${stateMeta.badgeClass}`}>
-                    {stateMeta.label}
+                    {modalStateLabel}
                   </span>
                   <span className="font-mono text-[11px] text-base-content/50">
                     更新于 {formatRelativeTime(item.updatedAt)}
@@ -170,7 +178,52 @@ export const WorkItemInfoModal = memo(function WorkItemInfoModal({
               </form>
             </div>
 
-            <div className="mt-4 space-y-2">
+            <div className="mt-4 max-h-[65vh] space-y-2 overflow-y-auto pr-0.5">
+              {item.integration ? (
+                <div className="rounded-box border border-error/25 bg-error/8 p-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-error">
+                      {item.integration.summary}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-ghost shrink-0 text-error"
+                      onClick={() => handleCopy('合入报错详情', item.integration!.detail)}
+                    >
+                      复制报错
+                    </button>
+                  </div>
+                  {item.integration.conflictFiles && item.integration.conflictFiles.length > 0 ? (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] text-base-content/60">冲突文件：</span>
+                      {item.integration.conflictFiles.map(file => (
+                        <span
+                          key={file}
+                          className="badge badge-xs border-error/20 bg-base-100 font-mono text-[11px]"
+                        >
+                          {file}
+                        </span>
+                      ))}
+                    </div>
+                  ) : null}
+                  {item.integration.dirtyFiles && item.integration.dirtyFiles.length > 0 ? (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] text-base-content/60">未提交改动：</span>
+                      {item.integration.dirtyFiles.map(file => (
+                        <span
+                          key={file}
+                          className="badge badge-xs border-error/20 bg-base-100 font-mono text-[11px]"
+                        >
+                          {file}
+                        </span>
+                      ))}
+                    </div>
+                  ) : null}
+                  <pre className="max-h-40 overflow-auto rounded bg-base-100/90 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-base-content/85">
+                    {item.integration.detail}
+                  </pre>
+                </div>
+              ) : null}
               <InfoRow
                 label="workItemId"
                 value={item.id}

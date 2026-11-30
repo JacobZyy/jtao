@@ -63,6 +63,18 @@ type WorkItemCommit struct {
 	Pushed     bool   `json:"pushed"`
 }
 
+// WorkItemIntegration describes a blocked or conflicted post-completion worktree integration.
+type WorkItemIntegration struct {
+	Status        string   `json:"status"` // conflict | dirty-primary | blocked
+	Summary       string   `json:"summary"`
+	Detail        string   `json:"detail"`
+	ConflictFiles []string `json:"conflictFiles,omitempty"`
+	DirtyFiles    []string `json:"dirtyFiles,omitempty"`
+	TargetBranch  string   `json:"targetBranch,omitempty"`
+	CommitHash    string   `json:"commitHash,omitempty"`
+	WorktreePath  string   `json:"worktreePath,omitempty"`
+}
+
 // WorkItemProgress summarizes one WorkItem's progress and its DAG nodes.
 type WorkItemProgress struct {
 	ID               string                  `json:"id"`
@@ -92,6 +104,7 @@ type WorkItemProgress struct {
 	TotalElapsedMs   int64                   `json:"totalElapsedMs"`
 	StatusLine       string                  `json:"statusLine"`
 	Commit           *WorkItemCommit         `json:"commit,omitempty"`
+	Integration      *WorkItemIntegration    `json:"integration,omitempty"`
 	UpdatedAt        string                  `json:"updatedAt"`
 	Nodes            []NodeProgress          `json:"nodes"`
 }
@@ -286,6 +299,7 @@ func buildWorkItemProgress(
 					Pushed:     pushed,
 				}
 			}
+			out.Integration = buildWorkItemIntegration(wt, runSnap.Run.SummaryText, gitSync.Branch, state == StateBlocked && len(blockedNodes) == 0)
 		}
 	}
 
@@ -306,7 +320,7 @@ func buildWorkItemProgress(
 		}
 	}
 
-	out.StatusLine = deriveStatusLine(state, *detail, runSnap, activeNodes, blockedNodes)
+	out.StatusLine = deriveStatusLine(state, *detail, runSnap, activeNodes, blockedNodes, out.Integration)
 	return out, true
 }
 
@@ -376,6 +390,7 @@ func deriveStatusLine(
 	runSnap *scheduler.RunSnapshot,
 	activeNodes []workflow.TaskNode,
 	blockedNodes []workflow.TaskNode,
+	integration *WorkItemIntegration,
 ) string {
 	switch state {
 	case StateRunning:
@@ -403,6 +418,9 @@ func deriveStatusLine(
 				}
 			}
 			return fmt.Sprintf("阻塞于 %s · %s", n.ID, n.Title)
+		}
+		if integration != nil && strings.TrimSpace(integration.Summary) != "" {
+			return integration.Summary
 		}
 		if runSnap != nil && strings.TrimSpace(runSnap.Run.SummaryText) != "" {
 			return strings.TrimSpace(runSnap.Run.SummaryText)
@@ -514,4 +532,135 @@ func buildProjectLabels(paths []string) map[string]string {
 func hasGitMarker(ws string) bool {
 	_, err := os.Stat(filepath.Join(ws, ".git"))
 	return err == nil
+}
+
+func buildWorkItemIntegration(
+	wt *runner.WorktreeHandle,
+	fallbackSummary string,
+	primaryBranch string,
+	blockedWithoutNodeFailure bool,
+) *WorkItemIntegration {
+	if wt == nil || wt.Integrated {
+		return nil
+	}
+	raw := strings.TrimSpace(wt.IntegrationError)
+	if raw == "" && blockedWithoutNodeFailure {
+		candidate := strings.TrimSpace(fallbackSummary)
+		lower := strings.ToLower(candidate)
+		if strings.Contains(lower, "worktree") || strings.Contains(lower, "rebase") || strings.Contains(lower, "primary worktree") || strings.Contains(lower, "integration") {
+			raw = candidate
+		}
+	}
+	if raw == "" {
+		return nil
+	}
+
+	targetBranch := strings.TrimSpace(wt.IntegratedBranch)
+	if targetBranch == "" {
+		targetBranch = strings.TrimSpace(primaryBranch)
+	}
+
+	info := &WorkItemIntegration{
+		Status:       "blocked",
+		Detail:       raw,
+		TargetBranch: targetBranch,
+		CommitHash:   strings.TrimSpace(wt.IntegratedCommit),
+		WorktreePath: strings.TrimSpace(wt.Path),
+	}
+
+	lower := strings.ToLower(raw)
+	switch {
+	case strings.Contains(lower, "conflict") || strings.Contains(lower, "could not apply"):
+		info.Status = "conflict"
+		info.ConflictFiles = extractConflictFiles(raw)
+		if targetBranch != "" && len(info.ConflictFiles) > 0 {
+			info.Summary = fmt.Sprintf("合入分支 %s 发生 Rebase 冲突（%d 个文件）", targetBranch, len(info.ConflictFiles))
+		} else if len(info.ConflictFiles) > 0 {
+			info.Summary = fmt.Sprintf("Rebase 合入冲突（%d 个文件）", len(info.ConflictFiles))
+		} else if targetBranch != "" {
+			info.Summary = fmt.Sprintf("合入分支 %s 发生 Rebase 冲突，需处理冲突后重试合入", targetBranch)
+		} else {
+			info.Summary = "Rebase 合入冲突，需处理冲突后重试合入"
+		}
+	case strings.Contains(lower, "primary worktree has uncommitted changes") || strings.Contains(lower, "primary worktree became dirty"):
+		info.Status = "dirty-primary"
+		info.DirtyFiles = extractDirtyFiles(raw)
+		if targetBranch != "" {
+			info.Summary = fmt.Sprintf("主工作区（%s）存在未提交改动，已暂停合入", targetBranch)
+		} else {
+			info.Summary = "主工作区存在未提交改动，已暂停合入"
+		}
+	default:
+		info.Summary = summarizeGenericIntegrationError(raw)
+	}
+
+	return info
+}
+
+func extractConflictFiles(raw string) []string {
+	seen := make(map[string]struct{})
+	var files []string
+	normalized := strings.ReplaceAll(raw, "\r", "\n")
+	for _, line := range strings.Split(normalized, "\n") {
+		trimmed := strings.TrimSpace(line)
+		const marker = "Merge conflict in "
+		idx := strings.Index(trimmed, marker)
+		if idx < 0 {
+			continue
+		}
+		file := strings.TrimSpace(trimmed[idx+len(marker):])
+		file = strings.TrimRight(file, ").;")
+		if file == "" {
+			continue
+		}
+		if _, dup := seen[file]; dup {
+			continue
+		}
+		seen[file] = struct{}{}
+		files = append(files, file)
+	}
+	return files
+}
+
+func extractDirtyFiles(raw string) []string {
+	markers := []string{
+		"uncommitted changes (",
+		"became dirty before integration (",
+	}
+	for _, marker := range markers {
+		idx := strings.Index(raw, marker)
+		if idx < 0 {
+			continue
+		}
+		rest := raw[idx+len(marker):]
+		end := strings.IndexByte(rest, ')')
+		if end < 0 {
+			continue
+		}
+		chunk := strings.TrimSpace(rest[:end])
+		if chunk == "" {
+			continue
+		}
+		parts := strings.Split(chunk, ",")
+		var files []string
+		for _, part := range parts {
+			item := strings.TrimSpace(part)
+			if item != "" {
+				files = append(files, item)
+			}
+		}
+		return files
+	}
+	return nil
+}
+
+func summarizeGenericIntegrationError(raw string) string {
+	firstLine := strings.TrimSpace(strings.Split(strings.ReplaceAll(raw, "\r", "\n"), "\n")[0])
+	if semi := strings.Index(firstLine, "; worktree preserved at "); semi > 0 {
+		firstLine = strings.TrimSpace(firstLine[:semi])
+	}
+	if firstLine == "" {
+		return "合入主工作区阻塞，请查看详情"
+	}
+	return "合入阻塞：" + firstLine
 }

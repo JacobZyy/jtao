@@ -104,13 +104,6 @@ export function App() {
     [showToast]
   )
 
-  const handleCopyHash = useCallback(
-    (hash: string, shortHash: string) => {
-      handleCopyText(`提交哈希 ${shortHash}`, hash)
-    },
-    [handleCopyText]
-  )
-
   const handleInspect = useCallback((item: WorkItemProgress) => {
     setInspectKey(workItemKey(item.workspacePath, item.id))
   }, [])
@@ -149,6 +142,8 @@ export function App() {
             ? `${item.projectLabel} · ${pushRes.branch} 远端已是最新`
             : `${item.projectLabel} · 已推送分支 ${pushRes.branch}`
           showToast('success', msg)
+        } else if (action === 'retry' && item.integration) {
+          showToast('success', `${item.projectLabel} · 已重新发起合入`)
         } else {
           showToast('success', `${item.projectLabel} · ${ACTION_LABELS[action]}`)
         }
@@ -411,7 +406,7 @@ export function App() {
                   onToggleExpand={handleToggleExpand}
                   onAction={handleAction}
                   onInspect={handleInspect}
-                  onCopyHash={handleCopyHash}
+                  onCopyText={handleCopyText}
                 />
               )
             })}

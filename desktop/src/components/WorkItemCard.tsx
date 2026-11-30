@@ -1,5 +1,6 @@
 import { memo, useEffect, useState } from 'react'
 import type {
+  IntegrationBlockStatus,
   NodeStatus,
   ProgressState,
   WorkItemActionKind,
@@ -54,6 +55,27 @@ const STATE_VISUALS: Record<ProgressState, StateVisual> = {
   },
 }
 
+const INTEGRATION_META: Record<
+  IntegrationBlockStatus,
+  { badgeLabel: string; bannerTitle: string; hint: string }
+> = {
+  conflict: {
+    badgeLabel: '合入冲突',
+    bannerTitle: '合入阻塞 · Rebase 冲突',
+    hint: 'Worktree 提交已保留，解决冲突后点击「重试合入」即可合入主分支。',
+  },
+  'dirty-primary': {
+    badgeLabel: '合入阻塞',
+    bannerTitle: '合入阻塞 · 主工作区有未提交改动',
+    hint: '请先提交或清理主工作区的未提交改动，再点击「重试合入」。',
+  },
+  blocked: {
+    badgeLabel: '合入阻塞',
+    bannerTitle: '合入阻塞',
+    hint: 'Worktree 提交已保留，排查处理后可点击「重试合入」。',
+  },
+}
+
 interface NodeVisual {
   glyph: string
   segmentClass: string
@@ -75,14 +97,18 @@ interface ActionSpec {
   btnClass: string
 }
 
-function actionForState(state: ProgressState): ActionSpec | null {
-  switch (state) {
+function actionForItem(item: WorkItemProgress): ActionSpec | null {
+  switch (item.state) {
     case 'running':
       return { kind: 'pause', label: '暂停', btnClass: 'btn-warning btn-soft' }
     case 'paused':
       return { kind: 'resume', label: '继续', btnClass: 'btn-primary btn-soft' }
     case 'blocked':
-      return { kind: 'retry', label: '继续重试', btnClass: 'btn-error btn-soft' }
+      return {
+        kind: 'retry',
+        label: item.integration ? '重试合入' : '继续重试',
+        btnClass: 'btn-error btn-soft',
+      }
     case 'idle':
       return { kind: 'start', label: '启动', btnClass: 'btn-soft' }
     default:
@@ -104,7 +130,7 @@ interface WorkItemCardProps {
   onToggleExpand: (workspacePath: string, workItemId: string) => void
   onAction: (item: WorkItemProgress, action: WorkItemActionKind) => void
   onInspect: (item: WorkItemProgress) => void
-  onCopyHash: (hash: string, shortHash: string) => void
+  onCopyText: (label: string, value: string) => void
 }
 
 export const WorkItemCard = memo(function WorkItemCard({
@@ -114,11 +140,14 @@ export const WorkItemCard = memo(function WorkItemCard({
   onToggleExpand,
   onAction,
   onInspect,
-  onCopyHash,
+  onCopyText,
 }: WorkItemCardProps) {
   const [confirmCancel, setConfirmCancel] = useState(false)
   const visual = STATE_VISUALS[item.state]
-  const action = actionForState(item.state)
+  const integrationMeta = item.integration ? INTEGRATION_META[item.integration.status] : null
+  const badgeLabel =
+    item.state === 'blocked' && integrationMeta ? integrationMeta.badgeLabel : visual.label
+  const action = actionForItem(item)
   const canCancel = item.state !== 'done' && item.state !== 'cancelled'
 
   useEffect(() => {
@@ -150,6 +179,13 @@ export const WorkItemCard = memo(function WorkItemCard({
     }
   }
 
+  const integrationFiles =
+    item.integration?.conflictFiles && item.integration.conflictFiles.length > 0
+      ? { label: '冲突文件', files: item.integration.conflictFiles }
+      : item.integration?.dirtyFiles && item.integration.dirtyFiles.length > 0
+        ? { label: '主工作区改动', files: item.integration.dirtyFiles }
+        : null
+
   return (
     <article
       className={`card card-border bg-base-100 cursor-pointer transition-colors hover:border-base-content/25 ${
@@ -177,14 +213,36 @@ export const WorkItemCard = memo(function WorkItemCard({
               </span>
               <h2 className="truncate text-sm font-medium text-base-content">{item.title}</h2>
             </div>
-            <div className="mt-0.5 truncate pl-4 font-mono text-xs text-base-content/55">
-              {item.id}
+
+            <div className="mt-0.5 flex min-w-0 items-center pl-4">
+              <button
+                type="button"
+                className="group -mx-1 inline-flex max-w-full cursor-pointer items-center gap-1 rounded px-1 py-0.5 font-mono text-xs text-base-content/55 transition-colors hover:bg-base-200 hover:text-base-content"
+                title={`点击复制 workItemId：${item.id}`}
+                onClick={event => {
+                  event.stopPropagation()
+                  onCopyText('workItemId', item.id)
+                }}
+              >
+                <span className="truncate">{item.id}</span>
+                <svg
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.4"
+                  className="h-3 w-3 shrink-0 opacity-45 transition-opacity group-hover:opacity-100"
+                  aria-hidden="true"
+                >
+                  <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" />
+                  <path d="M10.5 5.5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5h2" />
+                </svg>
+              </button>
             </div>
           </div>
 
           <div className="flex shrink-0 flex-wrap items-center gap-2">
             <span className="font-mono text-xs text-base-content/55">{formatModeLabel(item)}</span>
-            <span className={`badge badge-sm badge-soft ${visual.badgeClass}`}>{visual.label}</span>
+            <span className={`badge badge-sm badge-soft ${visual.badgeClass}`}>{badgeLabel}</span>
             <span className="min-w-9 text-right font-mono text-xs font-semibold tabular-nums">
               {item.doneNodes}/{item.totalNodes}
             </span>
@@ -321,6 +379,61 @@ export const WorkItemCard = memo(function WorkItemCard({
           </span>
         </div>
 
+        {item.integration && integrationMeta ? (
+          <div
+            role="alert"
+            className="rounded-box border border-error/25 bg-error/8 px-3 py-2 text-xs text-base-content"
+            onClick={event => event.stopPropagation()}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                <span className="font-semibold text-error">{integrationMeta.bannerTitle}</span>
+                {item.integration.targetBranch ? (
+                  <span className="badge badge-xs badge-ghost font-mono">
+                    {item.integration.targetBranch}
+                  </span>
+                ) : null}
+              </div>
+              <div className="flex shrink-0 items-center gap-1">
+                {item.integration.worktreePath ? (
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-ghost h-6 min-h-6 px-2 text-[11px]"
+                    onClick={() =>
+                      onCopyText('Worktree 路径', item.integration!.worktreePath!)
+                    }
+                  >
+                    复制 Worktree 路径
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className="btn btn-xs btn-ghost h-6 min-h-6 px-2 text-[11px] text-error"
+                  onClick={() => onInspect(item)}
+                >
+                  查看报错详情
+                </button>
+              </div>
+            </div>
+
+            <p className="mt-1 text-base-content/75">{integrationMeta.hint}</p>
+
+            {integrationFiles ? (
+              <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] text-base-content/60">{integrationFiles.label}：</span>
+                {integrationFiles.files.map(file => (
+                  <span
+                    key={file}
+                    className="badge badge-xs border-error/20 bg-base-100 font-mono text-[11px] text-base-content/85"
+                  >
+                    {file}
+                  </span>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
         {item.commit ? (
           <div
             className="flex min-w-0 items-center gap-2 text-xs text-base-content/75"
@@ -338,7 +451,7 @@ export const WorkItemCard = memo(function WorkItemCard({
               title={`点击复制完整提交哈希：${item.commit.hash}`}
               onClick={event => {
                 event.stopPropagation()
-                onCopyHash(item.commit!.hash, item.commit!.shortHash)
+                onCopyText(`提交哈希 ${item.commit!.shortHash}`, item.commit!.hash)
               }}
             >
               <span>

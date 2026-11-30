@@ -40,6 +40,19 @@ export interface WorkItemCommit {
   pushed: boolean
 }
 
+export type IntegrationBlockStatus = 'conflict' | 'dirty-primary' | 'blocked'
+
+export interface WorkItemIntegration {
+  status: IntegrationBlockStatus
+  summary: string
+  detail: string
+  conflictFiles?: string[]
+  dirtyFiles?: string[]
+  targetBranch?: string
+  commitHash?: string
+  worktreePath?: string
+}
+
 export interface WorkItemProgress {
   id: string
   title: string
@@ -68,6 +81,7 @@ export interface WorkItemProgress {
   totalElapsedMs: number
   statusLine: string
   commit?: WorkItemCommit
+  integration?: WorkItemIntegration
   updatedAt: string
   nodes: NodeProgress[]
 }

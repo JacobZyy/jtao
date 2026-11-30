@@ -543,3 +543,54 @@ func TestOverviewCommitPushedStatusHidesPushButton(t *testing.T) {
 		t.Fatalf("expected pushed=true and canPush=false after push, got canPush=%v commit=%+v", after.Items[0].CanPush, after.Items[0].Commit)
 	}
 }
+
+func TestBuildWorkItemIntegrationClassifiesConflictAndDirtyPrimary(t *testing.T) {
+	conflictWT := &runner.WorktreeHandle{
+		Enabled:          true,
+		Path:             "/tmp/wt/repo",
+		Integrated:       false,
+		IntegratedCommit: "5d549acad2fa67608e54666fa564c1cb42705aaf",
+		IntegratedBranch: "feature-7549",
+		IntegrationError: "rebase onto primary feature-7549 (6bd0a28e) conflicted; worktree preserved at /tmp/wt/repo (Auto-merging src/app.tsx\nCONFLICT (content): Merge conflict in src/app.tsx\nCONFLICT (content): Merge conflict in tests/unit/app.test.tsx\nerror: could not apply 5d549ac)",
+	}
+	conflictInfo := buildWorkItemIntegration(conflictWT, "", "feature-7549", true)
+	if conflictInfo == nil {
+		t.Fatalf("expected non-nil conflict integration info")
+	}
+	if conflictInfo.Status != "conflict" {
+		t.Fatalf("expected status=conflict, got %q", conflictInfo.Status)
+	}
+	if len(conflictInfo.ConflictFiles) != 2 || conflictInfo.ConflictFiles[0] != "src/app.tsx" || conflictInfo.ConflictFiles[1] != "tests/unit/app.test.tsx" {
+		t.Fatalf("unexpected conflict files: %#v", conflictInfo.ConflictFiles)
+	}
+	if !strings.Contains(conflictInfo.Summary, "Rebase 冲突") || !strings.Contains(conflictInfo.Summary, "feature-7549") {
+		t.Fatalf("unexpected conflict summary: %q", conflictInfo.Summary)
+	}
+
+	dirtyWT := &runner.WorktreeHandle{
+		Enabled:          true,
+		Path:             "/tmp/wt/repo",
+		Integrated:       false,
+		IntegratedCommit: "5d549acad2fa67608e54666fa564c1cb42705aaf",
+		IntegratedBranch: "main",
+		IntegrationError: "worktree committed (5d549aca) at /tmp/wt/repo, paused integration because primary worktree has uncommitted changes (src/index.ts, README.md); commit/clean primary worktree and resume to integrate",
+	}
+	dirtyInfo := buildWorkItemIntegration(dirtyWT, "", "main", true)
+	if dirtyInfo == nil || dirtyInfo.Status != "dirty-primary" {
+		t.Fatalf("expected status=dirty-primary, got %+v", dirtyInfo)
+	}
+	if len(dirtyInfo.DirtyFiles) != 2 || dirtyInfo.DirtyFiles[0] != "src/index.ts" || dirtyInfo.DirtyFiles[1] != "README.md" {
+		t.Fatalf("unexpected dirty files: %#v", dirtyInfo.DirtyFiles)
+	}
+
+	// Integrated worktrees should not emit a blocked integration banner.
+	integratedWT := &runner.WorktreeHandle{
+		Enabled:          true,
+		Integrated:       true,
+		IntegratedCommit: "5d549acad2fa67608e54666fa564c1cb42705aaf",
+		IntegrationError: "stale error",
+	}
+	if got := buildWorkItemIntegration(integratedWT, "", "main", false); got != nil {
+		t.Fatalf("expected nil integration block when integrated=true, got %+v", got)
+	}
+}
