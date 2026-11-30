@@ -125,6 +125,15 @@ func IsCommitPushed(primaryDir, commitSHA, remoteRef string) bool {
 	return err == nil
 }
 
+// IsCommitOnHead reports whether commitSHA is reachable from the primary worktree's current HEAD.
+func IsCommitOnHead(primaryDir, commitSHA string) bool {
+	if strings.TrimSpace(primaryDir) == "" || strings.TrimSpace(commitSHA) == "" {
+		return false
+	}
+	_, err := runGit(primaryDir, "merge-base", "--is-ancestor", commitSHA, "HEAD")
+	return err == nil
+}
+
 // ResolvePrimaryWorktree returns the repository's primary (main) worktree directory
 // whether dir is already the primary worktree or a linked worktree.
 func ResolvePrimaryWorktree(dir string) (string, error) {

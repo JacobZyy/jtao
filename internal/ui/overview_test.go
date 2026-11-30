@@ -670,3 +670,120 @@ func TestCollectOverviewGroupsLinkedWorktreeUnderPrimaryProject(t *testing.T) {
 		t.Fatalf("expected linked worktree WorkspacePath preserved as %q, got %q", linkedWT, byID["wi-wt"].WorkspacePath)
 	}
 }
+
+func TestCollectOverviewCanPushOnlyForTaskWithOwnUnpushedHeadCommit(t *testing.T) {
+	ctx := context.Background()
+	wf := workflow.NewService()
+	defer wf.Close()
+
+	root := t.TempDir()
+	remote := filepath.Join(root, "remote.git")
+	repo := filepath.Join(root, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	runGitCmd := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v in %s: %v\n%s", args, dir, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	runGitCmd(root, "init", "--bare", remote)
+	runGitCmd(repo, "init", "-b", "main")
+	runGitCmd(repo, "config", "user.name", "tester")
+	runGitCmd(repo, "config", "user.email", "tester@example.com")
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("init\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(repo, "add", ".")
+	runGitCmd(repo, "commit", "-m", "initial")
+	runGitCmd(repo, "remote", "add", "origin", remote)
+	runGitCmd(repo, "push", "-u", "origin", "main")
+
+	// Create one unpushed local commit on main.
+	if err := os.WriteFile(filepath.Join(repo, "feature.txt"), []byte("change\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(repo, "add", ".")
+	runGitCmd(repo, "commit", "-m", "feat: task A commit")
+	commitSHA := runGitCmd(repo, "rev-parse", "HEAD")
+
+	// Task A owns the unpushed commit on main.
+	if _, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+		WorkspaceRoot: repo,
+		ID:            "wi-owner",
+		Title:         "Task A",
+		Objective:     "Owned commit",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Task B has no commit metadata (e.g. older/idle/non-worktree task in same repo).
+	if _, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+		WorkspaceRoot: repo,
+		ID:            "wi-unrelated",
+		Title:         "Task B",
+		Objective:     "No commit",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Task C recorded an integrated commit for a different branch.
+	if _, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+		WorkspaceRoot: repo,
+		ID:            "wi-other-branch",
+		Title:         "Task C",
+		Objective:     "Other branch commit",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := wf.DB(ctx, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+
+	ownerWT, _ := json.Marshal(runner.WorktreeHandle{
+		Enabled:           true,
+		Integrated:        true,
+		IntegratedCommit:  commitSHA,
+		IntegratedMessage: "feat: task A commit",
+		IntegratedBranch:  "main",
+	})
+	otherBranchWT, _ := json.Marshal(runner.WorktreeHandle{
+		Enabled:           true,
+		Integrated:        true,
+		IntegratedCommit:  commitSHA,
+		IntegratedMessage: "feat: task C commit",
+		IntegratedBranch:  "feature-other",
+	})
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO runs (id, work_item_id, mode, provider, status, worktree_json, created_at, updated_at)
+		VALUES
+		  ('run:solo:owner', 'wi-owner', 'solo', 'codex', 'done', ?, ?, ?),
+		  ('run:solo:other', 'wi-other-branch', 'solo', 'codex', 'done', ?, ?, ?)
+	`, string(ownerWT), now, now, string(otherBranchWT), now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	snap := CollectOverview(ctx, wf, []string{repo})
+	byID := map[string]WorkItemProgress{}
+	for _, item := range snap.Items {
+		byID[item.ID] = item
+	}
+
+	if !byID["wi-owner"].CanPush {
+		t.Fatalf("expected wi-owner to have CanPush=true, got %+v", byID["wi-owner"])
+	}
+	if byID["wi-unrelated"].CanPush {
+		t.Fatalf("expected unrelated work item without commit to have CanPush=false even when repo is ahead")
+	}
+	if byID["wi-other-branch"].CanPush {
+		t.Fatalf("expected work item integrated on another branch to have CanPush=false")
+	}
+}

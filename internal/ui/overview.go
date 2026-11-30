@@ -366,11 +366,10 @@ func buildWorkItemProgress(
 		}
 	}
 
-	if isGit && gitSync.HasRemote && gitSync.Branch != "" {
-		if out.Commit != nil {
-			out.CanPush = out.Commit.Integrated && !out.Commit.Pushed
-		} else {
-			out.CanPush = gitSync.RemoteRef == "" || gitSync.AheadCount > 0
+	if isGit && gitSync.HasRemote && gitSync.Branch != "" && out.Commit != nil && out.Commit.Integrated && !out.Commit.Pushed {
+		branchMatches := out.Commit.Branch == "" || out.Commit.Branch == gitSync.Branch
+		if branchMatches && runner.IsCommitOnHead(gitSync.PrimaryWorktree, out.Commit.Hash) {
+			out.CanPush = true
 		}
 	}
 
