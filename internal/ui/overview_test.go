@@ -1,0 +1,364 @@
+package ui
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/JacobZyy/jtao/internal/scheduler"
+	"github.com/JacobZyy/jtao/internal/workflow"
+)
+
+func TestCollectOverviewAcrossWorkspacesAndStates(t *testing.T) {
+	ctx := context.Background()
+	wf := workflow.NewService()
+	defer wf.Close()
+
+	root := t.TempDir()
+	wsA := filepath.Join(root, "team-a", "app")
+	wsB := filepath.Join(root, "team-b", "app")
+	wsUntouched := filepath.Join(root, "untouched")
+	for _, dir := range []string{wsA, wsB, wsUntouched} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Workspace A: one running work item with a live lease + one done work item.
+	if _, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+		WorkspaceRoot: wsA,
+		ID:            "wi-running",
+		Title:         "Live Background Task",
+		Objective:     "Run live task",
+		Nodes: []workflow.TaskNode{
+			{ID: "n1", Title: "Step 1", Role: "implementer"},
+			{ID: "n2", Title: "Step 2", Role: "implementer"},
+		},
+		Edges: []workflow.TaskEdge{{FromNodeID: "n1", ToNodeID: "n2"}},
+	}); err != nil {
+		t.Fatalf("create wi-running: %v", err)
+	}
+	claimed, err := wf.ClaimNode(ctx, wsA, "wi-running", "n1")
+	if err != nil || claimed == nil {
+		t.Fatalf("claim n1: %v", err)
+	}
+	if _, err := wf.SubmitNodeResult(ctx, workflow.SubmitNodeResultInput{
+		WorkspaceRoot:  wsA,
+		WorkItemID:     "wi-running",
+		NodeID:         "n1",
+		ExecutionToken: claimed.ExecutionToken,
+		Status:         "pass",
+		Summary:        "n1 done",
+		EvidenceRefs:   []string{"file:a.go"},
+	}); err != nil {
+		t.Fatalf("submit n1: %v", err)
+	}
+	if _, err := wf.ClaimNode(ctx, wsA, "wi-running", "n2"); err != nil {
+		t.Fatalf("claim n2: %v", err)
+	}
+
+	dbA, err := wf.DB(ctx, wsA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	host, _ := os.Hostname()
+	if _, err := dbA.ExecContext(ctx, `
+		INSERT INTO runs (id, work_item_id, mode, provider, status, current_iteration, max_iterations, created_at, updated_at)
+		VALUES ('run:solo:live', 'wi-running', 'solo', 'codex', 'running', 2, 20, ?, ?)
+	`, now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dbA.ExecContext(ctx, `
+		INSERT INTO run_turns (id, run_id, work_item_id, node_id, iteration, phase_state, elapsed_ms, started_at)
+		VALUES ('turn:2', 'run:solo:live', 'wi-running', 'n2', 2, 'started', 0, ?)
+	`, now.Add(-30*time.Second).Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dbA.ExecContext(ctx, `
+		INSERT INTO run_leases (lease_key, run_id, owner_pid, hostname, acquired_at, heartbeat_at, expires_at)
+		VALUES ('workitem:wi-running', 'run:solo:live', ?, ?, ?, ?, ?)
+	`, os.Getpid(), host, now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano), now.Add(2*time.Minute).Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Workspace B: one idle work item and one blocked work item.
+	if _, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+		WorkspaceRoot: wsB,
+		ID:            "wi-idle",
+		Title:         "Queued Task",
+		Objective:     "Queued",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+		WorkspaceRoot: wsB,
+		ID:            "wi-blocked",
+		Title:         "Blocked Task",
+		Objective:     "Blocked",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wf.SetWorkItemStatus(ctx, wsB, "wi-blocked", workflow.WorkBlocked, true); err != nil {
+		t.Fatal(err)
+	}
+
+	snap := CollectOverview(ctx, wf, []string{wsA, wsB, wsUntouched})
+
+	// Untouched workspace must not have .jtao created.
+	if _, err := os.Stat(filepath.Join(wsUntouched, ".jtao")); !os.IsNotExist(err) {
+		t.Fatalf("CollectOverview must not create .jtao in untouched workspace")
+	}
+
+	if snap.Counts.Total != 3 || snap.Counts.Running != 1 || snap.Counts.Blocked != 1 || snap.Counts.Idle != 1 {
+		t.Fatalf("unexpected counts: %+v", snap.Counts)
+	}
+
+	// Verify sort order: running -> blocked -> idle.
+	if snap.Items[0].ID != "wi-running" || snap.Items[1].ID != "wi-blocked" || snap.Items[2].ID != "wi-idle" {
+		t.Fatalf("unexpected item ordering: %s, %s, %s", snap.Items[0].ID, snap.Items[1].ID, snap.Items[2].ID)
+	}
+
+	// Duplicate repo basenames should be disambiguated with parent dir.
+	if snap.Items[0].ProjectLabel != "team-a/app" || snap.Items[1].ProjectLabel != "team-b/app" {
+		t.Fatalf("expected disambiguated project labels, got %q and %q", snap.Items[0].ProjectLabel, snap.Items[1].ProjectLabel)
+	}
+
+	if !snap.Items[0].LiveProcess || snap.Items[0].DoneNodes != 1 || snap.Items[0].TotalNodes != 2 || snap.Items[0].ActiveNodeID != "n2" {
+		t.Fatalf("unexpected running item progress: %+v", snap.Items[0])
+	}
+}
+
+func TestServerEndpointsReadOnlyAndSSE(t *testing.T) {
+	ctx := context.Background()
+	wf := workflow.NewService()
+	defer wf.Close()
+
+	ws := t.TempDir()
+	if _, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+		WorkspaceRoot: ws,
+		ID:            "wi-sse",
+		Title:         "SSE Demo",
+		Objective:     "Verify live updates",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := &Server{
+		Workflow:          wf,
+		PollInterval:      40 * time.Millisecond,
+		KeepaliveInterval: 5 * time.Second,
+		ResolveWorkspaces: func() ([]string, error) {
+			return []string{ws}, nil
+		},
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Root page serves embedded HTML.
+	res, err := http.Get(ts.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("GET / status=%d, want 200", res.StatusCode)
+	}
+
+	// 2. Non-GET requests to API are rejected (strictly read-only).
+	postRes, err := http.Post(ts.URL+"/api/overview", "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	postRes.Body.Close()
+	if postRes.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /api/overview status=%d, want 405", postRes.StatusCode)
+	}
+
+	// 3. GET /api/overview returns snapshot JSON.
+	ovRes, err := http.Get(ts.URL + "/api/overview")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snap OverviewSnapshot
+	if err := json.NewDecoder(ovRes.Body).Decode(&snap); err != nil {
+		ovRes.Body.Close()
+		t.Fatalf("decode overview: %v", err)
+	}
+	ovRes.Body.Close()
+	if snap.Counts.Total != 1 || snap.Items[0].ID != "wi-sse" {
+		t.Fatalf("unexpected overview payload: %+v", snap)
+	}
+
+	// 4. GET /api/events emits initial snapshot and emits update after state mutation.
+	sseCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/api/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sseRes, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sseRes.Body.Close()
+
+	reader := bufio.NewReader(sseRes.Body)
+	readOverviewEvent := func() OverviewSnapshot {
+		t.Helper()
+		for {
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				t.Fatalf("read SSE stream: %v", err)
+			}
+			if strings.HasPrefix(line, "data: ") {
+				var out OverviewSnapshot
+				if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &out); err != nil {
+					t.Fatalf("unmarshal SSE data: %v", err)
+				}
+				return out
+			}
+		}
+	}
+
+	first := readOverviewEvent()
+	if first.Items[0].State != StateIdle {
+		t.Fatalf("expected initial state idle, got %s", first.Items[0].State)
+	}
+
+	if _, err := wf.SetWorkItemStatus(ctx, ws, "wi-sse", workflow.WorkDone, true); err != nil {
+		t.Fatal(err)
+	}
+
+	second := readOverviewEvent()
+	if second.Items[0].State != StateDone {
+		t.Fatalf("expected updated SSE state done, got %s", second.Items[0].State)
+	}
+}
+
+func TestServerControlEndpointsAndCORS(t *testing.T) {
+	wf := workflow.NewService()
+	defer wf.Close()
+
+	var stoppedReq StopRequest
+	var resumedReq ResumeRequest
+	var startedReq StartRequest
+	var scannedRoot string
+
+	srv := &Server{
+		Workflow: wf,
+		StopFunc: func(_ context.Context, req StopRequest) (*scheduler.StopRunResult, error) {
+			stoppedReq = req
+			return &scheduler.StopRunResult{
+				Run:       scheduler.RunRecord{ID: req.RunID, WorkItemID: req.WorkItemID, Status: "stopped"},
+				Immediate: true,
+			}, nil
+		},
+		ResumeFunc: func(_ context.Context, req ResumeRequest) (scheduler.BackgroundStartResult, error) {
+			resumedReq = req
+			return scheduler.BackgroundStartResult{
+				RunID:      "run:solo:resumed",
+				WorkItemID: req.WorkItemID,
+				Mode:       "solo",
+				Status:     "running",
+			}, nil
+		},
+		StartFunc: func(_ context.Context, req StartRequest) (scheduler.BackgroundStartResult, error) {
+			startedReq = req
+			return scheduler.BackgroundStartResult{
+				RunID:      "run:solo:new",
+				WorkItemID: req.WorkItemID,
+				Mode:       "solo",
+				Status:     "running",
+			}, nil
+		},
+		ScanFunc: func(rootDir string, _ int) ([]string, error) {
+			scannedRoot = rootDir
+			return []string{"/tmp/repo-a"}, nil
+		},
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Loopback Tauri origin receives CORS headers; external origin does not.
+	reqAllowed, _ := http.NewRequest(http.MethodOptions, ts.URL+"/api/workitems/stop", nil)
+	reqAllowed.Header.Set("Origin", "tauri://localhost")
+	respAllowed, err := http.DefaultClient.Do(reqAllowed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respAllowed.Body.Close()
+	if respAllowed.StatusCode != http.StatusNoContent {
+		t.Fatalf("OPTIONS status=%d, want 204", respAllowed.StatusCode)
+	}
+	if got := respAllowed.Header.Get("Access-Control-Allow-Origin"); got != "tauri://localhost" {
+		t.Fatalf("expected CORS origin tauri://localhost, got %q", got)
+	}
+
+	reqDenied, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/overview", nil)
+	reqDenied.Header.Set("Origin", "https://evil.example")
+	respDenied, err := http.DefaultClient.Do(reqDenied)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respDenied.Body.Close()
+	if got := respDenied.Header.Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("external origin must not get CORS header, got %q", got)
+	}
+
+	// Stop endpoint.
+	stopRes, err := http.Post(ts.URL+"/api/workitems/stop", "application/json",
+		strings.NewReader(`{"workspacePath":"/repo","workItemId":"wi-1","runId":"run:1"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopRes.Body.Close()
+	if stopRes.StatusCode != http.StatusOK || stoppedReq.WorkItemID != "wi-1" || stoppedReq.RunID != "run:1" {
+		t.Fatalf("unexpected stop result: status=%d req=%+v", stopRes.StatusCode, stoppedReq)
+	}
+
+	// Resume endpoint.
+	resumeRes, err := http.Post(ts.URL+"/api/workitems/resume", "application/json",
+		strings.NewReader(`{"workspacePath":"/repo","workItemId":"wi-1","runId":"run:1","force":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resumeRes.Body.Close()
+	if resumeRes.StatusCode != http.StatusOK || resumedReq.WorkItemID != "wi-1" || !resumedReq.Force {
+		t.Fatalf("unexpected resume result: status=%d req=%+v", resumeRes.StatusCode, resumedReq)
+	}
+
+	// Start endpoint.
+	startRes, err := http.Post(ts.URL+"/api/workitems/start", "application/json",
+		strings.NewReader(`{"workspacePath":"/repo","workItemId":"wi-2"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	startRes.Body.Close()
+	if startRes.StatusCode != http.StatusOK || startedReq.WorkItemID != "wi-2" {
+		t.Fatalf("unexpected start result: status=%d req=%+v", startRes.StatusCode, startedReq)
+	}
+
+	// Scan endpoint.
+	scanRes, err := http.Post(ts.URL+"/api/workspaces/scan", "application/json",
+		strings.NewReader(`{"rootDir":"/tmp/workspace"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var scanOut ScanResponse
+	if err := json.NewDecoder(scanRes.Body).Decode(&scanOut); err != nil {
+		scanRes.Body.Close()
+		t.Fatal(err)
+	}
+	scanRes.Body.Close()
+	if scanRes.StatusCode != http.StatusOK || scannedRoot != "/tmp/workspace" || scanOut.Discovered != 1 {
+		t.Fatalf("unexpected scan result: status=%d root=%q out=%+v", scanRes.StatusCode, scannedRoot, scanOut)
+	}
+}

@@ -1,0 +1,71 @@
+export type ProgressState = 'running' | 'blocked' | 'paused' | 'idle' | 'done' | 'cancelled'
+
+export type NodeStatus = 'pending' | 'active' | 'done' | 'blocked' | 'skipped' | 'failed'
+
+export interface WorkspaceSummary {
+  path: string
+  label: string
+  workItemCount: number
+  error?: string
+}
+
+export interface OverviewCounts {
+  total: number
+  running: number
+  blocked: number
+  paused: number
+  idle: number
+  done: number
+  cancelled: number
+}
+
+export interface NodeProgress {
+  id: string
+  title: string
+  role: string
+  status: NodeStatus
+  elapsedMs: number
+  startedAt?: string
+  retryCount: number
+  maxRetries: number
+  summary?: string
+}
+
+export interface WorkItemProgress {
+  id: string
+  title: string
+  workspacePath: string
+  projectLabel: string
+  workItemStatus: string
+  state: ProgressState
+  runId?: string
+  mode?: string
+  provider?: string
+  runStatus?: string
+  liveProcess: boolean
+  ownerPid?: number
+  currentIteration?: number
+  maxIterations?: number
+  doneNodes: number
+  totalNodes: number
+  activeNodeId?: string
+  activeStartedAt?: string
+  totalElapsedMs: number
+  statusLine: string
+  updatedAt: string
+  nodes: NodeProgress[]
+}
+
+export interface OverviewSnapshot {
+  generatedAt: string
+  workspaces: WorkspaceSummary[]
+  counts: OverviewCounts
+  items: WorkItemProgress[]
+}
+
+export type WorkItemActionKind = 'pause' | 'resume' | 'retry' | 'start'
+
+export interface ScanResponse {
+  discovered: number
+  workspaces: string[]
+}

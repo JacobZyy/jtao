@@ -1,6 +1,10 @@
 # Build output
 /bin/
 /jtao
+/desktop/node_modules/
+/desktop/dist/
+/desktop/src-tauri/target/
+/desktop/src-tauri/gen/
 
 # Local runtime state
 /.jtao/

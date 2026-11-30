@@ -224,6 +224,7 @@ func (s *SQLiteService) CreateWorkItem(ctx context.Context, in CreateWorkItemInp
 	if err := tx.Commit(); err != nil {
 		return WorkItemDetail{}, err
 	}
+	_ = RegisterWorkspace(in.WorkspaceRoot)
 
 	if in.ExportMarkdown {
 		_, _, _ = s.ExportMarkdown(ctx, in.WorkspaceRoot, id)

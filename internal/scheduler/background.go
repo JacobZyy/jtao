@@ -418,6 +418,7 @@ func resolveTargetWorkItem(ctx context.Context, wf *workflow.SQLiteService, work
 	if detail == nil {
 		return "", nil, fmt.Errorf("no matching or active work item found; create one via workflow_work_create first")
 	}
+	_ = workflow.RegisterWorkspace(ws)
 	return ws, detail, nil
 }
 

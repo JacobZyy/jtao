@@ -8,6 +8,7 @@
 - `internal/workflow`：独立工作流内核（`.jtao/workflow/workflow.db`，纯规则分流 + 统一 WorkItem DAG + 一次性 `executionToken` + 真实命令回执门禁 + Markdown 投影）
 - `internal/runner`：统一执行底座（Codex / Claude CLI 适配、`Setpgid` 进程组超时强杀 fail-closed、Git Worktree 隔离池、真实回执执行器）
 - `internal/scheduler`：调度控制面（图驱动 Solo 循环、租约防双开、`TURN_CONSEQUENCES` 单一后果裁决表、断点续跑）
+- `internal/ui` + `desktop/`：全局工单进度看板与原生桌面端（Go 本地 HTTP/SSE 控制面 + React 19 / Tailwind CSS 4 / daisyUI 5 Web H5 + Tauri v2 原生桌面壳，支持跨仓库进度总览及暂停/继续/启动/扫描常规操作）
 - `internal/mcp` / `internal/hook` / `internal/adapter` / `internal/cli`：全收口于唯一二进制 `jtao`（内置 `//go:embed` 蓝图与 Skills）
 
 完整设计文档见 [`docs/README.md`](./docs/README.md)。
@@ -58,4 +59,9 @@ make agy-plugin-install
 
 # 8. 或按仓库配置 Claude Code（先 --dry-run 预览）
 ./bin/jtao init --client claude --dry-run
+
+# 9. 全局工单进度总览（Web H5 / Tauri 原生桌面端）
+jtao ui --scan ~/Documents/workspace
+make desktop-dev     # 启动 Tauri 桌面端开发模式
+make desktop-build   # 构建 macOS .app 原生桌面端安装包
 ```

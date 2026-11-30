@@ -1,0 +1,270 @@
+import { memo } from 'react'
+import type {
+  NodeStatus,
+  ProgressState,
+  WorkItemActionKind,
+  WorkItemProgress,
+} from '../types/overview'
+import { formatDurationMs, formatRelativeTime } from '../utils/format'
+import { LiveElapsed } from './LiveElapsed'
+
+interface StateVisual {
+  label: string
+  badgeClass: string
+  statusClass: string
+  pulse: boolean
+}
+
+const STATE_VISUALS: Record<ProgressState, StateVisual> = {
+  running: {
+    label: '执行中',
+    badgeClass: 'badge-primary',
+    statusClass: 'status-success',
+    pulse: true,
+  },
+  blocked: {
+    label: '已阻塞',
+    badgeClass: 'badge-error',
+    statusClass: 'status-error',
+    pulse: false,
+  },
+  paused: {
+    label: '已暂停',
+    badgeClass: 'badge-warning',
+    statusClass: 'status-warning',
+    pulse: false,
+  },
+  idle: {
+    label: '待开始',
+    badgeClass: 'badge-ghost',
+    statusClass: 'status-neutral',
+    pulse: false,
+  },
+  done: {
+    label: '已完成',
+    badgeClass: 'badge-success',
+    statusClass: 'status-success',
+    pulse: false,
+  },
+  cancelled: {
+    label: '已取消',
+    badgeClass: 'badge-ghost',
+    statusClass: 'status-neutral',
+    pulse: false,
+  },
+}
+
+interface NodeVisual {
+  glyph: string
+  segmentClass: string
+  glyphClass: string
+}
+
+const NODE_VISUALS: Record<NodeStatus, NodeVisual> = {
+  done: { glyph: '✓', segmentClass: 'bg-success', glyphClass: 'text-success' },
+  active: { glyph: '●', segmentClass: 'bg-primary', glyphClass: 'text-primary' },
+  blocked: { glyph: '✕', segmentClass: 'bg-error', glyphClass: 'text-error' },
+  failed: { glyph: '✕', segmentClass: 'bg-error', glyphClass: 'text-error' },
+  skipped: { glyph: '–', segmentClass: 'bg-base-300', glyphClass: 'text-base-content/50' },
+  pending: { glyph: '○', segmentClass: 'bg-base-300', glyphClass: 'text-base-content/40' },
+}
+
+interface ActionSpec {
+  kind: WorkItemActionKind
+  label: string
+  btnClass: string
+}
+
+function actionForState(state: ProgressState): ActionSpec | null {
+  switch (state) {
+    case 'running':
+      return { kind: 'pause', label: '暂停', btnClass: 'btn-warning btn-soft' }
+    case 'paused':
+      return { kind: 'resume', label: '继续', btnClass: 'btn-primary btn-soft' }
+    case 'blocked':
+      return { kind: 'retry', label: '继续重试', btnClass: 'btn-error btn-soft' }
+    case 'idle':
+      return { kind: 'start', label: '启动', btnClass: 'btn-soft' }
+    default:
+      return null
+  }
+}
+
+function formatModeLabel(item: WorkItemProgress): string {
+  if (!item.mode) {
+    return '未启动'
+  }
+  const base = item.provider ? `${item.mode.toUpperCase()} · ${item.provider}` : item.mode.toUpperCase()
+  if (item.liveProcess && item.ownerPid) {
+    return `${base} · PID ${item.ownerPid}`
+  }
+  return base
+}
+
+interface WorkItemCardProps {
+  item: WorkItemProgress
+  expanded: boolean
+  busy: boolean
+  onToggleExpand: (workspacePath: string, workItemId: string) => void
+  onAction: (item: WorkItemProgress, action: WorkItemActionKind) => void
+}
+
+export const WorkItemCard = memo(function WorkItemCard({
+  item,
+  expanded,
+  busy,
+  onToggleExpand,
+  onAction,
+}: WorkItemCardProps) {
+  const visual = STATE_VISUALS[item.state]
+  const action = actionForState(item.state)
+
+  function handleCardClick() {
+    onToggleExpand(item.workspacePath, item.id)
+  }
+
+  function handleCardKeyDown(event: React.KeyboardEvent<HTMLElement>) {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault()
+      onToggleExpand(item.workspacePath, item.id)
+    }
+  }
+
+  return (
+    <article
+      className={`card card-border bg-base-100 cursor-pointer transition-colors hover:border-base-content/25 ${
+        expanded ? 'border-primary/45' : 'border-base-300'
+      }`}
+      tabIndex={0}
+      onClick={handleCardClick}
+      onKeyDown={handleCardKeyDown}
+    >
+      <div className="card-body gap-2.5 p-4">
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+          <div
+            className="flex min-w-0 flex-1 items-center gap-2"
+            title={`${item.id} (${item.workspacePath})`}
+          >
+            {visual.pulse ? (
+              <span className="inline-grid shrink-0 *:[grid-area:1/1]" aria-hidden="true">
+                <span className={`status status-sm ${visual.statusClass} animate-ping`} />
+                <span className={`status status-sm ${visual.statusClass}`} />
+              </span>
+            ) : (
+              <span className={`status status-sm shrink-0 ${visual.statusClass}`} aria-hidden="true" />
+            )}
+
+            <span className="badge badge-sm badge-ghost shrink-0 font-mono text-xs">
+              {item.projectLabel}
+            </span>
+            <h2 className="truncate text-sm font-medium text-base-content">{item.title}</h2>
+          </div>
+
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <span className="font-mono text-xs text-base-content/55">{formatModeLabel(item)}</span>
+            <span className={`badge badge-sm badge-soft ${visual.badgeClass}`}>{visual.label}</span>
+            <span className="min-w-9 text-right font-mono text-xs font-semibold tabular-nums">
+              {item.doneNodes}/{item.totalNodes}
+            </span>
+            {action ? (
+              <button
+                type="button"
+                disabled={busy}
+                className={`btn btn-xs ${action.btnClass}`}
+                onClick={event => {
+                  event.stopPropagation()
+                  onAction(item, action.kind)
+                }}
+              >
+                {busy ? <span className="loading loading-spinner loading-xs" /> : null}
+                <span>{action.label}</span>
+              </button>
+            ) : null}
+          </div>
+        </div>
+
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-3">
+          <div
+            className="flex w-full shrink-0 items-center gap-1 sm:w-44"
+            aria-label={`节点进度 ${item.doneNodes}/${item.totalNodes}`}
+          >
+            {item.nodes.map(node => {
+              const nodeVis = NODE_VISUALS[node.status]
+              const isLiveNode = node.status === 'active' && item.liveProcess
+              return (
+                <span
+                  key={node.id}
+                  title={`${node.id}: ${node.title} (${node.status})`}
+                  className={`h-1.5 flex-1 rounded-full ${nodeVis.segmentClass} ${
+                    isLiveNode ? 'animate-pulse' : ''
+                  }`}
+                />
+              )
+            })}
+          </div>
+
+          <div className="flex min-w-0 flex-1 items-center gap-1.5 text-xs text-base-content/65">
+            <span className="truncate" title={item.statusLine}>
+              {item.statusLine}
+            </span>
+            {item.state === 'running' && item.activeStartedAt ? (
+              <span className="shrink-0 text-base-content/55">
+                · <LiveElapsed startedAt={item.activeStartedAt} active prefix="已跑 " />
+              </span>
+            ) : item.state === 'done' && item.totalElapsedMs > 0 ? (
+              <span className="shrink-0 font-mono tabular-nums text-base-content/55">
+                · 总耗时 {formatDurationMs(item.totalElapsedMs)}
+              </span>
+            ) : null}
+          </div>
+
+          <span className="shrink-0 font-mono text-xs tabular-nums text-base-content/50">
+            {formatRelativeTime(item.updatedAt)}
+          </span>
+        </div>
+
+        {expanded && item.nodes.length > 0 ? (
+          <div className="mt-1 grid grid-cols-1 gap-x-5 gap-y-1.5 border-t border-base-300 pt-3 sm:grid-cols-2">
+            {item.nodes.map(node => {
+              const nodeVis = NODE_VISUALS[node.status]
+              const isLiveNode = node.status === 'active' && Boolean(node.startedAt) && item.liveProcess
+              return (
+                <div
+                  key={node.id}
+                  className="flex min-w-0 items-center justify-between gap-2 text-xs"
+                  title={node.summary || node.title}
+                >
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <span className={`w-3 shrink-0 text-center font-mono ${nodeVis.glyphClass}`}>
+                      {nodeVis.glyph}
+                    </span>
+                    <span className="shrink-0 font-mono text-base-content/50">{node.id}</span>
+                    <span
+                      className={`truncate ${
+                        node.status === 'pending' ? 'text-base-content/55' : 'text-base-content'
+                      }`}
+                    >
+                      {node.title}
+                    </span>
+                  </span>
+                  <span className="flex shrink-0 items-center gap-1.5 font-mono tabular-nums text-base-content/55">
+                    {node.retryCount > 0 ? (
+                      <span className="text-warning">
+                        retry {node.retryCount}/{node.maxRetries}
+                      </span>
+                    ) : null}
+                    <LiveElapsed
+                      startedAt={node.startedAt}
+                      baseElapsedMs={node.elapsedMs}
+                      active={isLiveNode}
+                    />
+                  </span>
+                </div>
+              )
+            })}
+          </div>
+        ) : null}
+      </div>
+    </article>
+  )
+})

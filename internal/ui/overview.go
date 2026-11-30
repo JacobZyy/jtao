@@ -1,0 +1,450 @@
+package ui
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/JacobZyy/jtao/internal/scheduler"
+	"github.com/JacobZyy/jtao/internal/workflow"
+)
+
+// ProgressState classifies a WorkItem's top-level progress for the global overview.
+type ProgressState string
+
+const (
+	StateRunning   ProgressState = "running"
+	StateBlocked   ProgressState = "blocked"
+	StatePaused    ProgressState = "paused"
+	StateIdle      ProgressState = "idle"
+	StateDone      ProgressState = "done"
+	StateCancelled ProgressState = "cancelled"
+)
+
+// OverviewSnapshot is the read-only global progress view across registered workspaces.
+type OverviewSnapshot struct {
+	GeneratedAt string             `json:"generatedAt"`
+	Workspaces  []WorkspaceSummary `json:"workspaces"`
+	Counts      OverviewCounts     `json:"counts"`
+	Items       []WorkItemProgress `json:"items"`
+}
+
+// WorkspaceSummary identifies one observed repository and any read error encountered.
+type WorkspaceSummary struct {
+	Path          string `json:"path"`
+	Label         string `json:"label"`
+	WorkItemCount int    `json:"workItemCount"`
+	Error         string `json:"error,omitempty"`
+}
+
+// OverviewCounts aggregates WorkItems by derived ProgressState.
+type OverviewCounts struct {
+	Total     int `json:"total"`
+	Running   int `json:"running"`
+	Blocked   int `json:"blocked"`
+	Paused    int `json:"paused"`
+	Idle      int `json:"idle"`
+	Done      int `json:"done"`
+	Cancelled int `json:"cancelled"`
+}
+
+// WorkItemProgress summarizes one WorkItem's progress and its DAG nodes.
+type WorkItemProgress struct {
+	ID               string                  `json:"id"`
+	Title            string                  `json:"title"`
+	WorkspacePath    string                  `json:"workspacePath"`
+	ProjectLabel     string                  `json:"projectLabel"`
+	WorkItemStatus   workflow.WorkItemStatus `json:"workItemStatus"`
+	State            ProgressState           `json:"state"`
+	RunID            string                  `json:"runId,omitempty"`
+	Mode             string                  `json:"mode,omitempty"`
+	Provider         string                  `json:"provider,omitempty"`
+	RunStatus        string                  `json:"runStatus,omitempty"`
+	LiveProcess      bool                    `json:"liveProcess"`
+	OwnerPID         int                     `json:"ownerPid,omitempty"`
+	CurrentIteration int                     `json:"currentIteration,omitempty"`
+	MaxIterations    int                     `json:"maxIterations,omitempty"`
+	DoneNodes        int                     `json:"doneNodes"`
+	TotalNodes       int                     `json:"totalNodes"`
+	ActiveNodeID     string                  `json:"activeNodeId,omitempty"`
+	ActiveStartedAt  string                  `json:"activeStartedAt,omitempty"`
+	TotalElapsedMs   int64                   `json:"totalElapsedMs"`
+	StatusLine       string                  `json:"statusLine"`
+	UpdatedAt        string                  `json:"updatedAt"`
+	Nodes            []NodeProgress          `json:"nodes"`
+}
+
+// NodeProgress captures concise per-node status for the inline node checklist.
+type NodeProgress struct {
+	ID         string              `json:"id"`
+	Title      string              `json:"title"`
+	Role       string              `json:"role"`
+	Status     workflow.NodeStatus `json:"status"`
+	ElapsedMs  int64               `json:"elapsedMs"`
+	StartedAt  string              `json:"startedAt,omitempty"`
+	RetryCount int                 `json:"retryCount"`
+	MaxRetries int                 `json:"maxRetries"`
+	Summary    string              `json:"summary,omitempty"`
+}
+
+// CollectOverview aggregates read-only WorkItem progress across all given workspaces.
+// Workspaces without an existing .jtao/workflow/workflow.db are skipped without creating files.
+func CollectOverview(ctx context.Context, wf *workflow.SQLiteService, workspacePaths []string) OverviewSnapshot {
+	uniquePaths := normalizeUniquePaths(workspacePaths)
+	labels := buildProjectLabels(uniquePaths)
+
+	snap := OverviewSnapshot{
+		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
+		Workspaces:  make([]WorkspaceSummary, 0, len(uniquePaths)),
+		Items:       make([]WorkItemProgress, 0),
+	}
+
+	for _, ws := range uniquePaths {
+		if !workflow.HasWorkflowDB(ws) {
+			continue
+		}
+		summary := WorkspaceSummary{
+			Path:  ws,
+			Label: labels[ws],
+		}
+
+		items, err := wf.ListWorkItems(ctx, ws, nil, 100)
+		if err != nil {
+			summary.Error = err.Error()
+			snap.Workspaces = append(snap.Workspaces, summary)
+			continue
+		}
+
+		summary.WorkItemCount = len(items)
+		snap.Workspaces = append(snap.Workspaces, summary)
+
+		for _, wi := range items {
+			progress, ok := buildWorkItemProgress(ctx, wf, ws, labels[ws], wi)
+			if !ok {
+				continue
+			}
+			snap.Items = append(snap.Items, progress)
+			incrementCounts(&snap.Counts, progress.State)
+		}
+	}
+
+	sort.SliceStable(snap.Items, func(i, j int) bool {
+		ri, rj := stateSortRank(snap.Items[i].State), stateSortRank(snap.Items[j].State)
+		if ri != rj {
+			return ri < rj
+		}
+		if snap.Items[i].UpdatedAt != snap.Items[j].UpdatedAt {
+			return snap.Items[i].UpdatedAt > snap.Items[j].UpdatedAt
+		}
+		return snap.Items[i].ID < snap.Items[j].ID
+	})
+
+	return snap
+}
+
+func buildWorkItemProgress(
+	ctx context.Context,
+	wf *workflow.SQLiteService,
+	ws string,
+	projectLabel string,
+	wi workflow.WorkItem,
+) (WorkItemProgress, bool) {
+	runSnap, _ := scheduler.InspectRun(ctx, wf, ws, "", wi.ID)
+
+	var detail *workflow.WorkItemDetail
+	if runSnap != nil && runSnap.WorkItem != nil {
+		detail = runSnap.WorkItem
+	} else {
+		detail, _ = wf.GetWorkItem(ctx, ws, wi.ID)
+	}
+	if detail == nil {
+		return WorkItemProgress{}, false
+	}
+
+	turnTiming := collectTurnTimings(runSnap)
+	nodes := make([]NodeProgress, 0, len(detail.Nodes))
+	doneCount := 0
+	var activeNodes []workflow.TaskNode
+	var blockedNodes []workflow.TaskNode
+
+	for _, n := range detail.Nodes {
+		if n.Status == workflow.NodeDone {
+			doneCount++
+		}
+		if n.Status == workflow.NodeActive {
+			activeNodes = append(activeNodes, n)
+		}
+		if n.Status == workflow.NodeBlocked || n.Status == workflow.NodeFailed {
+			blockedNodes = append(blockedNodes, n)
+		}
+
+		timing := turnTiming.byNode[n.ID]
+		summary := ""
+		if n.Handoff != nil && strings.TrimSpace(n.Handoff.Summary) != "" {
+			summary = strings.TrimSpace(n.Handoff.Summary)
+		} else if timing.summary != "" {
+			summary = timing.summary
+		}
+
+		nodes = append(nodes, NodeProgress{
+			ID:         n.ID,
+			Title:      n.Title,
+			Role:       n.Role,
+			Status:     n.Status,
+			ElapsedMs:  timing.elapsedMs,
+			StartedAt:  timing.activeStartedAt,
+			RetryCount: n.RetryCount,
+			MaxRetries: n.MaxRetries,
+			Summary:    summary,
+		})
+	}
+
+	state := deriveProgressState(*detail, runSnap, len(blockedNodes) > 0)
+	updatedAt := detail.UpdatedAt
+	if runSnap != nil && runSnap.Run.UpdatedAt > updatedAt {
+		updatedAt = runSnap.Run.UpdatedAt
+	}
+
+	out := WorkItemProgress{
+		ID:             detail.ID,
+		Title:          detail.Title,
+		WorkspacePath:  ws,
+		ProjectLabel:   projectLabel,
+		WorkItemStatus: detail.Status,
+		State:          state,
+		DoneNodes:      doneCount,
+		TotalNodes:     len(detail.Nodes),
+		TotalElapsedMs: turnTiming.totalElapsedMs,
+		UpdatedAt:      updatedAt,
+		Nodes:          nodes,
+	}
+
+	if runSnap != nil {
+		out.RunID = runSnap.Run.ID
+		out.Mode = runSnap.Run.Mode
+		out.Provider = runSnap.Run.Provider
+		out.RunStatus = runSnap.Run.Status
+		out.LiveProcess = runSnap.LiveProcess
+		out.CurrentIteration = runSnap.Run.CurrentIteration
+		out.MaxIterations = runSnap.Run.MaxIterations
+		if runSnap.Lease != nil && runSnap.LiveProcess {
+			out.OwnerPID = runSnap.Lease.OwnerPID
+		}
+	}
+
+	if len(activeNodes) > 0 {
+		out.ActiveNodeID = activeNodes[0].ID
+		if timing, ok := turnTiming.byNode[activeNodes[0].ID]; ok && timing.activeStartedAt != "" {
+			out.ActiveStartedAt = timing.activeStartedAt
+		} else if state == StateRunning {
+			out.ActiveStartedAt = activeNodes[0].UpdatedAt
+		}
+	}
+
+	out.StatusLine = deriveStatusLine(state, *detail, runSnap, activeNodes, blockedNodes)
+	return out, true
+}
+
+type nodeTurnTiming struct {
+	elapsedMs       int64
+	activeStartedAt string
+	summary         string
+}
+
+type runTurnTimings struct {
+	byNode         map[string]nodeTurnTiming
+	totalElapsedMs int64
+}
+
+func collectTurnTimings(runSnap *scheduler.RunSnapshot) runTurnTimings {
+	res := runTurnTimings{byNode: make(map[string]nodeTurnTiming)}
+	if runSnap == nil {
+		return res
+	}
+	for _, turn := range runSnap.Turns {
+		entry := res.byNode[turn.NodeID]
+		if turn.ElapsedMs > 0 {
+			entry.elapsedMs += turn.ElapsedMs
+			res.totalElapsedMs += turn.ElapsedMs
+		}
+		if turn.PhaseState == "started" && turn.StartedAt != "" {
+			entry.activeStartedAt = turn.StartedAt
+		}
+		if turn.Handoff != nil && strings.TrimSpace(turn.Handoff.Summary) != "" {
+			entry.summary = strings.TrimSpace(turn.Handoff.Summary)
+		}
+		res.byNode[turn.NodeID] = entry
+	}
+	return res
+}
+
+func deriveProgressState(detail workflow.WorkItemDetail, runSnap *scheduler.RunSnapshot, hasBlockedNode bool) ProgressState {
+	if runSnap != nil && runSnap.LiveProcess {
+		return StateRunning
+	}
+	if detail.Status == workflow.WorkDone {
+		return StateDone
+	}
+	if detail.Status == workflow.WorkCancelled {
+		return StateCancelled
+	}
+	if detail.Status == workflow.WorkBlocked || hasBlockedNode {
+		return StateBlocked
+	}
+	if runSnap != nil {
+		switch runSnap.Run.Status {
+		case "blocked", "failed", "human-gate":
+			return StateBlocked
+		case "stopped", "crashed", "running":
+			return StatePaused
+		}
+	}
+	if detail.Status == workflow.WorkExecuting {
+		return StatePaused
+	}
+	return StateIdle
+}
+
+func deriveStatusLine(
+	state ProgressState,
+	detail workflow.WorkItemDetail,
+	runSnap *scheduler.RunSnapshot,
+	activeNodes []workflow.TaskNode,
+	blockedNodes []workflow.TaskNode,
+) string {
+	switch state {
+	case StateRunning:
+		if len(activeNodes) == 1 {
+			return fmt.Sprintf("正在执行 %s · %s", activeNodes[0].ID, activeNodes[0].Title)
+		}
+		if len(activeNodes) > 1 {
+			ids := make([]string, 0, len(activeNodes))
+			for _, n := range activeNodes {
+				ids = append(ids, n.ID)
+			}
+			return fmt.Sprintf("并行执行 %d 个节点：%s", len(activeNodes), strings.Join(ids, ", "))
+		}
+		return "后台调度中"
+
+	case StateBlocked:
+		if len(blockedNodes) > 0 {
+			n := blockedNodes[0]
+			if n.Handoff != nil {
+				if len(n.Handoff.Blockers) > 0 && strings.TrimSpace(n.Handoff.Blockers[0]) != "" {
+					return fmt.Sprintf("阻塞于 %s：%s", n.ID, strings.TrimSpace(n.Handoff.Blockers[0]))
+				}
+				if strings.TrimSpace(n.Handoff.Summary) != "" {
+					return fmt.Sprintf("阻塞于 %s：%s", n.ID, strings.TrimSpace(n.Handoff.Summary))
+				}
+			}
+			return fmt.Sprintf("阻塞于 %s · %s", n.ID, n.Title)
+		}
+		if runSnap != nil && strings.TrimSpace(runSnap.Run.SummaryText) != "" {
+			return strings.TrimSpace(runSnap.Run.SummaryText)
+		}
+		return "工单已阻塞，等待介入"
+
+	case StatePaused:
+		if runSnap != nil {
+			if strings.TrimSpace(runSnap.Run.StopReason) != "" {
+				return fmt.Sprintf("已暂停：%s", strings.TrimSpace(runSnap.Run.StopReason))
+			}
+			if runSnap.Run.Status == "running" && !runSnap.LiveProcess {
+				return "后台进程已退出（未正常结束）"
+			}
+		}
+		return "执行已暂停，可随时恢复"
+
+	case StateDone:
+		if runSnap != nil && strings.TrimSpace(runSnap.Run.SummaryText) != "" {
+			return strings.TrimSpace(runSnap.Run.SummaryText)
+		}
+		return fmt.Sprintf("全部 %d 个节点已完成", len(detail.Nodes))
+
+	case StateCancelled:
+		return "工单已取消"
+
+	default:
+		return fmt.Sprintf("已建单待执行 · 共 %d 个节点", len(detail.Nodes))
+	}
+}
+
+func incrementCounts(c *OverviewCounts, state ProgressState) {
+	c.Total++
+	switch state {
+	case StateRunning:
+		c.Running++
+	case StateBlocked:
+		c.Blocked++
+	case StatePaused:
+		c.Paused++
+	case StateIdle:
+		c.Idle++
+	case StateDone:
+		c.Done++
+	case StateCancelled:
+		c.Cancelled++
+	}
+}
+
+func stateSortRank(state ProgressState) int {
+	switch state {
+	case StateRunning:
+		return 0
+	case StateBlocked:
+		return 1
+	case StatePaused:
+		return 2
+	case StateIdle:
+		return 3
+	case StateDone:
+		return 4
+	case StateCancelled:
+		return 5
+	default:
+		return 6
+	}
+}
+
+func normalizeUniquePaths(paths []string) []string {
+	seen := make(map[string]struct{}, len(paths))
+	out := make([]string, 0, len(paths))
+	for _, raw := range paths {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		abs, err := filepath.Abs(trimmed)
+		if err != nil {
+			continue
+		}
+		if _, dup := seen[abs]; dup {
+			continue
+		}
+		seen[abs] = struct{}{}
+		out = append(out, abs)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func buildProjectLabels(paths []string) map[string]string {
+	baseCounts := make(map[string]int, len(paths))
+	for _, p := range paths {
+		baseCounts[filepath.Base(p)]++
+	}
+	labels := make(map[string]string, len(paths))
+	for _, p := range paths {
+		base := filepath.Base(p)
+		if baseCounts[base] > 1 {
+			parent := filepath.Base(filepath.Dir(p))
+			labels[p] = parent + "/" + base
+		} else {
+			labels[p] = base
+		}
+	}
+	return labels
+}

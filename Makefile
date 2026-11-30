@@ -1,6 +1,15 @@
 BINARY := bin/jtao
 
-.PHONY: build test test-race clean install plugin-reinstall agy-plugin-install
+.PHONY: build test test-race clean install ui-embed desktop-dev desktop-build plugin-reinstall agy-plugin-install
+
+ui-embed:
+	cd desktop && pnpm run build:embed
+
+desktop-dev: install
+	cd desktop && pnpm tauri dev
+
+desktop-build: install ui-embed
+	cd desktop && pnpm tauri build --bundles app
 
 build:
 	CGO_ENABLED=0 go build -buildvcs=false -trimpath -ldflags="-s -w" -o $(BINARY) ./cmd/jtao
