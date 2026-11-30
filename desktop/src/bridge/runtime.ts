@@ -34,6 +34,54 @@ export async function pickScanDirectory(): Promise<string | null> {
   return invoke<string | null>('pick_scan_directory')
 }
 
+function copyWithExecCommand(text: string): boolean {
+  const textarea = document.createElement('textarea')
+  textarea.value = text
+  textarea.setAttribute('readonly', '')
+  textarea.style.position = 'fixed'
+  textarea.style.top = '0'
+  textarea.style.left = '-9999px'
+  textarea.style.opacity = '0'
+
+  const container = document.querySelector('dialog[open]') ?? document.body
+  container.appendChild(textarea)
+  try {
+    textarea.focus()
+    textarea.select()
+    textarea.setSelectionRange(0, text.length)
+    return document.execCommand('copy')
+  } finally {
+    container.removeChild(textarea)
+  }
+}
+
+export async function copyToClipboard(text: string): Promise<void> {
+  if (isTauriRuntime()) {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core')
+      await invoke('copy_to_clipboard', { text })
+      return
+    } catch {
+      // Fall through to browser clipboard strategies if native command fails.
+    }
+  }
+
+  if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text)
+      return
+    } catch {
+      // Fall through to execCommand fallback for non-secure origins or strict webviews.
+    }
+  }
+
+  if (copyWithExecCommand(text)) {
+    return
+  }
+
+  throw new Error('当前环境不支持自动写入剪贴板')
+}
+
 async function apiUrl(path: string): Promise<string> {
   const origin = await resolveBackendOrigin()
   return `${origin}${path}`

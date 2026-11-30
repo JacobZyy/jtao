@@ -1,5 +1,6 @@
 import { startTransition, useCallback, useEffect, useState } from 'react'
 import {
+  copyToClipboard,
   isTauriRuntime,
   performWorkItemAction,
   pickScanDirectory,
@@ -95,11 +96,15 @@ export function App() {
   }, [snapshot, hasManualToggle, expandedKeys.size])
 
   const handleCopyText = useCallback(
-    (label: string, value: string) => {
-      void navigator.clipboard
-        .writeText(value)
-        .then(() => showToast('success', `已复制 ${label}`))
-        .catch(() => showToast('error', `复制 ${label} 失败`))
+    async (label: string, value: string): Promise<boolean> => {
+      try {
+        await copyToClipboard(value)
+        showToast('success', `已复制 ${label}`)
+        return true
+      } catch {
+        showToast('error', `复制 ${label} 失败`)
+        return false
+      }
     },
     [showToast]
   )

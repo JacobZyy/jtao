@@ -12,24 +12,29 @@ const STATE_META: Record<ProgressState, { label: string; badgeClass: string }> =
 }
 
 interface InfoRowProps {
+  rowKey: string
   label: string
   value: string
   mono?: boolean
   copyValue?: string
   copyLabel?: string
+  copiedKey: string | null
   badge?: React.ReactNode
-  onCopy: (label: string, value: string) => void
+  onCopy: (key: string, label: string, value: string) => void
 }
 
 function InfoRow({
+  rowKey,
   label,
   value,
   mono = true,
   copyValue,
   copyLabel,
+  copiedKey,
   badge,
   onCopy,
 }: InfoRowProps) {
+  const isCopied = copiedKey === rowKey
   return (
     <div className="flex items-start justify-between gap-3 rounded-box bg-base-200/70 px-3 py-2">
       <div className="min-w-0 flex-1 space-y-0.5">
@@ -46,10 +51,12 @@ function InfoRow({
       {copyValue ? (
         <button
           type="button"
-          className="btn btn-xs btn-ghost shrink-0 text-base-content/65 hover:text-base-content"
-          onClick={() => onCopy(copyLabel ?? label, copyValue)}
+          className={`btn btn-xs btn-ghost shrink-0 ${
+            isCopied ? 'text-success' : 'text-base-content/65 hover:text-base-content'
+          }`}
+          onClick={() => onCopy(rowKey, copyLabel ?? label, copyValue)}
         >
-          复制
+          {isCopied ? '✓ 已复制' : '复制'}
         </button>
       ) : null}
     </div>
@@ -85,7 +92,7 @@ function formatRunSummary(item: WorkItemProgress): string {
 interface WorkItemInfoModalProps {
   item: WorkItemProgress | null
   onClose: () => void
-  onCopy: (label: string, value: string) => void
+  onCopy: (label: string, value: string) => Promise<boolean>
 }
 
 export const WorkItemInfoModal = memo(function WorkItemInfoModal({
@@ -94,6 +101,7 @@ export const WorkItemInfoModal = memo(function WorkItemInfoModal({
   onCopy,
 }: WorkItemInfoModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null)
+  const [copiedKey, setCopiedKey] = useState<string | null>(null)
   const [copiedHint, setCopiedHint] = useState<string | null>(null)
   const hintTimerRef = useRef<number | null>(null)
 
@@ -103,6 +111,7 @@ export const WorkItemInfoModal = memo(function WorkItemInfoModal({
       return
     }
     if (item && !dialog.open) {
+      setCopiedKey(null)
       setCopiedHint(null)
       dialog.showModal()
     } else if (!item && dialog.open) {
@@ -119,13 +128,20 @@ export const WorkItemInfoModal = memo(function WorkItemInfoModal({
   }, [])
 
   const handleCopy = useCallback(
-    (label: string, value: string) => {
-      onCopy(label, value)
-      setCopiedHint(`已复制 ${label}`)
+    async (key: string, label: string, value: string) => {
+      const ok = await onCopy(label, value)
+      if (!ok) {
+        setCopiedKey(null)
+        setCopiedHint(`复制 ${label} 失败`)
+        return
+      }
+      setCopiedKey(key)
+      setCopiedHint(`✓ 已复制 ${label}`)
       if (hintTimerRef.current !== null) {
         window.clearTimeout(hintTimerRef.current)
       }
       hintTimerRef.current = window.setTimeout(() => {
+        setCopiedKey(null)
         setCopiedHint(null)
       }, 2000)
     },
@@ -187,10 +203,14 @@ export const WorkItemInfoModal = memo(function WorkItemInfoModal({
                     </span>
                     <button
                       type="button"
-                      className="btn btn-xs btn-ghost shrink-0 text-error"
-                      onClick={() => handleCopy('合入报错详情', item.integration!.detail)}
+                      className={`btn btn-xs btn-ghost shrink-0 ${
+                        copiedKey === 'integrationError' ? 'text-success' : 'text-error'
+                      }`}
+                      onClick={() =>
+                        void handleCopy('integrationError', '合入报错详情', item.integration!.detail)
+                      }
                     >
-                      复制报错
+                      {copiedKey === 'integrationError' ? '✓ 已复制' : '复制报错'}
                     </button>
                   </div>
                   {item.integration.conflictFiles && item.integration.conflictFiles.length > 0 ? (
@@ -225,21 +245,27 @@ export const WorkItemInfoModal = memo(function WorkItemInfoModal({
                 </div>
               ) : null}
               <InfoRow
+                rowKey="workItemId"
                 label="workItemId"
                 value={item.id}
                 copyValue={item.id}
-                onCopy={handleCopy}
+                copiedKey={copiedKey}
+                onCopy={(k, l, v) => void handleCopy(k, l, v)}
               />
               <InfoRow
+                rowKey="runId"
                 label="runId"
                 value={item.runId || '未启动'}
                 copyValue={item.runId}
-                onCopy={handleCopy}
+                copiedKey={copiedKey}
+                onCopy={(k, l, v) => void handleCopy(k, l, v)}
               />
               <InfoRow
+                rowKey="pid"
                 label="pid"
                 value={item.ownerPid ? String(item.ownerPid) : '无活跃进程'}
                 copyValue={item.ownerPid ? String(item.ownerPid) : undefined}
+                copiedKey={copiedKey}
                 badge={
                   item.liveProcess ? (
                     <span className="badge badge-xs badge-soft badge-success gap-1">
@@ -248,46 +274,57 @@ export const WorkItemInfoModal = memo(function WorkItemInfoModal({
                     </span>
                   ) : null
                 }
-                onCopy={handleCopy}
+                onCopy={(k, l, v) => void handleCopy(k, l, v)}
               />
               <InfoRow
+                rowKey="runSummary"
                 label="运行状态"
                 value={formatRunSummary(item)}
                 mono={false}
-                onCopy={handleCopy}
+                copiedKey={copiedKey}
+                onCopy={(k, l, v) => void handleCopy(k, l, v)}
               />
               <InfoRow
+                rowKey="workspacePath"
                 label="工作区路径"
                 value={item.workspacePath}
                 copyValue={item.workspacePath}
-                onCopy={handleCopy}
+                copiedKey={copiedKey}
+                onCopy={(k, l, v) => void handleCopy(k, l, v)}
               />
               {item.projectPath && item.projectPath !== item.workspacePath ? (
                 <InfoRow
+                  rowKey="projectPath"
                   label="所属主仓库"
                   value={item.projectPath}
                   copyValue={item.projectPath}
-                  onCopy={handleCopy}
+                  copiedKey={copiedKey}
+                  onCopy={(k, l, v) => void handleCopy(k, l, v)}
                 />
               ) : null}
               {item.worktreePath ? (
                 <InfoRow
+                  rowKey="worktreePath"
                   label="Worktree 路径"
                   value={item.worktreePath}
                   copyValue={item.worktreePath}
-                  onCopy={handleCopy}
+                  copiedKey={copiedKey}
+                  onCopy={(k, l, v) => void handleCopy(k, l, v)}
                 />
               ) : null}
               {item.logPath ? (
                 <InfoRow
+                  rowKey="logPath"
                   label="运行日志"
                   value={item.logPath}
                   copyValue={item.logPath}
-                  onCopy={handleCopy}
+                  copiedKey={copiedKey}
+                  onCopy={(k, l, v) => void handleCopy(k, l, v)}
                 />
               ) : null}
               {item.primaryBranch ? (
                 <InfoRow
+                  rowKey="primaryBranch"
                   label="主分支"
                   value={
                     item.primaryAhead && item.primaryAhead > 0
@@ -295,11 +332,13 @@ export const WorkItemInfoModal = memo(function WorkItemInfoModal({
                       : item.primaryBranch
                   }
                   copyValue={item.primaryBranch}
-                  onCopy={handleCopy}
+                  copiedKey={copiedKey}
+                  onCopy={(k, l, v) => void handleCopy(k, l, v)}
                 />
               ) : null}
               {item.commit ? (
                 <InfoRow
+                  rowKey="commit"
                   label="提交记录"
                   value={
                     item.commit.message
@@ -308,6 +347,7 @@ export const WorkItemInfoModal = memo(function WorkItemInfoModal({
                   }
                   copyValue={item.commit.hash}
                   copyLabel="提交哈希"
+                  copiedKey={copiedKey}
                   badge={
                     <span
                       className={`badge badge-xs badge-soft ${
@@ -325,7 +365,7 @@ export const WorkItemInfoModal = memo(function WorkItemInfoModal({
                           : '已提交待推送'}
                     </span>
                   }
-                  onCopy={handleCopy}
+                  onCopy={(k, l, v) => void handleCopy(k, l, v)}
                 />
               ) : null}
             </div>
@@ -335,10 +375,12 @@ export const WorkItemInfoModal = memo(function WorkItemInfoModal({
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  className="btn btn-sm btn-ghost"
-                  onClick={() => handleCopy('运行摘要', buildRuntimeSummary(item))}
+                  className={`btn btn-sm btn-ghost ${
+                    copiedKey === 'summary' ? 'text-success' : ''
+                  }`}
+                  onClick={() => void handleCopy('summary', '运行摘要', buildRuntimeSummary(item))}
                 >
-                  复制运行摘要
+                  {copiedKey === 'summary' ? '✓ 已复制摘要' : '复制运行摘要'}
                 </button>
                 <form method="dialog">
                   <button type="submit" className="btn btn-sm btn-primary">

@@ -1,4 +1,4 @@
-import { memo, useEffect, useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import type {
   IntegrationBlockStatus,
   NodeStatus,
@@ -130,7 +130,7 @@ interface WorkItemCardProps {
   onToggleExpand: (workspacePath: string, workItemId: string) => void
   onAction: (item: WorkItemProgress, action: WorkItemActionKind) => void
   onInspect: (item: WorkItemProgress) => void
-  onCopyText: (label: string, value: string) => void
+  onCopyText: (label: string, value: string) => Promise<boolean>
 }
 
 export const WorkItemCard = memo(function WorkItemCard({
@@ -143,12 +143,36 @@ export const WorkItemCard = memo(function WorkItemCard({
   onCopyText,
 }: WorkItemCardProps) {
   const [confirmCancel, setConfirmCancel] = useState(false)
+  const [copiedTarget, setCopiedTarget] = useState<'workItemId' | 'commit' | 'worktree' | null>(null)
+  const copyTimerRef = useRef<number | null>(null)
   const visual = STATE_VISUALS[item.state]
   const integrationMeta = item.integration ? INTEGRATION_META[item.integration.status] : null
   const badgeLabel =
     item.state === 'blocked' && integrationMeta ? integrationMeta.badgeLabel : visual.label
   const action = actionForItem(item)
   const canCancel = item.state !== 'done' && item.state !== 'cancelled'
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current)
+      }
+    }
+  }, [])
+
+  async function triggerCopy(target: 'workItemId' | 'commit' | 'worktree', label: string, value: string) {
+    const ok = await onCopyText(label, value)
+    if (!ok) {
+      return
+    }
+    setCopiedTarget(target)
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current)
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopiedTarget(null)
+    }, 1600)
+  }
 
   useEffect(() => {
     if (!confirmCancel) {
@@ -217,25 +241,33 @@ export const WorkItemCard = memo(function WorkItemCard({
             <div className="mt-0.5 flex min-w-0 items-center pl-4">
               <button
                 type="button"
-                className="group -mx-1 inline-flex max-w-full cursor-pointer items-center gap-1 rounded px-1 py-0.5 font-mono text-xs text-base-content/55 transition-colors hover:bg-base-200 hover:text-base-content"
+                className={`group -mx-1 inline-flex max-w-full cursor-pointer items-center gap-1 rounded px-1 py-0.5 font-mono text-xs transition-colors hover:bg-base-200 ${
+                  copiedTarget === 'workItemId'
+                    ? 'text-success'
+                    : 'text-base-content/55 hover:text-base-content'
+                }`}
                 title={`点击复制 workItemId：${item.id}`}
                 onClick={event => {
                   event.stopPropagation()
-                  onCopyText('workItemId', item.id)
+                  void triggerCopy('workItemId', 'workItemId', item.id)
                 }}
               >
                 <span className="truncate">{item.id}</span>
-                <svg
-                  viewBox="0 0 16 16"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.4"
-                  className="h-3 w-3 shrink-0 opacity-45 transition-opacity group-hover:opacity-100"
-                  aria-hidden="true"
-                >
-                  <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" />
-                  <path d="M10.5 5.5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5h2" />
-                </svg>
+                {copiedTarget === 'workItemId' ? (
+                  <span className="shrink-0 text-[11px] font-medium">✓ 已复制</span>
+                ) : (
+                  <svg
+                    viewBox="0 0 16 16"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.4"
+                    className="h-3 w-3 shrink-0 opacity-45 transition-opacity group-hover:opacity-100"
+                    aria-hidden="true"
+                  >
+                    <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" />
+                    <path d="M10.5 5.5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5h2" />
+                  </svg>
+                )}
               </button>
             </div>
           </div>
@@ -398,12 +430,14 @@ export const WorkItemCard = memo(function WorkItemCard({
                 {item.integration.worktreePath ? (
                   <button
                     type="button"
-                    className="btn btn-xs btn-ghost h-6 min-h-6 px-2 text-[11px]"
+                    className={`btn btn-xs btn-ghost h-6 min-h-6 px-2 text-[11px] ${
+                      copiedTarget === 'worktree' ? 'text-success' : ''
+                    }`}
                     onClick={() =>
-                      onCopyText('Worktree 路径', item.integration!.worktreePath!)
+                      void triggerCopy('worktree', 'Worktree 路径', item.integration!.worktreePath!)
                     }
                   >
-                    复制 Worktree 路径
+                    {copiedTarget === 'worktree' ? '✓ 已复制' : '复制 Worktree 路径'}
                   </button>
                 ) : null}
                 <button
@@ -442,22 +476,30 @@ export const WorkItemCard = memo(function WorkItemCard({
             <button
               type="button"
               className={`badge badge-xs badge-soft shrink-0 cursor-pointer gap-1 font-mono ${
-                !item.commit.integrated
-                  ? 'badge-warning'
-                  : item.commit.pushed
-                    ? 'badge-success'
-                    : 'badge-info'
+                copiedTarget === 'commit'
+                  ? 'badge-success'
+                  : !item.commit.integrated
+                    ? 'badge-warning'
+                    : item.commit.pushed
+                      ? 'badge-success'
+                      : 'badge-info'
               }`}
               title={`点击复制完整提交哈希：${item.commit.hash}`}
               onClick={event => {
                 event.stopPropagation()
-                onCopyText(`提交哈希 ${item.commit!.shortHash}`, item.commit!.hash)
+                void triggerCopy('commit', `提交哈希 ${item.commit!.shortHash}`, item.commit!.hash)
               }}
             >
-              <span>
-                {!item.commit.integrated ? '待合入' : item.commit.pushed ? '已推送' : '已提交待推送'}
-              </span>
-              <span>{item.commit.shortHash}</span>
+              {copiedTarget === 'commit' ? (
+                <span>✓ 已复制 {item.commit.shortHash}</span>
+              ) : (
+                <>
+                  <span>
+                    {!item.commit.integrated ? '待合入' : item.commit.pushed ? '已推送' : '已提交待推送'}
+                  </span>
+                  <span>{item.commit.shortHash}</span>
+                </>
+              )}
             </button>
             {item.commit.branch ? (
               <span className="shrink-0 font-mono text-base-content/50">

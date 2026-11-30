@@ -45,6 +45,38 @@ async fn pick_scan_directory(app: tauri::AppHandle) -> Option<String> {
     picked.into_path().ok().map(|p| p.to_string_lossy().into_owned())
 }
 
+#[tauri::command]
+fn copy_to_clipboard(text: String) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::Write;
+        let mut child = Command::new("/usr/bin/pbcopy")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("spawn pbcopy: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(text.as_bytes())
+                .map_err(|e| format!("write pbcopy stdin: {e}"))?;
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|e| format!("wait pbcopy: {e}"))?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("pbcopy failed: {}", err.trim()));
+        }
+        return Ok(());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = text;
+        Err("native clipboard command unavailable on this platform".to_string())
+    }
+}
+
 fn pick_free_local_addr() -> Result<SocketAddr, String> {
     let listener =
         TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind ephemeral port: {e}"))?;
@@ -193,7 +225,11 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(backend)
-        .invoke_handler(tauri::generate_handler![get_backend_url, pick_scan_directory])
+        .invoke_handler(tauri::generate_handler![
+            get_backend_url,
+            pick_scan_directory,
+            copy_to_clipboard
+        ])
         .build(tauri::generate_context!())
         .expect("error while building jtao desktop application");
 
