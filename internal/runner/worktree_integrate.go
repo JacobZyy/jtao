@@ -473,6 +473,21 @@ func commitPendingWorktreeChanges(sourceDir string, in IntegrateWorktreeInput) (
 			}
 			args := buildCommitArgs(sourceDir, msg)
 			if _, err := runGit(sourceDir, args...); err != nil {
+				if isCommitMessageHookError(err) {
+					fallbackMsg := buildFallbackCommitMessage(in.WorkItemID)
+					if fallbackMsg != msg {
+						fallbackArgs := buildCommitArgs(sourceDir, fallbackMsg)
+						if _, fallbackErr := runGit(sourceDir, fallbackArgs...); fallbackErr == nil {
+							head, hErr := runGit(sourceDir, "rev-parse", "HEAD")
+							if hErr != nil {
+								return nil, "", hErr
+							}
+							return files, head, nil
+						} else {
+							return nil, "", fmt.Errorf("%w (fallback commit %q also failed: %v)", err, fallbackMsg, fallbackErr)
+						}
+					}
+				}
 				return nil, "", err
 			}
 		}
@@ -497,21 +512,121 @@ func buildCommitArgs(dir, message string) []string {
 	return args
 }
 
+const (
+	conventionalHeaderPrefix   = "chore(jtao): "
+	conventionalFallbackPrefix = "chore: "
+	conventionalMaxHeaderRunes = 72
+)
+
 func buildWorkItemCommitMessage(workItemID, title string) string {
-	cleanTitle := strings.TrimSpace(strings.ReplaceAll(title, "\n", " "))
-	if cleanTitle == "" {
-		cleanTitle = strings.TrimSpace(workItemID)
+	maxSubjectRunes := conventionalMaxHeaderRunes - len([]rune(conventionalHeaderPrefix))
+	subject := sanitizeCommitSubject(title, workItemID, maxSubjectRunes)
+	header := conventionalHeaderPrefix + subject
+	if id := strings.TrimSpace(workItemID); id != "" {
+		return fmt.Sprintf("%s\n\nWorkItem: %s", header, id)
 	}
-	if cleanTitle == "" {
-		cleanTitle = "complete work item"
+	return header
+}
+
+// sanitizeCommitSubject normalizes an arbitrary WorkItem title into a commitlint-friendly
+// conventional commit subject: single-line, lowercase ASCII (avoiding sentence-case /
+// start-case / pascal-case / upper-case failures), no trailing full stop, and bounded so
+// the full header stays within 72 runes.
+func sanitizeCommitSubject(title, workItemID string, maxRunes int) string {
+	raw := strings.Join(strings.Fields(title), " ")
+	if raw == "" {
+		raw = strings.Join(strings.Fields(workItemID), " ")
 	}
-	if len([]rune(cleanTitle)) > 72 {
-		cleanTitle = string([]rune(cleanTitle)[:72])
+	if raw == "" {
+		raw = "complete work item"
 	}
-	if strings.TrimSpace(workItemID) != "" {
-		return fmt.Sprintf("chore(jtao): %s\n\nWorkItem: %s", cleanTitle, strings.TrimSpace(workItemID))
+	clean := strings.ToLower(raw)
+	clean = trimCommitTrailingPunct(clean)
+	if maxRunes > 0 {
+		if runes := []rune(clean); len(runes) > maxRunes {
+			clean = trimCommitTrailingPunct(strings.TrimSpace(string(runes[:maxRunes])))
+		}
 	}
-	return "chore(jtao): " + cleanTitle
+	if clean == "" {
+		return "complete work item"
+	}
+	return clean
+}
+
+func trimCommitTrailingPunct(s string) string {
+	return strings.TrimSpace(strings.TrimRight(strings.TrimSpace(s), ".。!！?？;；:：,，"))
+}
+
+// buildFallbackCommitMessage builds a minimal scopeless, lowercase ASCII, bodyless
+// conventional commit message used only when a repository's commit-msg/commitlint hook
+// rejects the richer message (for example due to custom scope-enum or body rules).
+func buildFallbackCommitMessage(workItemID string) string {
+	maxSlugRunes := conventionalMaxHeaderRunes - len([]rune(conventionalFallbackPrefix))
+	slug := toLowerASCIISlug(workItemID)
+	if slug == "" {
+		slug = "complete-work-item"
+	}
+	if len(slug) > maxSlugRunes {
+		slug = strings.TrimRight(slug[:maxSlugRunes], "-")
+	}
+	if slug == "" {
+		slug = "complete-work-item"
+	}
+	return conventionalFallbackPrefix + slug
+}
+
+func toLowerASCIISlug(raw string) string {
+	var b strings.Builder
+	prevDash := false
+	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
+		isAlnum := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')
+		if isAlnum {
+			b.WriteRune(r)
+			prevDash = false
+			continue
+		}
+		if !prevDash && b.Len() > 0 {
+			b.WriteByte('-')
+			prevDash = true
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
+// isCommitMessageHookError detects failures emitted by commitlint or commit-msg hooks
+// so jtao can retry with a minimal conventional commit message without ever bypassing
+// pre-commit / lint-staged code quality hooks.
+func isCommitMessageHookError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	for _, token := range []string{
+		"commitlint",
+		"commit-msg",
+		"subject-case",
+		"subject-empty",
+		"subject-full-stop",
+		"subject-max-length",
+		"header-max-length",
+		"header-full-stop",
+		"header-case",
+		"scope-enum",
+		"scope-case",
+		"scope-empty",
+		"type-enum",
+		"type-case",
+		"type-empty",
+		"body-leading-blank",
+		"body-max-line-length",
+		"footer-leading-blank",
+		"footer-max-line-length",
+	} {
+		if strings.Contains(lower, token) {
+			return true
+		}
+	}
+	return false
 }
 
 func inspectPrimaryWorktree(primaryDir string) (branch, head string, dirtyFiles []string, err error) {

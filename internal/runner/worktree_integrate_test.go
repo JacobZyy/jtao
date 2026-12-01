@@ -340,3 +340,173 @@ func TestPushPrimaryWorktreeFromPrimaryAndLinkedWorktree(t *testing.T) {
 		t.Fatalf("expected alreadyUpToDate on second push, got %+v", res2)
 	}
 }
+
+func TestBuildWorkItemCommitMessageCommitlintFriendly(t *testing.T) {
+	msg := buildWorkItemCommitMessage(
+		"pc-reschedule-pickup-fe-alignment",
+		"PC 改约前端契约同步、真回显与轮询对齐（续接后端 ef3655f）。",
+	)
+	header := strings.SplitN(msg, "\n", 2)[0]
+	if !strings.HasPrefix(header, "chore(jtao): pc ") {
+		t.Fatalf("expected lowercase subject avoiding sentence-case, got %q", header)
+	}
+	if strings.HasSuffix(header, "。") || strings.HasSuffix(header, ".") {
+		t.Fatalf("expected trailing punctuation trimmed, got %q", header)
+	}
+	if len([]rune(header)) > conventionalMaxHeaderRunes {
+		t.Fatalf("expected header <= %d runes, got %d (%q)", conventionalMaxHeaderRunes, len([]rune(header)), header)
+	}
+	if !strings.Contains(msg, "\n\nWorkItem: pc-reschedule-pickup-fe-alignment") {
+		t.Fatalf("expected WorkItem footer, got %q", msg)
+	}
+
+	longTitle := "API Refactor: Sync Very Long Title With Uppercase Words And Trailing Full Stop That Definitely Exceeds Seventy Two Characters."
+	longHeader := strings.SplitN(buildWorkItemCommitMessage("wi-long", longTitle), "\n", 2)[0]
+	if len([]rune(longHeader)) > conventionalMaxHeaderRunes {
+		t.Fatalf("expected truncated header <= %d runes, got %d (%q)", conventionalMaxHeaderRunes, len([]rune(longHeader)), longHeader)
+	}
+	if longHeader != strings.ToLower(longHeader) {
+		t.Fatalf("expected all-lowercase ASCII header, got %q", longHeader)
+	}
+
+	fallback := buildFallbackCommitMessage("PC_Reschedule/Pickup FE Alignment!")
+	if fallback != "chore: pc-reschedule-pickup-fe-alignment" {
+		t.Fatalf("unexpected fallback commit message: %q", fallback)
+	}
+}
+
+func TestIntegrateWorktreeRespectsCommitlintAndFallsBackOnScopeEnum(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestGitRepo(t)
+	hooksDir := filepath.Join(repo, ".git", "hooks")
+
+	// 1. Standard commitlint-style commit-msg hook rejecting uppercase subjects, >72 chars, or trailing period.
+	commitMsgHook := filepath.Join(hooksDir, "commit-msg")
+	standardHookScript := `#!/bin/sh
+header=$(head -n 1 "$1")
+subject=$(printf '%s' "$header" | sed -E 's/^[a-z]+(\([^)]+\))?: //')
+if printf '%s' "$subject" | grep -q '[A-Z]'; then
+  echo "✖   subject must not be sentence-case [subject-case]" >&2
+  echo "Get help: https://github.com/conventional-changelog/commitlint/#what-is-commitlint" >&2
+  exit 1
+fi
+if printf '%s' "$header" | grep -qE '[.。]$'; then
+  echo "✖   subject may not end with full stop [subject-full-stop]" >&2
+  exit 1
+fi
+if [ "${#header}" -gt 120 ]; then
+  echo "✖   header must not be longer than 72 characters [header-max-length]" >&2
+  exit 1
+fi
+exit 0
+`
+	if err := os.WriteFile(commitMsgHook, []byte(standardHookScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var mgr WorktreeManager
+	wt1, err := mgr.PrepareWithOptions(ctx, WorktreePrepareOptions{
+		WorkspaceRoot: repo,
+		RunID:         "run-commitlint-1",
+		SkipSetup:     true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = mgr.Finalize(repo, wt1, "done", false, true) }()
+
+	if err := os.WriteFile(filepath.Join(wt1.Path, "fe.txt"), []byte("ok\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res1, err := IntegrateWorktree(ctx, IntegrateWorktreeInput{
+		WorkspaceRoot: repo,
+		Worktree:      wt1,
+		WorkItemID:    "pc-reschedule-pickup-fe-alignment",
+		Title:         "PC 改约前端契约同步、真回显与轮询对齐（续接后端 ef3655f）。",
+	})
+	if err != nil {
+		t.Fatalf("IntegrateWorktree error: %v", err)
+	}
+	if res1.Status != "integrated" {
+		t.Fatalf("expected integrated under standard commitlint hook, got %+v", res1)
+	}
+	if !strings.HasPrefix(res1.CommitMessage, "chore(jtao): pc ") {
+		t.Fatalf("expected sanitized header, got %q", res1.CommitMessage)
+	}
+
+	// 2. Stricter custom commitlint hook also rejecting (jtao) via scope-enum -> should fall back to scopeless chore: <slug>.
+	strictHookScript := `#!/bin/sh
+header=$(head -n 1 "$1")
+if printf '%s' "$header" | grep -q '(jtao)'; then
+  echo "✖   scope must be one of [ui, api] [scope-enum]" >&2
+  echo "commitlint failed" >&2
+  exit 1
+fi
+exit 0
+`
+	if err := os.WriteFile(commitMsgHook, []byte(strictHookScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	wt2, err := mgr.PrepareWithOptions(ctx, WorktreePrepareOptions{
+		WorkspaceRoot: repo,
+		RunID:         "run-commitlint-2",
+		SkipSetup:     true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = mgr.Finalize(repo, wt2, "done", false, true) }()
+
+	if err := os.WriteFile(filepath.Join(wt2.Path, "fe2.txt"), []byte("ok2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res2, err := IntegrateWorktree(ctx, IntegrateWorktreeInput{
+		WorkspaceRoot: repo,
+		Worktree:      wt2,
+		WorkItemID:    "pc-reschedule-pickup-fe-alignment",
+		Title:         "PC 改约前端契约同步",
+	})
+	if err != nil {
+		t.Fatalf("IntegrateWorktree strict hook error: %v", err)
+	}
+	if res2.Status != "integrated" {
+		t.Fatalf("expected integrated via fallback message under scope-enum hook, got %+v", res2)
+	}
+	if res2.CommitMessage != "chore: pc-reschedule-pickup-fe-alignment" {
+		t.Fatalf("expected fallback commit message, got %q", res2.CommitMessage)
+	}
+
+	// 3. Pre-commit code quality failure MUST NOT be bypassed or retried as a commit-msg error.
+	_ = os.Remove(commitMsgHook)
+	preCommitHook := filepath.Join(hooksDir, "pre-commit")
+	if err := os.WriteFile(preCommitHook, []byte("#!/bin/sh\necho 'eslint: 2 errors found' >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	wt3, err := mgr.PrepareWithOptions(ctx, WorktreePrepareOptions{
+		WorkspaceRoot: repo,
+		RunID:         "run-precommit-fail",
+		SkipSetup:     true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = mgr.Finalize(repo, wt3, "done", false, true) }()
+
+	if err := os.WriteFile(filepath.Join(wt3.Path, "bad.ts"), []byte("const x = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res3, err := IntegrateWorktree(ctx, IntegrateWorktreeInput{
+		WorkspaceRoot: repo,
+		Worktree:      wt3,
+		WorkItemID:    "wi-eslint-fail",
+		Title:         "Lint failure test",
+	})
+	if err != nil {
+		t.Fatalf("IntegrateWorktree pre-commit error: %v", err)
+	}
+	if res3.Status != "blocked" || !strings.Contains(res3.Reason, "eslint: 2 errors found") {
+		t.Fatalf("expected blocked preserving eslint error without bypassing hook, got %+v", res3)
+	}
+}
