@@ -309,6 +309,8 @@ printf '{"outcome":"success","summary":"ok","selfReport":{"progressMade":true}}'
 	}
 
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("CODEX_HOME", t.TempDir())
+	t.Setenv("JTAO_CODEX_SANDBOX", "")
 	ws := t.TempDir()
 
 	res, err := (CodexRunner{}).RunTurn(context.Background(), RunTurnInput{
@@ -328,10 +330,28 @@ printf '{"outcome":"success","summary":"ok","selfReport":{"progressMade":true}}'
 	}
 	sandboxIdx := slices.Index(res.Args, "--sandbox")
 	if sandboxIdx < 0 || sandboxIdx+1 >= len(res.Args) || res.Args[sandboxIdx+1] != "workspace-write" {
-		t.Fatalf("expected --sandbox workspace-write in args: %v", res.Args)
+		t.Fatalf("expected --sandbox workspace-write fallback when config.toml has no sandbox_mode: %v", res.Args)
 	}
 	if res.ParsedJSON == nil || res.ParsedJSON["outcome"] != "success" {
 		t.Fatalf("expected parsed JSON from --output-last-message, got %+v", res.ParsedJSON)
+	}
+
+	// When user config.toml declares top-level sandbox_mode, jtao must respect it instead of overriding.
+	configuredCodexHome := t.TempDir()
+	if err := os.WriteFile(filepath.Join(configuredCodexHome, "config.toml"), []byte("approval_policy = \"never\"\nsandbox_mode = \"danger-full-access\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resRespect, err := (CodexRunner{}).RunTurn(context.Background(), RunTurnInput{
+		WorkspaceRoot: ws,
+		ExecutionCwd:  ws,
+		UserPrompt:    "hello",
+		Env:           append(os.Environ(), "CODEX_HOME="+configuredCodexHome),
+	})
+	if err != nil {
+		t.Fatalf("RunTurn with configured config.toml error: %v", err)
+	}
+	if slices.Contains(resRespect.Args, "--sandbox") {
+		t.Fatalf("expected --sandbox omitted when user config.toml sets sandbox_mode, got %v", resRespect.Args)
 	}
 
 	failRes, err := (CodexRunner{}).RunTurn(context.Background(), RunTurnInput{
@@ -351,6 +371,44 @@ printf '{"outcome":"success","summary":"ok","selfReport":{"progressMade":true}}'
 	}
 	if !strings.Contains(failRes.RawOutput, "invalid_json_schema") {
 		t.Fatalf("expected stderr detail preserved in RawOutput, got %q", failRes.RawOutput)
+	}
+	if !strings.Contains(failRes.ErrorExcerpt, "invalid_json_schema") {
+		t.Fatalf("expected ErrorExcerpt to preserve stderr detail, got %q", failRes.ErrorExcerpt)
+	}
+}
+
+func TestFinalizeTurnResultPreservesTailErrorAcrossOffload(t *testing.T) {
+	largePrefix := strings.Repeat("info: scanning repository files...\n", 500)
+	raw := largePrefix +
+		"ERROR: Reconnecting... 5/5\n" +
+		"ERROR: stream disconnected before completion: OpenAI can't be reached (502: you can retry your request)\n" +
+		"tokens used\n237,674\n"
+
+	res := finalizeTurnResult(
+		context.Background(),
+		"codex",
+		[]string{"exec"},
+		RunTurnInput{
+			WorkspaceRoot: t.TempDir(),
+			Offload: func(context.Context, string, string, string, string, string) (string, error) {
+				return "artifact:test-big-output", nil
+			},
+		},
+		ProcessResult{ExitCode: 1},
+		raw,
+	)
+
+	if res.OutputArtifactRef != "artifact:test-big-output" {
+		t.Fatalf("expected artifact ref preserved, got %q", res.OutputArtifactRef)
+	}
+	if !strings.Contains(res.ErrorExcerpt, "stream disconnected before completion") {
+		t.Fatalf("expected ErrorExcerpt to capture real tail error, got %q", res.ErrorExcerpt)
+	}
+	if strings.Contains(res.ErrorExcerpt, "truncated") {
+		t.Fatalf("ErrorExcerpt must never degrade to ...(truncated), got %q", res.ErrorExcerpt)
+	}
+	if !strings.Contains(res.RawOutput, "stream disconnected before completion") {
+		t.Fatalf("expected offloaded RawOutput tail preview to contain real error, got %q", res.RawOutput)
 	}
 }
 

@@ -672,7 +672,7 @@ func deriveProgressState(detail workflow.WorkItemDetail, runSnap *scheduler.RunS
 		switch runSnap.Run.Status {
 		case "blocked", "failed", "human-gate":
 			return StateBlocked
-		case "stopped", "crashed", "running", "waiting":
+		case "stopped", "crashed", "running", "waiting", "backoff":
 			return StatePaused
 		}
 	}
@@ -707,6 +707,9 @@ func deriveStatusLine(
 		return "隔离工作区已提交，待合入主工作区"
 
 	case StateRunning:
+		if runSnap != nil && runSnap.Run.Status == "backoff" && strings.TrimSpace(runSnap.Run.SummaryText) != "" {
+			return strings.TrimSpace(runSnap.Run.SummaryText)
+		}
 		if len(activeNodes) == 1 {
 			return fmt.Sprintf("正在执行 %s · %s", activeNodes[0].ID, activeNodes[0].Title)
 		}

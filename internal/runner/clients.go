@@ -29,6 +29,7 @@ type RunTurnInput struct {
 	SystemPrompt  string
 	UserPrompt    string
 	OutputSchema  []byte // Optional JSON Schema passed to Codex --output-schema
+	SandboxMode   string // Optional explicit sandbox mode (empty = respect user config.toml, fallback workspace-write)
 	Timeout       time.Duration
 	Env           []string
 	ExtraArgs     []string
@@ -44,6 +45,7 @@ type RunTurnResult struct {
 	KillEscalated     bool           `json:"killEscalated"`
 	ChildPID          int            `json:"childPid,omitempty"`
 	RawOutput         string         `json:"rawOutput"`
+	ErrorExcerpt      string         `json:"errorExcerpt,omitempty"`
 	ParsedJSON        map[string]any `json:"parsedJson,omitempty"`
 	OutputArtifactRef string         `json:"outputArtifactRef,omitempty"`
 	ElapsedMs         int64          `json:"elapsedMs"`
@@ -108,9 +110,9 @@ func resolveHomeFromEnv(env []string) string {
 
 func envLookup(env []string, key string) string {
 	prefix := key + "="
-	for _, kv := range env {
-		if strings.HasPrefix(kv, prefix) {
-			return strings.TrimPrefix(kv, prefix)
+	for i := len(env) - 1; i >= 0; i-- {
+		if strings.HasPrefix(env[i], prefix) {
+			return strings.TrimPrefix(env[i], prefix)
 		}
 	}
 	return ""
@@ -258,8 +260,14 @@ func (CodexRunner) RunTurn(ctx context.Context, in RunTurnInput) (RunTurnResult,
 		}
 	}()
 
-	args := []string{"exec", "--skip-git-repo-check", "--sandbox", "workspace-write"}
-	if IsLinkedWorktree(cwd) {
+	env := BuildAugmentedEnv(in.Env, "")
+
+	args := []string{"exec", "--skip-git-repo-check"}
+	sandboxVal, passSandbox := resolveCodexSandboxFlag(in, env)
+	if passSandbox {
+		args = append(args, "--sandbox", sandboxVal)
+	}
+	if sandboxVal == "workspace-write" && IsLinkedWorktree(cwd) {
 		if commonDir, err := ResolveGitCommonDir(cwd); err == nil && commonDir != "" {
 			args = append(args, "--add-dir", commonDir)
 		}
@@ -290,7 +298,6 @@ func (CodexRunner) RunTurn(ctx context.Context, in RunTurnInput) (RunTurnResult,
 	args = append(args, in.ExtraArgs...)
 	args = append(args, prompt)
 
-	env := BuildAugmentedEnv(in.Env, "")
 	binPath, err := ResolveBinaryInEnv("codex", env)
 	if err != nil {
 		return RunTurnResult{
@@ -377,12 +384,17 @@ func finalizeTurnResult(ctx context.Context, cmd string, args []string, in RunTu
 		}
 	}
 
+	errorExcerpt := ""
+	if parsed == nil && (procRes.ExitCode != 0 || procRes.Err != nil || procRes.TimedOut) {
+		errorExcerpt = ExtractFailureExcerpt(raw, 280)
+	}
+
 	artifactRef := ""
 	displayRaw := raw
 	if in.Offload != nil && len(raw) >= defaultOffloadThreshold {
 		if ref, err := in.Offload(ctx, in.WorkspaceRoot, in.SessionID, in.WorkItemID, "agent:"+cmd, raw); err == nil && ref != "" {
 			artifactRef = ref
-			displayRaw = fmt.Sprintf("[offloaded to %s (%d bytes)]\n%s", ref, len(raw), clipText(raw, 400))
+			displayRaw = fmt.Sprintf("[offloaded to %s (%d bytes)]\n...(showing tail)\n%s", ref, len(raw), clipTailText(raw, 600))
 		}
 	}
 
@@ -399,6 +411,7 @@ func finalizeTurnResult(ctx context.Context, cmd string, args []string, in RunTu
 		KillEscalated:     procRes.KillEscalated,
 		ChildPID:          procRes.ChildPID,
 		RawOutput:         displayRaw,
+		ErrorExcerpt:      errorExcerpt,
 		ParsedJSON:        parsed,
 		OutputArtifactRef: artifactRef,
 		ElapsedMs:         procRes.ElapsedMs,
@@ -471,4 +484,132 @@ func ResolveExecutionCwd(workspaceRoot string, wt *WorktreeHandle) string {
 		return workspaceRoot
 	}
 	return abs
+}
+
+func resolveCodexSandboxFlag(in RunTurnInput, env []string) (string, bool) {
+	for _, arg := range in.ExtraArgs {
+		if arg == "--sandbox" || arg == "-s" || strings.HasPrefix(arg, "--sandbox=") {
+			return "", false
+		}
+	}
+	if mode := strings.TrimSpace(in.SandboxMode); mode != "" {
+		if strings.EqualFold(mode, "inherit") {
+			return "", false
+		}
+		return mode, true
+	}
+	if envMode := strings.TrimSpace(envLookup(env, "JTAO_CODEX_SANDBOX")); envMode != "" {
+		if strings.EqualFold(envMode, "inherit") {
+			return "", false
+		}
+		return envMode, true
+	}
+	if userCodexConfigHasSandboxMode(env) {
+		return "", false
+	}
+	return "workspace-write", true
+}
+
+// userCodexConfigHasSandboxMode reports whether the user's Codex config.toml declares
+// a top-level sandbox_mode key so jtao respects it instead of overriding with --sandbox.
+func userCodexConfigHasSandboxMode(env []string) bool {
+	configDir := strings.TrimSpace(envLookup(env, "CODEX_HOME"))
+	if configDir == "" {
+		home := resolveHomeFromEnv(env)
+		if home == "" {
+			return false
+		}
+		configDir = filepath.Join(home, ".codex")
+	}
+	data, err := os.ReadFile(filepath.Join(configDir, "config.toml"))
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		// Stop scanning once a TOML table section starts; sandbox_mode is a top-level key.
+		if strings.HasPrefix(trimmed, "[") {
+			break
+		}
+		if idx := strings.IndexByte(trimmed, '='); idx > 0 {
+			key := strings.TrimSpace(trimmed[:idx])
+			val := strings.TrimSpace(trimmed[idx+1:])
+			if key == "sandbox_mode" && val != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ExtractFailureExcerpt extracts the most actionable error line from raw agent output,
+// scanning from the tail so large logs never lose their final ERROR/fatal line.
+func ExtractFailureExcerpt(raw string, maxRunes int) string {
+	if maxRunes <= 0 {
+		maxRunes = 280
+	}
+	lines := strings.Split(raw, "\n")
+	var lastUseful string
+	for i := len(lines) - 1; i >= 0; i-- {
+		trimmed := strings.TrimSpace(lines[i])
+		if isIgnoredFailureLine(trimmed) {
+			continue
+		}
+		if lastUseful == "" {
+			lastUseful = trimmed
+		}
+		lower := strings.ToLower(trimmed)
+		if strings.HasPrefix(lower, "error:") ||
+			strings.HasPrefix(lower, "fatal:") ||
+			strings.HasPrefix(lower, "panic:") ||
+			strings.Contains(lower, "stream disconnected") ||
+			strings.Contains(lower, "workspace routing discovery failed") ||
+			strings.Contains(lower, "operation not permitted") ||
+			strings.Contains(lower, "invalid_json_schema") {
+			return trimExcerptRunes(trimmed, maxRunes)
+		}
+	}
+	return trimExcerptRunes(lastUseful, maxRunes)
+}
+
+func isIgnoredFailureLine(trimmed string) bool {
+	if trimmed == "" {
+		return true
+	}
+	lower := strings.ToLower(trimmed)
+	if lower == "...(truncated)" ||
+		lower == "...(showing tail)" ||
+		lower == "tokens used" ||
+		strings.HasPrefix(lower, "[offloaded to ") ||
+		strings.HasPrefix(lower, "error: reconnecting...") {
+		return true
+	}
+	// Ignore standalone formatted token count lines such as "237,674".
+	allDigitsOrComma := true
+	for _, r := range trimmed {
+		if (r < '0' || r > '9') && r != ',' {
+			allDigitsOrComma = false
+			break
+		}
+	}
+	return allDigitsOrComma
+}
+
+func trimExcerptRunes(s string, maxRunes int) string {
+	runes := []rune(strings.TrimSpace(s))
+	if len(runes) <= maxRunes {
+		return string(runes)
+	}
+	return string(runes[:maxRunes]) + "..."
+}
+
+func clipTailText(s string, maxRunes int) string {
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[len(runes)-maxRunes:])
 }

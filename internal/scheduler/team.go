@@ -920,7 +920,7 @@ func parseTeamNodeHandoff(res runner.RunTurnResult, realTouched []string) *workf
 		summary := "agent output missing structured JSON handoff"
 		if res.ExitCode != 0 {
 			summary = fmt.Sprintf("agent exited with status %d", res.ExitCode)
-			if excerpt := failureOutputExcerpt(res.RawOutput); excerpt != "" {
+			if excerpt := turnFailureExcerpt(res); excerpt != "" {
 				summary += ": " + excerpt
 			}
 		}

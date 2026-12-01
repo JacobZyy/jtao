@@ -489,3 +489,176 @@ func TestSoloResumeAllowsProviderOverride(t *testing.T) {
 		t.Fatalf("expected resumed run provider=claude and status=done, got provider=%s status=%s", resumed.Run.Provider, resumed.Run.Status)
 	}
 }
+
+func TestSoloTransientNetworkDisconnectBacksOffWithoutConsumingNodeRetries(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	wf := workflow.NewService()
+	defer wf.Close()
+
+	if _, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+		WorkspaceRoot: ws,
+		ID:            "wi-infra-backoff-recover",
+		Title:         "Transient 502 backoff recovery",
+		Objective:     "Survive transient upstream disconnects without burning node retry budget",
+		Route:         "implement",
+		SetActive:     true,
+		Nodes: []workflow.TaskNode{{
+			ID:         "n1",
+			Title:      "Implement feature",
+			Role:       "implementer",
+			MaxRetries: 2,
+		}},
+	}); err != nil {
+		t.Fatalf("CreateWorkItem: %v", err)
+	}
+
+	var sleeps []time.Duration
+	attempt := 0
+	mockRunner := stubAgentRunner{fn: func(_ context.Context, _ runner.RunTurnInput) (runner.RunTurnResult, error) {
+		attempt++
+		switch attempt {
+		case 1:
+			return runner.RunTurnResult{
+				ExitCode:     1,
+				RawOutput:    "[offloaded to artifact:1 (700000 bytes)]\n...(truncated)",
+				ErrorExcerpt: "ERROR: stream disconnected before completion: OpenAI can't be reached (502: you can retry your request)",
+			}, nil
+		case 2:
+			return runner.RunTurnResult{
+				ExitCode:  1,
+				RawOutput: "ERROR: Reconnecting... 5/5\nERROR: workspace routing discovery failed\n",
+			}, nil
+		case 3:
+			return runner.RunTurnResult{
+				ExitCode:  1,
+				RawOutput: "ERROR: 429 Too Many Requests: rate limit exceeded\n",
+			}, nil
+		default:
+			return soloSuccess("implemented cleanly after network recovered")
+		}
+	}}
+
+	svc := &SoloService{
+		Workflow: wf,
+		SleepFunc: func(_ context.Context, d time.Duration) error {
+			sleeps = append(sleeps, d)
+			return nil
+		},
+	}
+
+	res, err := svc.Run(ctx, SoloRunInput{
+		WorkspaceRoot:   ws,
+		WorkItemID:      "wi-infra-backoff-recover",
+		DisableWorktree: true,
+		MaxIterations:   10,
+		RunnerOverride:  mockRunner,
+	})
+	if err != nil {
+		t.Fatalf("Solo Run: %v", err)
+	}
+	if res.Run.Status != "done" || res.WorkItem.Status != workflow.WorkDone {
+		t.Fatalf("expected recovery to done, got run=%s wi=%s note=%s", res.Run.Status, res.WorkItem.Status, res.FinalNote)
+	}
+	if res.Run.Backoff.ConsecutiveFailures != 0 {
+		t.Fatalf("expected consecutive infra failures reset after success, got %d", res.Run.Backoff.ConsecutiveFailures)
+	}
+	wantSleeps := []time.Duration{15 * time.Second, 30 * time.Second, 60 * time.Second}
+	if len(sleeps) != len(wantSleeps) {
+		t.Fatalf("expected backoff sleeps %v, got %v", wantSleeps, sleeps)
+	}
+	for i, want := range wantSleeps {
+		if sleeps[i] != want {
+			t.Fatalf("sleep[%d]: want %v, got %v", i, want, sleeps[i])
+		}
+	}
+
+	detail, err := wf.GetWorkItem(ctx, ws, "wi-infra-backoff-recover")
+	if err != nil || detail == nil || len(detail.Nodes) != 1 {
+		t.Fatalf("GetWorkItem: %+v (%v)", detail, err)
+	}
+	if detail.Nodes[0].RetryCount != 0 {
+		t.Fatalf("transient infra retries must not consume business node retryCount, got %d", detail.Nodes[0].RetryCount)
+	}
+
+	db, err := wf.DB(ctx, ws)
+	if err != nil {
+		t.Fatalf("wf.DB: %v", err)
+	}
+	turns, err := loadRunTurns(ctx, db, res.Run.ID)
+	if err != nil {
+		t.Fatalf("loadRunTurns: %v", err)
+	}
+	if len(turns) != 4 {
+		t.Fatalf("expected 4 turns recorded, got %d", len(turns))
+	}
+	if turns[0].FailureClass != "provider-overloaded" || turns[0].Handoff == nil || !strings.Contains(turns[0].Handoff.Summary, "stream disconnected before completion") {
+		t.Fatalf("expected turn 1 to preserve provider-overloaded + real ErrorExcerpt, got %+v", turns[0])
+	}
+	if turns[1].FailureClass != "provider-overloaded" || turns[2].FailureClass != "rate-limited" {
+		t.Fatalf("unexpected failure classes: turn2=%s turn3=%s", turns[1].FailureClass, turns[2].FailureClass)
+	}
+}
+
+func TestSoloConsecutiveInfraFailuresAbortCleanlyAndPreserveExactError(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	wf := workflow.NewService()
+	defer wf.Close()
+
+	if _, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+		WorkspaceRoot: ws,
+		ID:            "wi-infra-abort",
+		Title:         "Persistent upstream outage",
+		Objective:     "Abort cleanly after maxConsecutiveInfraErrors",
+		Route:         "implement",
+		SetActive:     true,
+		Nodes: []workflow.TaskNode{{
+			ID:         "n1",
+			Title:      "Implement feature",
+			Role:       "implementer",
+			MaxRetries: 2,
+		}},
+	}); err != nil {
+		t.Fatalf("CreateWorkItem: %v", err)
+	}
+
+	var sleeps []time.Duration
+	mockRunner := stubAgentRunner{fn: func(_ context.Context, _ runner.RunTurnInput) (runner.RunTurnResult, error) {
+		return runner.RunTurnResult{
+			ExitCode:     1,
+			ErrorExcerpt: "ERROR: stream disconnected before completion: 502 Bad Gateway",
+		}, nil
+	}}
+
+	svc := &SoloService{
+		Workflow: wf,
+		SleepFunc: func(_ context.Context, d time.Duration) error {
+			sleeps = append(sleeps, d)
+			return nil
+		},
+	}
+
+	res, err := svc.Run(ctx, SoloRunInput{
+		WorkspaceRoot:   ws,
+		WorkItemID:      "wi-infra-abort",
+		DisableWorktree: true,
+		MaxIterations:   10,
+		RunnerOverride:  mockRunner,
+	})
+	if err != nil {
+		t.Fatalf("Solo Run: %v", err)
+	}
+	if res.Run.Status != "failed" || res.WorkItem.Status != workflow.WorkBlocked {
+		t.Fatalf("expected failed run and blocked work item, got run=%s wi=%s", res.Run.Status, res.WorkItem.Status)
+	}
+	if res.Turns != maxConsecutiveInfraErrors {
+		t.Fatalf("expected %d turns before abort, got %d", maxConsecutiveInfraErrors, res.Turns)
+	}
+	if len(sleeps) != maxConsecutiveInfraErrors-1 {
+		t.Fatalf("expected %d backoff sleeps before abort, got %v", maxConsecutiveInfraErrors-1, sleeps)
+	}
+	if !strings.Contains(res.FinalNote, "stream disconnected before completion") {
+		t.Fatalf("expected FinalNote to preserve exact infra error, got %q", res.FinalNote)
+	}
+}

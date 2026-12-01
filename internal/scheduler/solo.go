@@ -13,7 +13,9 @@ import (
 
 const (
 	defaultMaxIterations      = 20
-	maxConsecutiveInfraErrors = 3
+	maxConsecutiveInfraErrors = 4
+	defaultInfraBackoffBase   = 15 * time.Second
+	defaultInfraBackoffMax    = 60 * time.Second
 )
 
 // SoloRunInput configures a graph-driven Solo loop run.
@@ -67,11 +69,13 @@ type SoloRunResult struct {
 
 // SoloService executes graph-driven, receipt-verified Solo agent loops.
 type SoloService struct {
-	Workflow  *workflow.SQLiteService
-	Memory    MemoryPort // Optional
-	Worktree  runner.WorktreeManager
-	SleepFunc func(ctx context.Context, d time.Duration) error // Optional test override
-	NowFunc   func() time.Time                                 // Optional test override
+	Workflow         *workflow.SQLiteService
+	Memory           MemoryPort // Optional
+	Worktree         runner.WorktreeManager
+	SleepFunc        func(ctx context.Context, d time.Duration) error // Optional test override
+	NowFunc          func() time.Time                                 // Optional test override
+	InfraBackoffBase time.Duration                                    // Optional test override (default 15s)
+	InfraBackoffMax  time.Duration                                    // Optional test override (default 60s)
 }
 
 var soloTurnOutputSchema = []byte(`{
@@ -734,6 +738,12 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 		}
 		prompt := buildSoloTurnPrompt(claimed.Node, run.CurrentIteration, recalled, bypassWasActive, worktreeInstructions)
 
+		sandboxMode := ""
+		if integrating {
+			// Integration nodes must write to .git/worktrees/*/index.lock for native git commit/rebase,
+			// which Codex's workspace-write sandbox forcibly mounts read-only even with --add-dir.
+			sandboxMode = "danger-full-access"
+		}
 		turnRes, runErr := ag.RunTurn(ctx, runner.RunTurnInput{
 			WorkspaceRoot: workspaceRoot,
 			ExecutionCwd:  execCwd,
@@ -741,6 +751,7 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 			WorkItemID:    run.WorkItemID,
 			UserPrompt:    prompt,
 			OutputSchema:  soloTurnOutputSchema,
+			SandboxMode:   sandboxMode,
 			Timeout:       turnTimeout,
 			Offload:       s.offloadHook(),
 		})
@@ -799,12 +810,19 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 		}
 
 		// 5. Submit node result into Workflow DAG using sealed executionToken + real receipt.
-		// Noop polls and safe_bypass read-only probes do NOT consume DAG retries.
+		// Noop polls, transient upstream network/rate-limit retries, and safe_bypass probes do NOT consume DAG retries.
 		var advResult *workflow.AdvanceNodeResult
 		var turnHandoff *workflow.NodeHandoff
 		mergePending := integrationResult.status == string(workflow.WorkMergePending)
+		transientInfraRetry := outcome == OutcomeInfraRetry && isTransientUpstreamFailure(failureClass)
 		if mergePending {
 			turnHandoff = &workflow.NodeHandoff{Status: integrationResult.status, Summary: summary, EvidenceRefs: receiptIDs}
+		} else if transientInfraRetry {
+			turnHandoff = &workflow.NodeHandoff{
+				Status:   "blocked",
+				Summary:  summary,
+				Blockers: []string{summary},
+			}
 		} else if !bypassWasActive && outcome != OutcomeStopped && outcome != OutcomeNoop && !(turnRes.TimedOut && turnRes.TreeAlive) {
 			submitStatus := mapOutcomeToSubmitStatus(outcome)
 			receiptID := ""
@@ -873,7 +891,7 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 						_, _ = s.Workflow.SetWorkItemStatus(context.WithoutCancel(ctx), workspaceRoot, run.WorkItemID, workflow.WorkBlocked, true)
 					} else {
 						shouldStop = false
-						if !integrating {
+						if !integrating && strings.TrimSpace(summary) == "" {
 							summary = adv.Reason
 						}
 					}
@@ -901,6 +919,7 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 		material := IsMaterialTurn(outcome, selfReport)
 		effectiveFailure := DeriveFailureClass(outcome, failureClass)
 		row := TurnConsequences[outcome]
+		var infraWait time.Duration
 		if row.ResetsBackoff && (!row.AllowMaterial || material) {
 			run.Backoff.ConsecutiveFailures = 0
 			run.Backoff.LastFailureClass = ""
@@ -909,8 +928,13 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 			run.Backoff.LastFailureClass = effectiveFailure
 			if run.Backoff.ConsecutiveFailures >= maxConsecutiveInfraErrors {
 				outcome = OutcomeFailed
+				row = TurnConsequences[outcome]
 				shouldStop = true
-				finalNote = fmt.Sprintf("aborted after %d consecutive infra failures", run.Backoff.ConsecutiveFailures)
+				finalNote = fmt.Sprintf("aborted after %d consecutive infra failures: %s", run.Backoff.ConsecutiveFailures, summary)
+				summary = finalNote
+				_, _ = s.Workflow.SetWorkItemStatus(context.WithoutCancel(ctx), workspaceRoot, run.WorkItemID, workflow.WorkBlocked, true)
+			} else if !pacing.Enabled {
+				infraWait = s.infraBackoffDuration(run.Backoff.ConsecutiveFailures)
 			}
 		}
 
@@ -951,6 +975,9 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 			run.Status = integrationResult.status
 		}
 		run.SummaryText = summary
+		if outcome == OutcomeInfraRetry && infraWait > 0 {
+			run.SummaryText = fmt.Sprintf("%s（%s 后自动退避重试，第 %d/%d 次）", summary, infraWait.Round(time.Second), run.Backoff.ConsecutiveFailures, maxConsecutiveInfraErrors)
+		}
 		run.UpdatedAt = turn.FinishedAt
 		_ = updateRun(persistCtx, db, run)
 
@@ -978,6 +1005,13 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 		}
 		if advResult != nil && advResult.Decision == workflow.DecisionCompleted {
 			break
+		}
+		if outcome == OutcomeInfraRetry && infraWait > 0 {
+			if err := s.sleep(ctx, infraWait); err != nil {
+				run.Status = "stopped"
+				finalNote = "cancelled while waiting for infra retry backoff"
+				break
+			}
 		}
 	}
 
@@ -1096,9 +1130,37 @@ func buildSoloTurnPrompt(node workflow.TaskNode, iteration int, recalled string,
 	return b.String()
 }
 
+func (s *SoloService) infraBackoffDuration(consecutiveFailures int) time.Duration {
+	if consecutiveFailures <= 0 {
+		return 0
+	}
+	base := s.InfraBackoffBase
+	if base <= 0 {
+		base = defaultInfraBackoffBase
+	}
+	maxDur := s.InfraBackoffMax
+	if maxDur <= 0 {
+		maxDur = defaultInfraBackoffMax
+	}
+	if maxDur < base {
+		maxDur = base
+	}
+	d := base
+	for i := 1; i < consecutiveFailures; i++ {
+		if d >= maxDur/2 {
+			return maxDur
+		}
+		d *= 2
+	}
+	if d > maxDur {
+		return maxDur
+	}
+	return d
+}
+
 func interpretTurnResult(res runner.RunTurnResult, runErr error) (Outcome, string, string, SelfReport, []string, bool) {
 	if runErr != nil {
-		return OutcomeInfraRetry, "runtime-error", runErr.Error(), SelfReport{}, nil, false
+		return OutcomeInfraRetry, classifyInfraFailureClass(runErr.Error()), runErr.Error(), SelfReport{}, nil, false
 	}
 	if res.Aborted {
 		return OutcomeStopped, "stop-requested", "turn aborted by cancellation signal", SelfReport{}, nil, true
@@ -1111,11 +1173,13 @@ func interpretTurnResult(res runner.RunTurnResult, runErr error) (Outcome, strin
 	}
 	if res.ParsedJSON == nil {
 		if res.ExitCode != 0 {
+			excerpt := turnFailureExcerpt(res)
 			msg := fmt.Sprintf("agent exited with status %d without valid JSON output", res.ExitCode)
-			if excerpt := failureOutputExcerpt(res.RawOutput); excerpt != "" {
+			if excerpt != "" {
 				msg += ": " + excerpt
 			}
-			return OutcomeInfraRetry, "runtime-error", msg, SelfReport{}, nil, false
+			fc := classifyInfraFailureClass(excerpt + "\n" + res.RawOutput + "\n" + res.Error)
+			return OutcomeInfraRetry, fc, msg, SelfReport{}, nil, false
 		}
 		return OutcomeInfraRetry, "runtime-error", "agent output missing required JSON contract", SelfReport{}, nil, false
 	}
@@ -1190,26 +1254,64 @@ func mapOutcomeToSubmitStatus(outcome Outcome) string {
 	}
 }
 
+func turnFailureExcerpt(res runner.RunTurnResult) string {
+	if excerpt := strings.TrimSpace(res.ErrorExcerpt); excerpt != "" {
+		return excerpt
+	}
+	if excerpt := failureOutputExcerpt(res.RawOutput); excerpt != "" {
+		return excerpt
+	}
+	return strings.TrimSpace(res.Error)
+}
+
 func failureOutputExcerpt(raw string) string {
-	const maxRunes = 240
-	var picked string
-	var fallback string
-	for _, line := range strings.Split(raw, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			continue
+	return runner.ExtractFailureExcerpt(raw, 280)
+}
+
+func isTransientUpstreamFailure(failureClass string) bool {
+	switch strings.ToLower(strings.TrimSpace(failureClass)) {
+	case "provider-overloaded", "rate-limited":
+		return true
+	default:
+		return false
+	}
+}
+
+func classifyInfraFailureClass(text string) string {
+	lower := strings.ToLower(text)
+	for _, token := range []string{
+		"429",
+		"rate limit",
+		"rate-limit",
+		"too many requests",
+		"quota exceeded",
+	} {
+		if strings.Contains(lower, token) {
+			return "rate-limited"
 		}
-		fallback = trimmed
-		if strings.HasPrefix(strings.ToLower(trimmed), "error:") {
-			picked = trimmed
+	}
+	for _, token := range []string{
+		"stream disconnected",
+		"workspace routing discovery failed",
+		"can't be reached",
+		"502",
+		"503",
+		"504",
+		"bad gateway",
+		"service unavailable",
+		"gateway timeout",
+		"overloaded",
+		"connection reset",
+		"connection refused",
+		"broken pipe",
+		"unexpected eof",
+		": eof",
+		"tls handshake timeout",
+		"i/o timeout",
+	} {
+		if strings.Contains(lower, token) {
+			return "provider-overloaded"
 		}
 	}
-	if picked == "" {
-		picked = fallback
-	}
-	runes := []rune(picked)
-	if len(runes) <= maxRunes {
-		return picked
-	}
-	return string(runes[:maxRunes]) + "..."
+	return "runtime-error"
 }
