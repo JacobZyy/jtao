@@ -401,7 +401,7 @@ func newSoloCmd(app *App) *cobra.Command {
 	runCmd.Flags().BoolVar(&safeBypass, "safe-bypass", true, "Grant one read-only probe turn before human-gate stop when --unattended")
 	runCmd.Flags().BoolVar(&dryRun, "dry-run", false, "Check readiness without calling any model")
 
-	var resumeRunID string
+	var resumeRunID, resumeProvider string
 	var resumeMax int
 	var resumeUnattended, resumeIgnoreDeps bool
 	resumeCmd := &cobra.Command{
@@ -412,6 +412,7 @@ func newSoloCmd(app *App) *cobra.Command {
 			res, err := app.newSoloService().ResumeWithOptions(cmd.Context(), scheduler.SoloResumeInput{
 				WorkspaceRoot:      app.Workspace,
 				RunID:              resumeRunID,
+				Provider:           resumeProvider,
 				MaxIterations:      resumeMax,
 				Pacing:             pacing,
 				IgnoreDependencies: resumeIgnoreDeps,
@@ -425,6 +426,7 @@ func newSoloCmd(app *App) *cobra.Command {
 		},
 	}
 	resumeCmd.Flags().StringVar(&resumeRunID, "run", "", "Run ID to resume")
+	resumeCmd.Flags().StringVar(&resumeProvider, "provider", "", "Optional provider override (codex|claude)")
 	resumeCmd.Flags().IntVar(&resumeMax, "max-iterations", 0, "Optional updated max iterations")
 	resumeCmd.Flags().BoolVar(&resumeUnattended, "unattended", false, "Resume with unattended pacing gate enabled")
 	resumeCmd.Flags().BoolVar(&resumeIgnoreDeps, "ignore-dependencies", false, "Bypass upstream WorkItem dependency wait and start immediately")

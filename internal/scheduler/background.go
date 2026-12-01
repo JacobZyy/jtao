@@ -299,6 +299,7 @@ func ResumeBackgroundRun(ctx context.Context, wf *workflow.SQLiteService, in Bac
 		"--json",
 		"solo", "resume",
 		"--run", prior.ID,
+		"--provider", provider,
 	}
 	if in.MaxIterations > 0 {
 		args = append(args, "--max-iterations", strconv.Itoa(in.MaxIterations))

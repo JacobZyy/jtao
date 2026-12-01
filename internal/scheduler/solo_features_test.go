@@ -314,3 +314,178 @@ func TestSoloIntegrationRetriesConcurrentStaleBaseAndVerifiesRebasedCommit(t *te
 		}
 	}
 }
+
+func TestSoloVerifyNodeHostPrecheckPassesZeroToken(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	wf := workflow.NewService()
+	defer wf.Close()
+
+	writeSoloFile(t, ws, "ready.txt", "ok\n")
+	if _, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+		WorkspaceRoot: ws,
+		ID:            "wi-verify-zero-token",
+		Title:         "Host pre-verification passes in zero model turns",
+		Objective:     "Verify ready.txt without invoking a model",
+		Route:         "verify",
+		SetActive:     true,
+		Nodes: []workflow.TaskNode{{
+			ID:       "v1",
+			Title:    "Verify file",
+			Role:     "verifier",
+			NodeKind: workflow.NodeKindVerify,
+			VerifySpec: &workflow.VerifyCommandSpec{
+				Command: "sh",
+				Args:    []string{"-c", "grep -qx ok ready.txt"},
+			},
+		}},
+	}); err != nil {
+		t.Fatalf("CreateWorkItem: %v", err)
+	}
+
+	calls := 0
+	mockRunner := stubAgentRunner{fn: func(_ context.Context, _ runner.RunTurnInput) (runner.RunTurnResult, error) {
+		calls++
+		return soloSuccess("should not be called")
+	}}
+
+	svc := &SoloService{Workflow: wf}
+	res, err := svc.Run(ctx, SoloRunInput{
+		WorkspaceRoot:   ws,
+		WorkItemID:      "wi-verify-zero-token",
+		DisableWorktree: true,
+		MaxIterations:   2,
+		RunnerOverride:  mockRunner,
+	})
+	if err != nil {
+		t.Fatalf("Solo Run: %v", err)
+	}
+	if calls != 0 || res.Turns != 0 {
+		t.Fatalf("expected 0 model calls and 0 turns when host pre-verification passes, got calls=%d turns=%d", calls, res.Turns)
+	}
+	if res.Run.Status != "done" || res.WorkItem.Status != workflow.WorkDone {
+		t.Fatalf("expected work item done after 0-token host pre-verification, got run=%s wi=%s note=%s", res.Run.Status, res.WorkItem.Status, res.FinalNote)
+	}
+	detail, err := wf.GetWorkItem(ctx, ws, "wi-verify-zero-token")
+	if err != nil || detail == nil || len(detail.Nodes) != 1 || detail.Nodes[0].Status != workflow.NodeDone || len(detail.Nodes[0].EvidenceRefs) != 1 {
+		t.Fatalf("expected v1 done with one receipt evidence ref, got %+v (%v)", detail, err)
+	}
+}
+
+func TestSoloVerifyNodeHostPrecheckFailureFeedsRealOutputToAgent(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	wf := workflow.NewService()
+	defer wf.Close()
+
+	writeSoloFile(t, ws, "ready.txt", "broken\n")
+	if _, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+		WorkspaceRoot: ws,
+		ID:            "wi-verify-fix-after-precheck",
+		Title:         "Host pre-verification failure feeds output to agent",
+		Objective:     "Fix ready.txt when host pre-verification fails",
+		Route:         "verify",
+		SetActive:     true,
+		Nodes: []workflow.TaskNode{{
+			ID:       "v1",
+			Title:    "Verify file",
+			Role:     "verifier",
+			NodeKind: workflow.NodeKindVerify,
+			VerifySpec: &workflow.VerifyCommandSpec{
+				Command: "sh",
+				Args:    []string{"-c", "grep -qx fixed ready.txt || { echo 'expected fixed in ready.txt' >&2; exit 1; }"},
+			},
+		}},
+	}); err != nil {
+		t.Fatalf("CreateWorkItem: %v", err)
+	}
+
+	calls := 0
+	mockRunner := stubAgentRunner{fn: func(_ context.Context, in runner.RunTurnInput) (runner.RunTurnResult, error) {
+		calls++
+		if !strings.Contains(in.UserPrompt, "Host pre-verification failed") || !strings.Contains(in.UserPrompt, "expected fixed in ready.txt") {
+			t.Fatalf("expected host pre-verification failure output in prompt, got:\n%s", in.UserPrompt)
+		}
+		writeSoloFile(t, ws, "ready.txt", "fixed\n")
+		return soloSuccess("fixed ready.txt", "file:ready.txt")
+	}}
+
+	svc := &SoloService{Workflow: wf}
+	res, err := svc.Run(ctx, SoloRunInput{
+		WorkspaceRoot:   ws,
+		WorkItemID:      "wi-verify-fix-after-precheck",
+		DisableWorktree: true,
+		MaxIterations:   3,
+		RunnerOverride:  mockRunner,
+	})
+	if err != nil {
+		t.Fatalf("Solo Run: %v", err)
+	}
+	if calls != 1 || res.Turns != 1 {
+		t.Fatalf("expected 1 repair turn after host precheck failure, got calls=%d turns=%d", calls, res.Turns)
+	}
+	if res.Run.Status != "done" || res.WorkItem.Status != workflow.WorkDone {
+		t.Fatalf("expected done after repair and host re-verification, got run=%s wi=%s note=%s", res.Run.Status, res.WorkItem.Status, res.FinalNote)
+	}
+}
+
+func TestSoloResumeAllowsProviderOverride(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	wf := workflow.NewService()
+	defer wf.Close()
+
+	if _, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+		WorkspaceRoot: ws,
+		ID:            "wi-resume-provider",
+		Title:         "Resume respects provider override",
+		Objective:     "Switch provider on resume",
+		Route:         "implement",
+		SetActive:     true,
+		Nodes: []workflow.TaskNode{{
+			ID:    "n1",
+			Title: "Task node",
+			Role:  "implementer",
+		}},
+	}); err != nil {
+		t.Fatalf("CreateWorkItem: %v", err)
+	}
+
+	svc := &SoloService{Workflow: wf}
+	first, err := svc.Run(ctx, SoloRunInput{
+		WorkspaceRoot:   ws,
+		WorkItemID:      "wi-resume-provider",
+		Provider:        "codex",
+		DisableWorktree: true,
+		MaxIterations:   1,
+		RunnerOverride: stubAgentRunner{fn: func(_ context.Context, _ runner.RunTurnInput) (runner.RunTurnResult, error) {
+			return runner.RunTurnResult{
+				ParsedJSON: map[string]any{
+					"outcome": "blocked", "summary": "paused", "nextAction": "",
+					"evidenceRefs": []any{}, "filesTouched": []any{},
+					"selfReport": map[string]any{"progressMade": false, "blockedReason": "wait", "blockerKind": "environment", "summary": "paused"},
+				},
+			}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatalf("initial Solo Run: %v", err)
+	}
+
+	resumed, err := svc.ResumeWithOptions(ctx, SoloResumeInput{
+		WorkspaceRoot:   ws,
+		RunID:           first.Run.ID,
+		Provider:        "claude",
+		DisableWorktree: true,
+		MaxIterations:   2,
+		RunnerOverride: stubAgentRunner{fn: func(_ context.Context, _ runner.RunTurnInput) (runner.RunTurnResult, error) {
+			return soloSuccess("completed after resume")
+		}},
+	})
+	if err != nil {
+		t.Fatalf("ResumeWithOptions: %v", err)
+	}
+	if resumed.Run.Provider != "claude" || resumed.Run.Status != "done" {
+		t.Fatalf("expected resumed run provider=claude and status=done, got provider=%s status=%s", resumed.Run.Provider, resumed.Run.Status)
+	}
+}

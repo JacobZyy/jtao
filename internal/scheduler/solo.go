@@ -37,6 +37,7 @@ type SoloRunInput struct {
 type SoloResumeInput struct {
 	WorkspaceRoot      string
 	RunID              string
+	Provider           string
 	MaxIterations      int
 	TurnTimeout        time.Duration
 	Pacing             PacingConfig
@@ -274,6 +275,9 @@ func (s *SoloService) ResumeWithOptions(ctx context.Context, in SoloResumeInput)
 		return SoloRunResult{}, fmt.Errorf("run not found: %s", in.RunID)
 	}
 
+	if override := strings.TrimSpace(in.Provider); override != "" {
+		run.Provider = normalizeProvider(override)
+	}
 	ag := in.RunnerOverride
 	if ag == nil {
 		ag, err = runner.ResolveRunner(run.Provider)
@@ -598,6 +602,67 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 			break
 		}
 
+		// For pure verify nodes with a VerifySpec, run the host-side verification directly first
+		// outside the agent sandbox: pass in 0 tokens when green, or feed real failure output to the model to fix.
+		verifyPrecheckFeedback := ""
+		if !bypassTurnActive && !integrating && isHostPrecheckVerifyNode(claimed.Node) {
+			recOut, recErr := verify.run(ctx, claimed.Node)
+			if recErr != nil {
+				verifyPrecheckFeedback = fmt.Sprintf("Host pre-verification command failed to launch: %v", recErr)
+			} else {
+				sealed, sealErr := s.Workflow.VerifyReceipt(ctx, workspaceRoot, recOut.ReceiptID, *claimed.Node.VerifySpec)
+				if sealErr != nil {
+					verifyPrecheckFeedback = fmt.Sprintf("Host pre-verification receipt check failed (%s): %v", recOut.ReceiptID, sealErr)
+				} else if sealed.OK {
+					passSummary := fmt.Sprintf("host pre-verification passed VerifySpec (0-token): %s %s",
+						claimed.Node.VerifySpec.Command, strings.Join(claimed.Node.VerifySpec.Args, " "))
+					adv, advErr := s.Workflow.SubmitNodeResult(context.WithoutCancel(ctx), workflow.SubmitNodeResultInput{
+						WorkspaceRoot:  workspaceRoot,
+						WorkItemID:     claimed.WorkItemID,
+						NodeID:         claimed.Node.ID,
+						ExecutionToken: claimed.ExecutionToken,
+						Status:         "pass",
+						Summary:        passSummary,
+						ReceiptID:      recOut.ReceiptID,
+						EvidenceRefs:   []string{recOut.ReceiptID},
+						Handoff: &workflow.NodeHandoff{
+							Status:       "pass",
+							Summary:      passSummary,
+							EvidenceRefs: []string{recOut.ReceiptID},
+						},
+					})
+					if advErr != nil {
+						run.Status = "blocked"
+						finalNote = fmt.Sprintf("submit host pre-verification result: %v", advErr)
+						break
+					}
+					if adv.Decision == workflow.DecisionContinue {
+						continue
+					}
+					if adv.Decision == workflow.DecisionCompleted {
+						run.Status = "done"
+						finalNote = passSummary
+						break
+					}
+					run.Status = "blocked"
+					finalNote = adv.Reason
+					break
+				} else {
+					var fb strings.Builder
+					fmt.Fprintf(&fb, "### Host pre-verification failed (receipt: %s)\n", recOut.ReceiptID)
+					fmt.Fprintf(&fb, "The host already ran this verify node's VerifySpec outside the agent sandbox and it failed (%s, exit=%d).\n", sealed.Reason, recOut.Record.ExitCode)
+					if recOut.Record.ExecError != "" {
+						fmt.Fprintf(&fb, "Exec error: %s\n", recOut.Record.ExecError)
+					}
+					if excerpt := strings.TrimSpace(recOut.Record.OutputExcerpt); excerpt != "" {
+						fmt.Fprintf(&fb, "Failure output:\n```\n%s\n```\n", excerpt)
+					}
+					fb.WriteString("Fix the underlying failure directly in the repository. Do NOT report blocked solely because your sandbox forbids loopback ports or running VerifySpec; after fixing the code, return outcome \"success\" so the host re-runs VerifySpec outside the sandbox.\n")
+					verifyPrecheckFeedback = fb.String()
+				}
+			}
+		}
+
 		if run.CurrentIteration >= run.MaxIterations {
 			run.Status = "human-gate"
 			finalNote = fmt.Sprintf("reached maxIterations (%d)", run.MaxIterations)
@@ -659,6 +724,13 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 			worktreeInstructions = soloIntegrationPrompt(claimed.Node, gitState, integrationFeedback)
 		} else if !bypassWasActive && isolated {
 			worktreeInstructions = "Only develop and verify this business node inside the isolated worktree. Leave your changes uncommitted for the integration node. Do not run git commit or integrate into the primary worktree, even if repository instructions normally require automatic integration."
+		}
+		if !bypassWasActive && verifyPrecheckFeedback != "" {
+			if worktreeInstructions != "" {
+				worktreeInstructions += "\n\n" + verifyPrecheckFeedback
+			} else {
+				worktreeInstructions = verifyPrecheckFeedback
+			}
 		}
 		prompt := buildSoloTurnPrompt(claimed.Node, run.CurrentIteration, recalled, bypassWasActive, worktreeInstructions)
 
@@ -975,6 +1047,13 @@ func (s *SoloService) offloadHook() runner.OffloadHook {
 	return s.Memory.StoreArtifact
 }
 
+func isHostPrecheckVerifyNode(node workflow.TaskNode) bool {
+	if node.VerifySpec == nil || strings.TrimSpace(node.VerifySpec.Command) == "" {
+		return false
+	}
+	return node.NodeKind == workflow.NodeKindVerify || strings.EqualFold(strings.TrimSpace(node.Role), "verifier")
+}
+
 func resolveAgentRunner(in SoloRunInput) (runner.AgentRunner, string, error) {
 	if in.RunnerOverride != nil {
 		return in.RunnerOverride, in.RunnerOverride.ID(), nil
@@ -1001,8 +1080,9 @@ func buildSoloTurnPrompt(node workflow.TaskNode, iteration int, recalled string,
 		fmt.Fprintf(&b, "- Acceptance: %s\n", node.Acceptance)
 	}
 	if node.VerifySpec != nil {
-		fmt.Fprintf(&b, "- Verification command (host will execute and verify receipt): `%s %s` (expected exit=%d)\n",
+		fmt.Fprintf(&b, "- Verification command (host will execute and verify receipt outside the sandbox): `%s %s` (expected exit=%d)\n",
 			node.VerifySpec.Command, strings.Join(node.VerifySpec.Args, " "), node.VerifySpec.ExpectedExitCode)
+		b.WriteString("  If sandbox restrictions (such as loopback port binding in httptest or restricted network) prevent running this command inside the sandbox, do NOT report blocked solely for that; complete your code changes and return outcome \"success\" so the host executes and verifies the command.\n")
 	}
 	if recalled != "" {
 		b.WriteString("\n" + recalled + "\n")

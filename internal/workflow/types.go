@@ -94,6 +94,7 @@ type NodeKind string
 const (
 	NodeKindTask      NodeKind = "task"
 	NodeKindPhase     NodeKind = "phase"
+	NodeKindVerify    NodeKind = "verify"
 	NodeKindMergeGate NodeKind = "merge_gate"
 )
 
