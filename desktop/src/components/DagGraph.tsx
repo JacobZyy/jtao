@@ -26,17 +26,151 @@ interface PositionedNode {
   layer: number
 }
 
+interface RoutedEdge {
+  edge: DagEdgeItem
+  index: number
+  tone: DagTone
+  pathD: string
+  labelX: number
+  labelY: number
+}
+
 interface LayoutResult {
   nodes: PositionedNode[]
   byId: Map<string, PositionedNode>
+  routedEdges: RoutedEdge[]
   width: number
   height: number
 }
 
 const PAD_X = 28
 const PAD_Y = 24
-const COL_GAP = 56
-const ROW_GAP = 20
+const COL_GAP = 64
+const ROW_GAP = 22
+const CORRIDOR_MARGIN = 18
+const CORRIDOR_LANE_GAP = 12
+const OBSTACLE_PADDING_Y = 10
+const PORT_STEP_PX = 16
+const MAX_PORT_SPAN_RATIO = 0.56
+
+function segmentHitsNode(
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  node: PositionedNode,
+  nodeWidth: number,
+  nodeHeight: number
+): boolean {
+  const dx = x2 - x1
+  if (Math.abs(dx) < 1) {
+    return false
+  }
+  const leftX = Math.max(x1, node.x - 6)
+  const rightX = Math.min(x2, node.x + nodeWidth + 6)
+  if (rightX <= leftX) {
+    return false
+  }
+  const yAtLeft = y1 + ((leftX - x1) / dx) * (y2 - y1)
+  const yAtRight = y1 + ((rightX - x1) / dx) * (y2 - y1)
+  const segMinY = Math.min(yAtLeft, yAtRight)
+  const segMaxY = Math.max(yAtLeft, yAtRight)
+  const boxTop = node.y - OBSTACLE_PADDING_Y
+  const boxBottom = node.y + nodeHeight + OBSTACLE_PADDING_Y
+  return segMaxY >= boxTop && segMinY <= boxBottom
+}
+
+function allocateCorridorLane(
+  intervals: Array<{ start: number; end: number; lane: number }>,
+  start: number,
+  end: number
+): number {
+  const used = new Set<number>()
+  for (const item of intervals) {
+    if (start < item.end && end > item.start) {
+      used.add(item.lane)
+    }
+  }
+  let lane = 0
+  while (used.has(lane)) {
+    lane += 1
+  }
+  intervals.push({ start, end, lane })
+  return lane
+}
+
+function distributePortY(nodeY: number, nodeHeight: number, index: number, total: number): number {
+  const center = nodeY + nodeHeight / 2
+  if (total <= 1) {
+    return center
+  }
+  const maxSpan = Math.min((total - 1) * PORT_STEP_PX, nodeHeight * MAX_PORT_SPAN_RATIO)
+  const step = maxSpan / (total - 1)
+  return center - maxSpan / 2 + index * step
+}
+
+function buildRoundedPolylinePath(rawPoints: ReadonlyArray<{ x: number; y: number }>, radius = 12): string {
+  // Collapse consecutive duplicate points and collinear intermediate points.
+  const pts: Array<{ x: number; y: number }> = []
+  for (const p of rawPoints) {
+    const prev = pts[pts.length - 1]
+    if (prev && Math.abs(prev.x - p.x) < 0.5 && Math.abs(prev.y - p.y) < 0.5) {
+      continue
+    }
+    pts.push(p)
+  }
+  const simplified: Array<{ x: number; y: number }> = []
+  for (const p of pts) {
+    while (simplified.length >= 2) {
+      const a = simplified[simplified.length - 2]
+      const b = simplified[simplified.length - 1]
+      const sameX = Math.abs(a.x - b.x) < 0.5 && Math.abs(b.x - p.x) < 0.5
+      const sameY = Math.abs(a.y - b.y) < 0.5 && Math.abs(b.y - p.y) < 0.5
+      if (sameX || sameY) {
+        simplified.pop()
+      } else {
+        break
+      }
+    }
+    simplified.push(p)
+  }
+
+  if (simplified.length === 0) {
+    return ''
+  }
+  if (simplified.length === 1) {
+    return `M ${simplified[0].x} ${simplified[0].y}`
+  }
+
+  let d = `M ${simplified[0].x.toFixed(1)} ${simplified[0].y.toFixed(1)}`
+  for (let i = 1; i < simplified.length - 1; i++) {
+    const prev = simplified[i - 1]
+    const curr = simplified[i]
+    const next = simplified[i + 1]
+
+    const v1x = curr.x - prev.x
+    const v1y = curr.y - prev.y
+    const v2x = next.x - curr.x
+    const v2y = next.y - curr.y
+    const len1 = Math.hypot(v1x, v1y)
+    const len2 = Math.hypot(v2x, v2y)
+    if (len1 < 0.5 || len2 < 0.5) {
+      continue
+    }
+
+    const r = Math.min(radius, len1 / 2, len2 / 2)
+    const p1x = curr.x - (v1x / len1) * r
+    const p1y = curr.y - (v1y / len1) * r
+    const p2x = curr.x + (v2x / len2) * r
+    const p2y = curr.y + (v2y / len2) * r
+
+    d += ` L ${p1x.toFixed(1)} ${p1y.toFixed(1)} Q ${curr.x.toFixed(1)} ${curr.y.toFixed(1)}, ${p2x.toFixed(1)} ${p2y.toFixed(1)}`
+  }
+
+  const last = simplified[simplified.length - 1]
+  d += ` L ${last.x.toFixed(1)} ${last.y.toFixed(1)}`
+  return d
+}
 
 function computeDagLayout(
   items: readonly DagNodeItem[],
@@ -114,7 +248,7 @@ function computeDagLayout(
   }
 
   const contentHeight = maxRows * nodeHeight + Math.max(0, maxRows - 1) * ROW_GAP
-  const totalHeight = Math.max(180, contentHeight + PAD_Y * 2)
+  const baseHeight = Math.max(180, contentHeight + PAD_Y * 2)
   const totalWidth = Math.max(
     360,
     (maxLayer + 1) * nodeWidth + maxLayer * COL_GAP + PAD_X * 2
@@ -122,21 +256,209 @@ function computeDagLayout(
 
   const positioned: PositionedNode[] = []
   const byId = new Map<string, PositionedNode>()
+  const nodesByLayer = new Map<number, PositionedNode[]>()
 
   for (let layer = 0; layer <= maxLayer; layer++) {
     const bucket = columns.get(layer) ?? []
     const colHeight = bucket.length * nodeHeight + Math.max(0, bucket.length - 1) * ROW_GAP
-    const startY = Math.round((totalHeight - colHeight) / 2)
+    const startY = Math.round((baseHeight - colHeight) / 2)
     const x = PAD_X + layer * (nodeWidth + COL_GAP)
+    const layerNodes: PositionedNode[] = []
     bucket.forEach((item, idx) => {
       const y = startY + idx * (nodeHeight + ROW_GAP)
       const entry: PositionedNode = { item, x, y, layer }
       positioned.push(entry)
       byId.set(item.id, entry)
+      layerNodes.push(entry)
     })
+    nodesByLayer.set(layer, layerNodes)
   }
 
-  return { nodes: positioned, byId, width: totalWidth, height: totalHeight }
+  // Plan edge routing: detect obstacle collisions on long-span / back edges and assign non-overlapping corridors.
+  interface EdgePlan {
+    edge: DagEdgeItem
+    index: number
+    fromNode: PositionedNode
+    toNode: PositionedNode
+    tone: DagTone
+    corridorSide: 'none' | 'top' | 'bottom'
+    corridorY: number
+    lane: number
+  }
+
+  const topIntervals: Array<{ start: number; end: number; lane: number }> = []
+  const bottomIntervals: Array<{ start: number; end: number; lane: number }> = []
+  const plans: EdgePlan[] = []
+
+  const globalBottom = positioned.reduce((acc, n) => Math.max(acc, n.y + nodeHeight), baseHeight - PAD_Y)
+
+  edges.forEach((edge, index) => {
+    const fromNode = byId.get(edge.from)
+    const toNode = byId.get(edge.to)
+    if (!fromNode || !toNode || edge.from === edge.to) {
+      return
+    }
+    const targetTone = toNode.item.tone
+    const tone = edge.tone ?? (targetTone === 'done' && fromNode.item.tone !== 'done' ? 'pending' : targetTone)
+
+    const fromCy = fromNode.y + nodeHeight / 2
+    const toCy = toNode.y + nodeHeight / 2
+
+    let corridorSide: 'none' | 'top' | 'bottom' = 'none'
+    let corridorY = 0
+    let lane = 0
+
+    if (toNode.layer > fromNode.layer + 1) {
+      const intermediates: PositionedNode[] = []
+      for (let l = fromNode.layer + 1; l < toNode.layer; l++) {
+        for (const n of nodesByLayer.get(l) ?? []) {
+          intermediates.push(n)
+        }
+      }
+      const hasCollision = intermediates.some(mid =>
+        segmentHitsNode(fromNode.x + nodeWidth, fromCy, toNode.x - 2, toCy, mid, nodeWidth, nodeHeight)
+      )
+      if (hasCollision && intermediates.length > 0) {
+        let minTop = Number.POSITIVE_INFINITY
+        let maxBottom = Number.NEGATIVE_INFINITY
+        for (const mid of intermediates) {
+          minTop = Math.min(minTop, mid.y)
+          maxBottom = Math.max(maxBottom, mid.y + nodeHeight)
+        }
+        const baseTop = minTop - CORRIDOR_MARGIN
+        const baseBottom = maxBottom + CORRIDOR_MARGIN
+        const distTop = Math.abs(fromCy - baseTop) + Math.abs(toCy - baseTop)
+        const distBottom = Math.abs(fromCy - baseBottom) + Math.abs(toCy - baseBottom)
+        if (distTop < distBottom) {
+          corridorSide = 'top'
+          lane = allocateCorridorLane(topIntervals, fromNode.layer, toNode.layer)
+          corridorY = baseTop - lane * CORRIDOR_LANE_GAP
+        } else {
+          corridorSide = 'bottom'
+          lane = allocateCorridorLane(bottomIntervals, fromNode.layer, toNode.layer)
+          corridorY = baseBottom + lane * CORRIDOR_LANE_GAP
+        }
+      }
+    } else if (toNode.layer <= fromNode.layer) {
+      corridorSide = 'bottom'
+      const spanStart = Math.min(fromNode.layer, toNode.layer)
+      const spanEnd = Math.max(fromNode.layer, toNode.layer) + 1
+      lane = allocateCorridorLane(bottomIntervals, spanStart, spanEnd)
+      corridorY = globalBottom + CORRIDOR_MARGIN + lane * CORRIDOR_LANE_GAP
+    }
+
+    plans.push({ edge, index, fromNode, toNode, tone, corridorSide, corridorY, lane })
+  })
+
+  // Expand canvas vertically if any routed corridor extends above PAD_Y or below baseHeight - PAD_Y.
+  let minY = PAD_Y
+  let maxY = baseHeight - PAD_Y
+  for (const plan of plans) {
+    if (plan.corridorSide !== 'none') {
+      minY = Math.min(minY, plan.corridorY)
+      maxY = Math.max(maxY, plan.corridorY)
+    }
+  }
+  const shiftY = minY < PAD_Y ? Math.ceil(PAD_Y - minY) : 0
+  if (shiftY > 0) {
+    for (const node of positioned) {
+      node.y += shiftY
+    }
+    for (const plan of plans) {
+      if (plan.corridorSide !== 'none') {
+        plan.corridorY += shiftY
+      }
+    }
+  }
+  const totalHeight = Math.max(baseHeight + shiftY, Math.ceil(maxY + shiftY + PAD_Y))
+
+  // Spread outgoing and incoming anchor ports cleanly so arrows never collide on the same midpoint.
+  const outgoingByNode = new Map<string, EdgePlan[]>()
+  const incomingByNode = new Map<string, EdgePlan[]>()
+  for (const plan of plans) {
+    const outList = outgoingByNode.get(plan.fromNode.item.id) ?? []
+    outList.push(plan)
+    outgoingByNode.set(plan.fromNode.item.id, outList)
+
+    const inList = incomingByNode.get(plan.toNode.item.id) ?? []
+    inList.push(plan)
+    incomingByNode.set(plan.toNode.item.id, inList)
+  }
+
+  const outPortIndex = new Map<EdgePlan, { idx: number; total: number }>()
+  for (const list of outgoingByNode.values()) {
+    list.sort((a, b) => {
+      const aTargetY = a.corridorSide !== 'none' ? a.corridorY : a.toNode.y + nodeHeight / 2
+      const bTargetY = b.corridorSide !== 'none' ? b.corridorY : b.toNode.y + nodeHeight / 2
+      if (aTargetY !== bTargetY) {
+        return aTargetY - bTargetY
+      }
+      return a.toNode.layer - b.toNode.layer
+    })
+    list.forEach((p, idx) => outPortIndex.set(p, { idx, total: list.length }))
+  }
+
+  const inPortIndex = new Map<EdgePlan, { idx: number; total: number }>()
+  for (const list of incomingByNode.values()) {
+    list.sort((a, b) => {
+      const aSourceY = a.corridorSide !== 'none' ? a.corridorY : a.fromNode.y + nodeHeight / 2
+      const bSourceY = b.corridorSide !== 'none' ? b.corridorY : b.fromNode.y + nodeHeight / 2
+      if (aSourceY !== bSourceY) {
+        return aSourceY - bSourceY
+      }
+      return a.fromNode.layer - b.fromNode.layer
+    })
+    list.forEach((p, idx) => inPortIndex.set(p, { idx, total: list.length }))
+  }
+
+  const routedEdges: RoutedEdge[] = plans.map(plan => {
+    const outInfo = outPortIndex.get(plan) ?? { idx: 0, total: 1 }
+    const inInfo = inPortIndex.get(plan) ?? { idx: 0, total: 1 }
+
+    const startX = plan.fromNode.x + nodeWidth
+    const startY = distributePortY(plan.fromNode.y, nodeHeight, outInfo.idx, outInfo.total)
+    const endX = plan.toNode.x - 1.5
+    const endY = distributePortY(plan.toNode.y, nodeHeight, inInfo.idx, inInfo.total)
+
+    if (plan.corridorSide === 'none') {
+      const dx = Math.max(24, (endX - startX) * 0.48)
+      const pathD = `M ${startX.toFixed(1)} ${startY.toFixed(1)} C ${(startX + dx).toFixed(1)} ${startY.toFixed(1)}, ${(endX - dx).toFixed(1)} ${endY.toFixed(1)}, ${endX.toFixed(1)} ${endY.toFixed(1)}`
+      return {
+        edge: plan.edge,
+        index: plan.index,
+        tone: plan.tone,
+        pathD,
+        labelX: (startX + endX) / 2,
+        labelY: (startY + endY) / 2 - 6,
+      }
+    }
+
+    const laneShift = Math.min(plan.lane * 6, 14)
+    const exitX = startX + Math.min(26, COL_GAP * 0.42) + laneShift
+    const enterX = plan.toNode.x - Math.min(28, COL_GAP * 0.44) - laneShift
+    const pathD = buildRoundedPolylinePath(
+      [
+        { x: startX, y: startY },
+        { x: exitX, y: startY },
+        { x: exitX, y: plan.corridorY },
+        { x: enterX, y: plan.corridorY },
+        { x: enterX, y: endY },
+        { x: endX, y: endY },
+      ],
+      12
+    )
+
+    return {
+      edge: plan.edge,
+      index: plan.index,
+      tone: plan.tone,
+      pathD,
+      labelX: (exitX + enterX) / 2,
+      labelY: plan.corridorY - 6,
+    }
+  })
+
+  return { nodes: positioned, byId, routedEdges, width: totalWidth, height: totalHeight }
 }
 
 const NODE_TONE_CLASSES: Record<DagTone, { card: string; accentBar: string; eyebrow: string; dot: string }> = {
@@ -242,65 +564,44 @@ export const DagGraph = memo(function DagGraph({
                 key={tone}
                 id={`${markerPrefix}-arrow-${tone}`}
                 viewBox="0 0 10 10"
-                refX="8.5"
+                refX="9"
                 refY="5"
-                markerWidth="6"
-                markerHeight="6"
+                markerWidth="6.5"
+                markerHeight="6.5"
                 orient="auto-start-reverse"
                 className={stroke}
               >
-                <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="currentColor" />
+                <path d="M 1 1.5 L 9.5 5 L 1 8.5 L 2.8 5 z" fill="currentColor" />
               </marker>
             ))}
           </defs>
 
-          {edges.map((edge, idx) => {
-            const fromNode = layout.byId.get(edge.from)
-            const toNode = layout.byId.get(edge.to)
-            if (!fromNode || !toNode) {
-              return null
-            }
-            const targetTone = toNode.item.tone
-            const tone = edge.tone ?? (targetTone === 'done' && fromNode.item.tone !== 'done' ? 'pending' : targetTone)
-
-            const startX = fromNode.x + nodeWidth
-            const startY = fromNode.y + nodeHeight / 2
-            const endX = toNode.x - 2
-            const endY = toNode.y + nodeHeight / 2
-            const dx = Math.max(24, (endX - startX) * 0.5)
-            const pathD =
-              endX >= startX
-                ? `M ${startX} ${startY} C ${startX + dx} ${startY}, ${endX - dx} ${endY}, ${endX} ${endY}`
-                : `M ${startX} ${startY} C ${startX + 44} ${startY + 42}, ${endX - 44} ${endY + 42}, ${endX} ${endY}`
-
-            const labelX = (startX + endX) / 2
-            const labelY = (startY + endY) / 2 - 6
-
-            return (
-              <g key={`${edge.from}->${edge.to}-${idx}`} className={EDGE_TONE_STROKE[tone]}>
-                <path
-                  d={pathD}
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth={tone === 'active' ? 1.8 : 1.4}
-                  strokeDasharray={tone === 'active' || tone === 'waiting' || tone === 'warning' ? '5 4' : undefined}
-                  markerEnd={`url(#${markerPrefix}-arrow-${tone})`}
-                />
-                {edge.label ? (
-                  <text
-                    x={labelX}
-                    y={labelY}
-                    textAnchor="middle"
-                    fontSize="10"
-                    fill="currentColor"
-                    className="font-mono"
-                  >
-                    {edge.label}
-                  </text>
-                ) : null}
-              </g>
-            )
-          })}
+          {layout.routedEdges.map(({ edge, index, tone, pathD, labelX, labelY }) => (
+            <g key={`${edge.from}->${edge.to}-${index}`} className={EDGE_TONE_STROKE[tone]}>
+              <path
+                d={pathD}
+                fill="none"
+                stroke="currentColor"
+                strokeWidth={tone === 'active' ? 1.8 : 1.4}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                strokeDasharray={tone === 'active' || tone === 'waiting' || tone === 'warning' ? '5 4' : undefined}
+                markerEnd={`url(#${markerPrefix}-arrow-${tone})`}
+              />
+              {edge.label ? (
+                <text
+                  x={labelX}
+                  y={labelY}
+                  textAnchor="middle"
+                  fontSize="10"
+                  fill="currentColor"
+                  className="font-mono"
+                >
+                  {edge.label}
+                </text>
+              ) : null}
+            </g>
+          ))}
         </svg>
 
         {layout.nodes.map(({ item, x, y }) => {
