@@ -13,20 +13,23 @@ import (
 
 // WorktreeHandle tracks an isolated git worktree created for a Solo run or Team node.
 type WorktreeHandle struct {
-	Enabled          bool   `json:"enabled"`
-	Provider         string `json:"provider,omitempty"`
-	BaseRef          string `json:"baseRef"`
-	Path             string `json:"path"`
-	WorkspacePath    string `json:"workspacePath"`
-	InitialHead      string `json:"initialHead"`
-	SetupSource      string `json:"setupSource,omitempty"`
-	Preserved        bool   `json:"preserved"`
-	CleanupReason    string `json:"cleanupReason,omitempty"`
-	Integrated        bool   `json:"integrated,omitempty"`
-	IntegratedCommit  string `json:"integratedCommit,omitempty"`
-	IntegratedMessage string `json:"integratedMessage,omitempty"`
-	IntegratedBranch  string `json:"integratedBranch,omitempty"`
-	IntegrationError  string `json:"integrationError,omitempty"`
+	Enabled                 bool     `json:"enabled"`
+	Provider                string   `json:"provider,omitempty"`
+	BaseRef                 string   `json:"baseRef"`
+	Path                    string   `json:"path"`
+	WorkspacePath           string   `json:"workspacePath"`
+	InitialHead             string   `json:"initialHead"`
+	SetupSource             string   `json:"setupSource,omitempty"`
+	Preserved               bool     `json:"preserved"`
+	CleanupReason           string   `json:"cleanupReason,omitempty"`
+	Integrated              bool     `json:"integrated,omitempty"`
+	IntegratedCommit        string   `json:"integratedCommit,omitempty"`
+	IntegratedMessage       string   `json:"integratedMessage,omitempty"`
+	IntegratedBranch        string   `json:"integratedBranch,omitempty"`
+	IntegrationError        string   `json:"integrationError,omitempty"`
+	IntegrationNodeID       string   `json:"integrationNodeId,omitempty"`
+	IntegrationVerifiedHead string   `json:"integrationVerifiedHead,omitempty"`
+	IntegrationReceiptIDs   []string `json:"integrationReceiptIds,omitempty"`
 }
 
 // WorktreePrepareOptions configures host-aware worktree creation and setup execution.
@@ -203,7 +206,7 @@ func (WorktreeManager) Finalize(workspaceRoot string, h WorktreeHandle, finalSta
 
 func preserveForStatus(status string) bool {
 	switch strings.ToLower(strings.TrimSpace(status)) {
-	case "blocked", "human-gate", "stopped", "failed", "backoff":
+	case "blocked", "human-gate", "stopped", "failed", "backoff", "merge_pending":
 		return true
 	default:
 		return false

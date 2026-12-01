@@ -3,6 +3,7 @@ import { fetchWorkItemLog } from '../bridge/runtime'
 import type {
   NodeProgress,
   ProgressState,
+  WorkItemActionKind,
   WorkItemLogResponse,
   WorkItemProgress,
 } from '../types/overview'
@@ -14,6 +15,7 @@ const STATE_META: Record<ProgressState, { label: string; badgeClass: string }> =
   running: { label: '执行中', badgeClass: 'badge-primary' },
   waiting: { label: '等待依赖', badgeClass: 'badge-info' },
   blocked: { label: '已阻塞', badgeClass: 'badge-error' },
+  merge_pending: { label: '待合入', badgeClass: 'badge-warning' },
   paused: { label: '已暂停', badgeClass: 'badge-warning' },
   idle: { label: '待开始', badgeClass: 'badge-ghost' },
   done: { label: '已完成', badgeClass: 'badge-success' },
@@ -36,7 +38,29 @@ function nodeTone(status: NodeProgress['status']): DagTone {
   }
 }
 
+function nodeStatusLabel(node: NodeProgress): string {
+  switch (node.status) {
+    case 'done':
+      return node.elapsedMs > 0 ? `✓ ${formatDurationMs(node.elapsedMs)}` : '✓ 完成'
+    case 'active':
+      return '执行中'
+    case 'blocked':
+    case 'failed':
+      return node.lastFailureLabel || '阻塞'
+    case 'skipped':
+      return '已跳过'
+    default:
+      return '待调度'
+  }
+}
+
+function gateLabel(node: NodeProgress, integrationNodeId?: string): string | undefined {
+  if (node.id === integrationNodeId) return '合入节点'
+  if (node.nodeKind === 'merge_gate') return '合并门禁'
+}
+
 function defaultSelectedNodeId(item: WorkItemProgress): string | null {
+  if (item.state === 'merge_pending' && item.integrationNodeId) return item.integrationNodeId
   const active = item.nodes.find(n => n.status === 'active')
   if (active) return active.id
   const blocked = item.nodes.find(n => n.status === 'blocked' || n.status === 'failed')
@@ -136,14 +160,18 @@ function formatRunSummary(item: WorkItemProgress): string {
 
 interface WorkItemInfoModalProps {
   item: WorkItemProgress | null
+  busy: boolean
   initialTab?: ModalTab
+  onAction: (item: WorkItemProgress, action: WorkItemActionKind) => void
   onClose: () => void
   onCopy: (label: string, value: string) => Promise<boolean>
 }
 
 export const WorkItemInfoModal = memo(function WorkItemInfoModal({
   item,
+  busy,
   initialTab,
+  onAction,
   onClose,
   onCopy,
 }: WorkItemInfoModalProps) {
@@ -183,7 +211,7 @@ export const WorkItemInfoModal = memo(function WorkItemInfoModal({
     setSelectedNodeId(defaultSelectedNodeId(item))
     if (initialTab) {
       setActiveTab(initialTab)
-    } else if (item.integration) {
+    } else if (item.state === 'merge_pending' || item.integration) {
       setActiveTab('meta')
     } else if (item.nodes.some(n => n.retryCount > 0)) {
       setActiveTab('node')
@@ -272,24 +300,18 @@ export const WorkItemInfoModal = memo(function WorkItemInfoModal({
 
   const dagNodes = useMemo<DagNodeItem[]>(() => {
     if (!item) return []
-    return item.nodes.map(n => ({
-      id: n.id,
-      eyebrow: n.id,
-      tag: n.role,
-      title: n.title,
-      meta:
-        n.status === 'done'
-          ? n.elapsedMs > 0
-            ? `✓ ${formatDurationMs(n.elapsedMs)}`
-            : '✓ 完成'
-          : n.status === 'active'
-            ? '执行中'
-            : n.status === 'blocked' || n.status === 'failed'
-              ? n.lastFailureLabel || '阻塞'
-              : '待调度',
-      tone: nodeTone(n.status),
-      badge: n.retryCount > 0 ? `重试 ${n.retryCount}/${n.maxRetries}` : undefined,
-    }))
+    return item.nodes.map(node => {
+      const awaitingIntegration = item.state === 'merge_pending' && node.id === item.integrationNodeId
+      return {
+        id: node.id,
+        eyebrow: node.id,
+        tag: gateLabel(node, item.integrationNodeId) ?? node.role,
+        title: node.title,
+        meta: awaitingIntegration ? '待合入' : nodeStatusLabel(node),
+        tone: awaitingIntegration ? 'warning' : nodeTone(node.status),
+        badge: node.retryCount > 0 ? `重试 ${node.retryCount}/${node.maxRetries}` : undefined,
+      }
+    })
   }, [item])
 
   const dagEdges = useMemo<DagEdgeItem[]>(() => {
@@ -302,6 +324,12 @@ export const WorkItemInfoModal = memo(function WorkItemInfoModal({
     return item.nodes.find(n => n.id === selectedNodeId) ?? item.nodes[0]
   }, [item, selectedNodeId])
 
+  const mergePending = item?.state === 'merge_pending'
+  const selectedGateLabel = selectedNode ? gateLabel(selectedNode, item?.integrationNodeId) : undefined
+  const selectedNodeMergePending = mergePending && selectedNode?.id === item.integrationNodeId
+  const integration = item?.integration
+  const integrationFiles = integration?.status === 'conflict' ? integration.conflictFiles : integration?.dirtyFiles
+  const integrationTextClass = mergePending ? 'text-warning' : 'text-error'
   const stateMeta = item ? STATE_META[item.state] : null
   const modalStateLabel =
     item && stateMeta
@@ -415,6 +443,12 @@ export const WorkItemInfoModal = memo(function WorkItemInfoModal({
                     <span className="status status-xs status-error" />
                     阻塞
                   </span>
+                  {mergePending ? (
+                    <span className="inline-flex items-center gap-1">
+                      <span className="status status-xs status-warning" />
+                      待合入
+                    </span>
+                  ) : null}
                 </div>
               </div>
 
@@ -458,8 +492,8 @@ export const WorkItemInfoModal = memo(function WorkItemInfoModal({
                     onClick={() => setActiveTab('meta')}
                   >
                     运行信息
-                    {item.integration ? (
-                      <span className="status status-xs status-error ml-1.5" />
+                    {mergePending || integration ? (
+                      <span className={`status status-xs ml-1.5 ${mergePending ? 'status-warning' : 'status-error'}`} />
                     ) : null}
                   </button>
                 </div>
@@ -540,11 +574,16 @@ export const WorkItemInfoModal = memo(function WorkItemInfoModal({
                               {selectedNode.id}
                             </span>
                             <div className="flex items-center gap-1.5">
+                              {selectedGateLabel ? (
+                                <span className="badge badge-xs badge-ghost font-mono">{selectedGateLabel}</span>
+                              ) : null}
                               <span className="badge badge-xs badge-ghost font-mono">
                                 {selectedNode.role}
                               </span>
-                              <span className="badge badge-xs badge-soft badge-neutral font-mono">
-                                {selectedNode.status}
+                              <span className={`badge badge-xs badge-soft font-mono ${
+                                selectedNodeMergePending ? 'badge-warning' : 'badge-neutral'
+                              }`}>
+                                {selectedNodeMergePending ? '待合入' : selectedNode.status}
                               </span>
                             </div>
                           </div>
@@ -652,35 +691,39 @@ export const WorkItemInfoModal = memo(function WorkItemInfoModal({
                     )
                   ) : (
                     <div className="space-y-2">
-                      {item.integration ? (
-                        <div className="space-y-2 rounded-box border border-error/25 bg-error/8 p-3">
+                      {integration ? (
+                        <div className={`space-y-2 rounded-box border p-3 ${
+                          mergePending ? 'border-warning/25 bg-warning/8' : 'border-error/25 bg-error/8'
+                        }`}>
                           <div className="flex items-center justify-between gap-2">
-                            <span className="text-xs font-semibold text-error">
-                              {item.integration.summary}
+                            <span className={`text-xs font-semibold ${integrationTextClass}`}>
+                              {integration.summary}
                             </span>
                             <button
                               type="button"
                               className={`btn btn-xs btn-ghost shrink-0 ${
-                                copiedKey === 'integrationError' ? 'text-success' : 'text-error'
+                                copiedKey === 'integrationError' ? 'text-success' : integrationTextClass
                               }`}
                               onClick={() =>
                                 void handleCopy(
                                   'integrationError',
                                   '合入报错详情',
-                                  item.integration!.detail
+                                  integration.detail
                                 )
                               }
                             >
                               {copiedKey === 'integrationError' ? '✓ 已复制' : '复制报错'}
                             </button>
                           </div>
-                          {item.integration.conflictFiles && item.integration.conflictFiles.length > 0 ? (
+                          {integrationFiles && integrationFiles.length > 0 ? (
                             <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="text-[11px] text-base-content/60">冲突文件：</span>
-                              {item.integration.conflictFiles.map(file => (
+                              <span className="text-[11px] text-base-content/60">
+                                {integration.status === 'conflict' ? '冲突文件' : '主工作区改动'}
+                              </span>
+                              {integrationFiles.map(file => (
                                 <span
                                   key={file}
-                                  className="badge badge-xs border-error/20 bg-base-100 font-mono text-[11px]"
+                                  className="badge badge-xs border-base-300 bg-base-100 font-mono text-[11px]"
                                 >
                                   {file}
                                 </span>
@@ -688,9 +731,14 @@ export const WorkItemInfoModal = memo(function WorkItemInfoModal({
                             </div>
                           ) : null}
                           <pre className="max-h-36 overflow-auto rounded bg-base-100/90 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-base-content/85">
-                            {item.integration.detail}
+                            {integration.detail}
                           </pre>
                         </div>
+                      ) : null}
+                      {mergePending && !integration ? (
+                        <p className="rounded-box bg-warning/8 px-3 py-2 text-xs text-base-content">
+                          {item.statusLine}
+                        </p>
                       ) : null}
 
                       {item.originSessionId ? (
@@ -882,6 +930,17 @@ export const WorkItemInfoModal = memo(function WorkItemInfoModal({
             <div className="modal-action mt-3 flex shrink-0 items-center justify-between gap-2 border-t border-base-300 pt-3">
               <span className="text-xs text-success">{copiedHint ?? ''}</span>
               <div className="flex items-center gap-2">
+                {mergePending ? (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-warning btn-soft"
+                    disabled={busy || item.liveProcess}
+                    onClick={() => onAction(item, 'retry')}
+                  >
+                    {busy ? <span className="loading loading-spinner loading-xs" /> : null}
+                    重试合入
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   className={`btn btn-sm btn-ghost ${copiedKey === 'summary' ? 'text-success' : ''}`}

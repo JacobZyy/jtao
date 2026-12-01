@@ -35,6 +35,12 @@ const STATE_VISUALS: Record<ProgressState, StateVisual> = {
     statusClass: 'status-error',
     pulse: false,
   },
+  merge_pending: {
+    label: '待合入',
+    badgeClass: 'badge-warning',
+    statusClass: 'status-warning',
+    pulse: false,
+  },
   paused: {
     label: '已暂停',
     badgeClass: 'badge-warning',
@@ -111,6 +117,8 @@ function actionForItem(item: WorkItemProgress): ActionSpec | null {
       return { kind: 'start_now', label: '立即执行', btnClass: 'btn-info btn-soft' }
     case 'paused':
       return { kind: 'resume', label: '继续', btnClass: 'btn-primary btn-soft' }
+    case 'merge_pending':
+      return { kind: 'retry', label: '重试合入', btnClass: 'btn-warning btn-soft' }
     case 'blocked':
       return {
         kind: 'retry',
@@ -158,6 +166,8 @@ export const WorkItemCard = memo(function WorkItemCard({
   const badgeLabel =
     item.state === 'blocked' && integrationMeta ? integrationMeta.badgeLabel : visual.label
   const action = actionForItem(item)
+  const mergePending = item.state === 'merge_pending'
+  const integrationTextClass = mergePending ? 'text-warning' : 'text-error'
   const canCancel = item.state !== 'done' && item.state !== 'cancelled'
   const isTerminal = item.state === 'done' || item.state === 'cancelled'
 
@@ -206,6 +216,9 @@ export const WorkItemCard = memo(function WorkItemCard({
   }
 
   function handleCardKeyDown(event: React.KeyboardEvent<HTMLElement>) {
+    if (event.target !== event.currentTarget) {
+      return
+    }
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault()
       onToggleExpand(item.workspacePath, item.id)
@@ -290,7 +303,7 @@ export const WorkItemCard = memo(function WorkItemCard({
             {action && !confirmCancel ? (
               <button
                 type="button"
-                disabled={busy}
+                disabled={busy || (mergePending && item.liveProcess)}
                 className={`btn btn-xs ${action.btnClass}`}
                 onClick={event => {
                   event.stopPropagation()
@@ -460,12 +473,14 @@ export const WorkItemCard = memo(function WorkItemCard({
         {item.integration && integrationMeta ? (
           <div
             role="alert"
-            className="rounded-box border border-error/25 bg-error/8 px-3 py-2 text-xs text-base-content"
+            className={`rounded-box border px-3 py-2 text-xs text-base-content ${
+              mergePending ? 'border-warning/25 bg-warning/8' : 'border-error/25 bg-error/8'
+            }`}
             onClick={event => event.stopPropagation()}
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                <span className="font-semibold text-error">{integrationMeta.bannerTitle}</span>
+                <span className={`font-semibold ${integrationTextClass}`}>{integrationMeta.bannerTitle}</span>
                 {item.integration.targetBranch ? (
                   <span className="badge badge-xs badge-ghost font-mono">
                     {item.integration.targetBranch}
@@ -488,7 +503,7 @@ export const WorkItemCard = memo(function WorkItemCard({
                 ) : null}
                 <button
                   type="button"
-                  className="btn btn-xs btn-ghost h-6 min-h-6 px-2 text-[11px] text-error"
+                  className={`btn btn-xs btn-ghost h-6 min-h-6 px-2 text-[11px] ${integrationTextClass}`}
                   onClick={() => onInspect(item)}
                 >
                   查看报错详情
@@ -504,7 +519,7 @@ export const WorkItemCard = memo(function WorkItemCard({
                 {integrationFiles.files.map(file => (
                   <span
                     key={file}
-                    className="badge badge-xs border-error/20 bg-base-100 font-mono text-[11px] text-base-content/85"
+                    className="badge badge-xs border-base-300 bg-base-100 font-mono text-[11px] text-base-content/85"
                   >
                     {file}
                   </span>

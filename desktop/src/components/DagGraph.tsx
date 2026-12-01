@@ -1,6 +1,6 @@
 import { memo, useId, useMemo } from 'react'
 
-export type DagTone = 'done' | 'active' | 'waiting' | 'blocked' | 'pending'
+export type DagTone = 'done' | 'active' | 'waiting' | 'blocked' | 'warning' | 'pending'
 
 export interface DagNodeItem {
   id: string
@@ -164,6 +164,12 @@ const NODE_TONE_CLASSES: Record<DagTone, { card: string; accentBar: string; eyeb
     eyebrow: 'text-error',
     dot: 'status-error',
   },
+  warning: {
+    card: 'border-warning/55 bg-base-100 hover:border-warning',
+    accentBar: 'bg-warning',
+    eyebrow: 'text-warning',
+    dot: 'status-warning',
+  },
   pending: {
     card: 'border-base-300 bg-base-100/90 hover:border-base-content/30',
     accentBar: 'bg-base-300',
@@ -177,6 +183,7 @@ const EDGE_TONE_STROKE: Record<DagTone, string> = {
   active: 'text-primary',
   waiting: 'text-info/75',
   blocked: 'text-error/80',
+  warning: 'text-warning/80',
   pending: 'text-base-content/25',
 }
 
@@ -230,7 +237,7 @@ export const DagGraph = memo(function DagGraph({
           aria-hidden="true"
         >
           <defs>
-            {(['done', 'active', 'waiting', 'blocked', 'pending'] as const).map(tone => (
+            {Object.entries(EDGE_TONE_STROKE).map(([tone, stroke]) => (
               <marker
                 key={tone}
                 id={`${markerPrefix}-arrow-${tone}`}
@@ -240,7 +247,7 @@ export const DagGraph = memo(function DagGraph({
                 markerWidth="6"
                 markerHeight="6"
                 orient="auto-start-reverse"
-                className={EDGE_TONE_STROKE[tone]}
+                className={stroke}
               >
                 <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="currentColor" />
               </marker>
@@ -253,17 +260,8 @@ export const DagGraph = memo(function DagGraph({
             if (!fromNode || !toNode) {
               return null
             }
-            const tone: DagTone =
-              edge.tone ??
-              (toNode.item.tone === 'active'
-                ? 'active'
-                : fromNode.item.tone === 'done' && toNode.item.tone === 'done'
-                  ? 'done'
-                  : toNode.item.tone === 'blocked'
-                    ? 'blocked'
-                    : toNode.item.tone === 'waiting'
-                      ? 'waiting'
-                      : 'pending')
+            const targetTone = toNode.item.tone
+            const tone = edge.tone ?? (targetTone === 'done' && fromNode.item.tone !== 'done' ? 'pending' : targetTone)
 
             const startX = fromNode.x + nodeWidth
             const startY = fromNode.y + nodeHeight / 2
@@ -285,7 +283,7 @@ export const DagGraph = memo(function DagGraph({
                   fill="none"
                   stroke="currentColor"
                   strokeWidth={tone === 'active' ? 1.8 : 1.4}
-                  strokeDasharray={tone === 'active' || tone === 'waiting' ? '5 4' : undefined}
+                  strokeDasharray={tone === 'active' || tone === 'waiting' || tone === 'warning' ? '5 4' : undefined}
                   markerEnd={`url(#${markerPrefix}-arrow-${tone})`}
                 />
                 {edge.label ? (

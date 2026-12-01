@@ -1,5 +1,5 @@
 import { memo, useMemo } from 'react'
-import type { ProgressState, WorkItemProgress } from '../types/overview'
+import type { ProgressState, WorkItemDepProgress, WorkItemProgress } from '../types/overview'
 import { workItemKey } from '../utils/format'
 import { DagGraph, type DagEdgeItem, type DagNodeItem, type DagTone } from './DagGraph'
 
@@ -13,15 +13,25 @@ function workItemTone(state: ProgressState): DagTone {
       return 'waiting'
     case 'blocked':
       return 'blocked'
+    case 'merge_pending':
+      return 'warning'
     default:
       return 'pending'
   }
+}
+
+function dependencyTone(dep: WorkItemDepProgress, defaultTone: DagTone): DagTone {
+  if (dep.satisfied) return 'done'
+  if (dep.failed) return 'blocked'
+  if (dep.status === 'merge_pending') return 'warning'
+  return defaultTone
 }
 
 const STATE_LABEL: Record<ProgressState, string> = {
   running: '执行中',
   waiting: '等待依赖',
   blocked: '已阻塞',
+  merge_pending: '待合入',
   paused: '已暂停',
   idle: '待开始',
   done: '已完成',
@@ -46,7 +56,7 @@ export const WorkItemDepGraph = memo(function WorkItemDepGraph({
     }
 
     // Collect directed edges across visible items (and pull in referenced upstream items for context).
-    const involvedKeys = new Set<string>()
+    const upstreamKeys = new Set<string>()
     const rawEdges: DagEdgeItem[] = []
     const edgeSet = new Set<string>()
 
@@ -60,13 +70,12 @@ export const WorkItemDepGraph = memo(function WorkItemDepGraph({
         const edgeSig = `${fromKey}->${toKey}`
         if (edgeSet.has(edgeSig)) continue
         edgeSet.add(edgeSig)
-        involvedKeys.add(fromKey)
-        involvedKeys.add(toKey)
+        upstreamKeys.add(fromKey)
         rawEdges.push({
           from: fromKey,
           to: toKey,
           label: dep.require === 'pushed' ? '需推送' : '完成后',
-          tone: dep.satisfied ? 'done' : dep.failed ? 'blocked' : 'waiting',
+          tone: dependencyTone(dep, 'waiting'),
         })
       }
     }
@@ -87,11 +96,18 @@ export const WorkItemDepGraph = memo(function WorkItemDepGraph({
             ? '待推送'
             : STATE_LABEL[item.state],
       tone: workItemTone(item.state),
-      badge: item.integration ? '合入阻塞' : undefined,
+      badge: item.integration && item.state !== 'merge_pending' ? '合入阻塞' : undefined,
     })
 
+    for (const item of items) {
+      const key = workItemKey(item.workspacePath, item.id)
+      displayMap.set(key, toDagNode(item))
+      resolvedItemMap.set(key, item)
+    }
+
     if (crossDeps) {
-      for (const key of involvedKeys) {
+      for (const key of upstreamKeys) {
+        if (displayMap.has(key)) continue
         const found = allByKey.get(key)
         if (found) {
           displayMap.set(key, toDagNode(found))
@@ -103,22 +119,17 @@ export const WorkItemDepGraph = memo(function WorkItemDepGraph({
         for (const dep of item.dependsOn ?? []) {
           const fromKey = workItemKey(dep.workspacePath, dep.workItemId)
           if (!displayMap.has(fromKey)) {
+            const status = dep.status === 'merge_pending' ? STATE_LABEL.merge_pending : dep.status
             displayMap.set(fromKey, {
               id: fromKey,
               eyebrow: dep.projectLabel,
-              tag: dep.status,
+              tag: status,
               title: dep.title || dep.workItemId,
-              meta: dep.reason || dep.status,
-              tone: dep.satisfied ? 'done' : dep.failed ? 'blocked' : 'pending',
+              meta: dep.reason || status,
+              tone: dependencyTone(dep, 'pending'),
             })
           }
         }
-      }
-    } else {
-      for (const item of items) {
-        const key = workItemKey(item.workspacePath, item.id)
-        displayMap.set(key, toDagNode(item))
-        resolvedItemMap.set(key, item)
       }
     }
 
@@ -138,7 +149,7 @@ export const WorkItemDepGraph = memo(function WorkItemDepGraph({
             ? `展示 ${edges.length} 条工单依赖链路（点击任意工单查看内部节点 DAG 与实时日志）`
             : '当前筛选下尚无跨工单依赖连线；建单时声明 depends_on 后将自动连成有向图（点击卡片可查看工单内 DAG）'}
         </span>
-        <div className="flex items-center gap-3 text-[11px]">
+        <div className="flex flex-wrap items-center gap-3 text-[11px]">
           <span className="inline-flex items-center gap-1">
             <span className="status status-xs status-success" />
             已完成
@@ -154,6 +165,10 @@ export const WorkItemDepGraph = memo(function WorkItemDepGraph({
           <span className="inline-flex items-center gap-1">
             <span className="status status-xs status-error" />
             阻塞
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <span className="status status-xs status-warning" />
+            待合入
           </span>
         </div>
       </div>

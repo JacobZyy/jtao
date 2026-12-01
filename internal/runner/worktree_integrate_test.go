@@ -2,8 +2,10 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -274,6 +276,299 @@ func TestIntegrateWorktreeDirtyPrimaryAndConflictPreserveWorktree(t *testing.T) 
 	}
 	if resConflict.Status != "conflict" {
 		t.Fatalf("expected conflict status, got %+v", resConflict)
+	}
+}
+
+func TestInspectWorktreeCommitState(t *testing.T) {
+	for _, status := range []string{"noop", "dirty", "ready", "rebase-in-progress", "merge-commit", "invalid-base"} {
+		t.Run(status, func(t *testing.T) {
+			repo := initTestGitRepo(t)
+			source := addIntegrationTestWorktree(t, repo)
+			initialHead := integrationTestGit(t, source, "rev-parse", "HEAD")
+			writeIntegrationTestFile(t, source, ".jtao/runtime.db", "runtime")
+
+			var wantDirty []string
+			switch status {
+			case "dirty":
+				wantDirty = []string{"notes/便签\nwith space "}
+				writeIntegrationTestFile(t, source, wantDirty[0], "uncommitted")
+			case "ready":
+				commitIntegrationTestFile(t, source, "feature.txt", "feature")
+				integrationTestGit(t, source, "commit", "--allow-empty", "-m", "second commit")
+			case "rebase-in-progress":
+				commitIntegrationTestFile(t, source, "feature.txt", "feature")
+				if _, err := runGit(source, "rebase", "--exec", "false", initialHead); err == nil || !IsRebaseInProgress(source) {
+					t.Fatalf("expected a paused rebase, got %v", err)
+				}
+			case "merge-commit":
+				commitIntegrationTestFile(t, source, "feature.txt", "feature")
+				commitIntegrationTestFile(t, repo, "primary.txt", "primary")
+				integrationTestGit(t, source, "merge", "--no-ff", "--no-edit", "main")
+				integrationTestGit(t, source, "commit", "--allow-empty", "-m", "commit after merge")
+			case "invalid-base":
+				commitIntegrationTestFile(t, repo, "primary.txt", "primary")
+				initialHead = integrationTestGit(t, repo, "rev-parse", "HEAD")
+			}
+
+			wantHead := integrationTestGit(t, source, "rev-parse", "HEAD")
+			state, err := InspectWorktreeCommitState(source, initialHead)
+			if err != nil || state.Status != status || state.SourceHead != wantHead || !slices.Equal(state.DirtyFiles, wantDirty) {
+				t.Fatalf("expected %s at %s with dirty files %q, got %+v (%v)", status, wantHead, wantDirty, state, err)
+			}
+			if status == "rebase-in-progress" && !IsRebaseInProgress(source) {
+				t.Fatal("inspection modified the paused rebase")
+			}
+		})
+	}
+}
+
+func TestFastForwardPrimaryFromWorktreeIgnoresRuntimeFilesAndUsesCurrentBranch(t *testing.T) {
+	repo := initTestGitRepo(t)
+	source := addIntegrationTestWorktree(t, repo)
+	primaryHead := integrationTestGit(t, repo, "rev-parse", "HEAD")
+	commitIntegrationTestFile(t, source, "feature.txt", "feature")
+	state, err := InspectWorktreeCommitState(source, primaryHead)
+	if err != nil || state.Status != "ready" {
+		t.Fatalf("expected a ready source, got %+v (%v)", state, err)
+	}
+	integrationTestGit(t, repo, "switch", "-c", "release")
+	writeIntegrationTestFile(t, repo, ".jtao/runtime.db", "runtime")
+
+	result, err := FastForwardPrimaryFromWorktree(t.Context(), source, state.SourceHead, t.Name())
+	if err != nil || result.Status != "integrated" || result.PrimaryBranch != "release" || len(result.DirtyFiles) != 0 {
+		t.Fatalf("expected fast-forward of release with just runtime files, got %+v (%v)", result, err)
+	}
+	if result.PrimaryHeadBefore != primaryHead || result.PrimaryHeadAfter != state.SourceHead || integrationTestGit(t, repo, "rev-parse", "HEAD") != state.SourceHead {
+		t.Fatalf("unexpected HEAD transition: %+v", result)
+	}
+	if main := integrationTestGit(t, repo, "rev-parse", "main"); main != primaryHead {
+		t.Fatalf("main was advanced to %s", main)
+	}
+	assertIntegrationTestFile(t, repo, "feature.txt", "feature")
+	assertIntegrationTestFile(t, repo, ".jtao/runtime.db", "runtime")
+	assertIntegrationLockReleased(t, repo)
+
+	result, err = FastForwardPrimaryFromWorktree(t.Context(), source, state.SourceHead, t.Name())
+	if err != nil || result.Status != "noop" || result.PrimaryHeadBefore != state.SourceHead || result.PrimaryHeadAfter != state.SourceHead {
+		t.Fatalf("expected an already-integrated no-op, got %+v (%v)", result, err)
+	}
+	assertIntegrationLockReleased(t, repo)
+}
+
+func TestFastForwardPrimaryFromWorktreePreservesUnrelatedDirtyFiles(t *testing.T) {
+	repo := initTestGitRepo(t)
+	source := addIntegrationTestWorktree(t, repo)
+	primaryHead := integrationTestGit(t, repo, "rev-parse", "HEAD")
+	commitIntegrationTestFile(t, source, "feature.txt", "feature")
+	sourceHead := integrationTestGit(t, source, "rev-parse", "HEAD")
+
+	integrationTestGit(t, repo, "config", "merge.autostash", "true")
+	writeIntegrationTestFile(t, repo, "README.md", "staged edit")
+	integrationTestGit(t, repo, "add", "README.md")
+	writeIntegrationTestFile(t, repo, "README.md", "staged edit\nplus unstaged edit")
+	const untrackedPath = "notes/untracked\nwith space "
+	writeIntegrationTestFile(t, repo, untrackedPath, "untracked")
+	writeIntegrationTestFile(t, repo, ".jtao/runtime.db", "runtime")
+	stagedBefore := integrationTestGit(t, repo, "diff", "--cached", "--binary")
+	statusBefore := integrationTestGit(t, repo, "status", "--porcelain=v1", "--untracked-files=all")
+	stashBefore := integrationTestGit(t, repo, "stash", "list")
+
+	result, err := FastForwardPrimaryFromWorktree(t.Context(), source, sourceHead, t.Name())
+	if err != nil || result.Status != "integrated" || result.PrimaryHeadBefore != primaryHead || result.PrimaryHeadAfter != sourceHead || !slices.Equal(result.DirtyFiles, []string{"README.md", untrackedPath}) {
+		t.Fatalf("expected fast-forward preserving the dirty worktree, got %+v (%v)", result, err)
+	}
+	if head := integrationTestGit(t, repo, "rev-parse", "HEAD"); head != sourceHead {
+		t.Fatalf("primary HEAD = %s, want source commit %s", head, sourceHead)
+	}
+	if stagedAfter := integrationTestGit(t, repo, "diff", "--cached", "--binary"); stagedAfter != stagedBefore {
+		t.Fatalf("staged changes changed:\n%s", stagedAfter)
+	}
+	if statusAfter := integrationTestGit(t, repo, "status", "--porcelain=v1", "--untracked-files=all"); statusAfter != statusBefore {
+		t.Fatalf("dirty status changed:\n%s", statusAfter)
+	}
+	if stashAfter := integrationTestGit(t, repo, "stash", "list"); stashAfter != stashBefore {
+		t.Fatalf("stash changed: %q", stashAfter)
+	}
+	assertIntegrationTestFile(t, repo, "README.md", "staged edit\nplus unstaged edit")
+	assertIntegrationTestFile(t, repo, untrackedPath, "untracked")
+	assertIntegrationTestFile(t, repo, ".jtao/runtime.db", "runtime")
+	assertIntegrationTestFile(t, repo, "feature.txt", "feature")
+	assertIntegrationLockReleased(t, repo)
+}
+
+func TestFastForwardPrimaryFromWorktreePreservesWorktreeWhenPrimaryCannotAdvance(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		prepare    func(t *testing.T, repo, source string)
+		dirtyFiles []string
+		reason     string
+	}{
+		{
+			name: "overlap with old path of staged rename",
+			prepare: func(t *testing.T, repo, source string) {
+				commitIntegrationTestFile(t, source, "README.md", "incoming README")
+				integrationTestGit(t, repo, "mv", "README.md", "notes.md")
+			},
+			dirtyFiles: []string{"README.md", "notes.md"},
+			reason:     "overlap incoming commits",
+		},
+		{
+			name: "overlap with a path restored by a later commit",
+			prepare: func(t *testing.T, repo, source string) {
+				commitIntegrationTestFile(t, source, "README.md", "intermediate edit")
+				commitIntegrationTestFile(t, source, "README.md", "init\n")
+				writeIntegrationTestFile(t, repo, "README.md", "local edit")
+			},
+			dirtyFiles: []string{"README.md"},
+			reason:     "overlap incoming commits",
+		},
+		{
+			name: "git refuses to overwrite an ignored file",
+			prepare: func(t *testing.T, repo, source string) {
+				writeIntegrationTestFile(t, repo, ".git/info/exclude", "/feature.txt\n")
+				writeIntegrationTestFile(t, repo, "feature.txt", "local ignored file")
+				writeIntegrationTestFile(t, repo, "README.md", "local edit")
+			},
+			dirtyFiles: []string{"README.md"},
+			reason:     "fast-forward refused",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			repo := initTestGitRepo(t)
+			source := addIntegrationTestWorktree(t, repo)
+			primaryHead := integrationTestGit(t, repo, "rev-parse", "HEAD")
+			commitIntegrationTestFile(t, source, "feature.txt", "incoming feature")
+			integrationTestGit(t, repo, "config", "merge.autostash", "true")
+			test.prepare(t, repo, source)
+			sourceHead := integrationTestGit(t, source, "rev-parse", "HEAD")
+			stagedBefore := integrationTestGit(t, repo, "diff", "--cached", "--binary")
+			unstagedBefore := integrationTestGit(t, repo, "diff", "--binary")
+			stashBefore := integrationTestGit(t, repo, "stash", "list")
+
+			result, err := FastForwardPrimaryFromWorktree(t.Context(), source, sourceHead, t.Name())
+			if err != nil || result.Status != "dirty-primary" || result.PrimaryHeadBefore != primaryHead || result.CommitSHA != sourceHead || !slices.Equal(result.DirtyFiles, test.dirtyFiles) || !strings.Contains(result.Reason, test.reason) {
+				t.Fatalf("expected dirty-primary with %q and %q, got %+v (%v)", test.dirtyFiles, test.reason, result, err)
+			}
+			if head := integrationTestGit(t, repo, "rev-parse", "HEAD"); head != primaryHead {
+				t.Fatalf("primary HEAD changed to %s", head)
+			}
+			if head := integrationTestGit(t, source, "rev-parse", "HEAD"); head != sourceHead {
+				t.Fatalf("source HEAD changed to %s", head)
+			}
+			if stagedAfter := integrationTestGit(t, repo, "diff", "--cached", "--binary"); stagedAfter != stagedBefore {
+				t.Fatalf("staged changes changed:\n%s", stagedAfter)
+			}
+			if unstagedAfter := integrationTestGit(t, repo, "diff", "--binary"); unstagedAfter != unstagedBefore {
+				t.Fatalf("unstaged changes changed:\n%s", unstagedAfter)
+			}
+			if stashAfter := integrationTestGit(t, repo, "stash", "list"); stashAfter != stashBefore {
+				t.Fatalf("stash changed: %q", stashAfter)
+			}
+			if test.reason == "fast-forward refused" {
+				assertIntegrationTestFile(t, repo, "feature.txt", "local ignored file")
+			}
+			assertIntegrationTestFile(t, source, "feature.txt", "incoming feature")
+			assertIntegrationLockReleased(t, repo)
+		})
+	}
+}
+
+func TestFastForwardPrimaryFromWorktreeReturnsLatestStaleBase(t *testing.T) {
+	repo := initTestGitRepo(t)
+	source := addIntegrationTestWorktree(t, repo)
+	commitIntegrationTestFile(t, source, "feature.txt", "feature")
+	sourceHead := integrationTestGit(t, source, "rev-parse", "HEAD")
+	commitIntegrationTestFile(t, repo, "primary.txt", "concurrent primary commit")
+	latestPrimaryHead := integrationTestGit(t, repo, "rev-parse", "HEAD")
+	writeIntegrationTestFile(t, repo, "feature.txt", "overlapping primary change")
+
+	result, err := FastForwardPrimaryFromWorktree(t.Context(), source, sourceHead, t.Name())
+	if err != nil || result.Status != "stale-base" || result.PrimaryHeadBefore != latestPrimaryHead {
+		t.Fatalf("expected stale-base with latest primary HEAD %s, got %+v (%v)", latestPrimaryHead, result, err)
+	}
+	if head := integrationTestGit(t, repo, "rev-parse", "HEAD"); head != latestPrimaryHead {
+		t.Fatalf("primary HEAD changed to %s", head)
+	}
+	if head := integrationTestGit(t, source, "rev-parse", "HEAD"); head != sourceHead {
+		t.Fatalf("source HEAD changed to %s", head)
+	}
+	assertIntegrationTestFile(t, repo, "feature.txt", "overlapping primary change")
+	assertIntegrationTestFile(t, source, "feature.txt", "feature")
+	assertIntegrationLockReleased(t, repo)
+}
+
+func TestFastForwardPrimaryFromWorktreeWaitsForIntegrationLock(t *testing.T) {
+	repo := initTestGitRepo(t)
+	source := addIntegrationTestWorktree(t, repo)
+	primaryHead := integrationTestGit(t, repo, "rev-parse", "HEAD")
+	commitIntegrationTestFile(t, source, "feature.txt", "feature")
+	sourceHead := integrationTestGit(t, source, "rev-parse", "HEAD")
+	lockDir := filepath.Join(repo, ".git", DefaultIntegrationLockName)
+	release, err := acquireIntegrationLock(t.Context(), lockDir, "other-item", source, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	if result, err := FastForwardPrimaryFromWorktree(ctx, source, sourceHead, t.Name()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected to wait for the existing lock, got %+v (%v)", result, err)
+	}
+	if head := integrationTestGit(t, repo, "rev-parse", "HEAD"); head != primaryHead {
+		t.Fatalf("primary HEAD changed to %s while lock was held", head)
+	}
+	if _, err := os.Stat(lockDir); err != nil {
+		t.Fatalf("existing lock removed: %v", err)
+	}
+}
+
+func addIntegrationTestWorktree(t *testing.T, repo string) string {
+	t.Helper()
+	source := filepath.Join(t.TempDir(), "source")
+	integrationTestGit(t, repo, "worktree", "add", "--detach", source, "HEAD")
+	return source
+}
+
+func integrationTestGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	out, err := runGit(dir, args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func commitIntegrationTestFile(t *testing.T, dir, path, content string) {
+	t.Helper()
+	writeIntegrationTestFile(t, dir, path, content)
+	integrationTestGit(t, dir, "add", "--", path)
+	integrationTestGit(t, dir, "commit", "-m", "update "+path)
+}
+
+func writeIntegrationTestFile(t *testing.T, dir, path, content string) {
+	t.Helper()
+	fullPath := filepath.Join(dir, path)
+	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fullPath, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertIntegrationTestFile(t *testing.T, dir, path, want string) {
+	t.Helper()
+	content, err := os.ReadFile(filepath.Join(dir, path))
+	if err != nil || string(content) != want {
+		t.Fatalf("%s = %q, want %q (%v)", path, content, want, err)
+	}
+}
+
+func assertIntegrationLockReleased(t *testing.T, repo string) {
+	t.Helper()
+	if _, err := os.Stat(filepath.Join(repo, ".git", DefaultIntegrationLockName)); !os.IsNotExist(err) {
+		t.Fatalf("expected integration lock released, stat error: %v", err)
 	}
 }
 

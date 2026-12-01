@@ -202,149 +202,115 @@ func TestSoloWaitsForUpstreamWorkItemDependencyBeforeRunning(t *testing.T) {
 	}
 }
 
-func TestSoloAutoResolvesRebaseConflictAndVerifiesBeforeIntegrating(t *testing.T) {
+func TestSoloIntegrationRetriesConcurrentStaleBaseAndVerifiesRebasedCommit(t *testing.T) {
 	ctx := context.Background()
 	wf := workflow.NewService()
 	defer wf.Close()
 
-	repo := t.TempDir()
-	runGitCmd := func(dir string, args ...string) string {
-		t.Helper()
-		cmd := exec.Command("git", args...)
-		cmd.Dir = dir
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("git %v in %s: %v\n%s", args, dir, err, string(out))
-		}
-		return strings.TrimSpace(string(out))
-	}
-
-	runGitCmd(repo, "init", "-b", "main")
-	runGitCmd(repo, "config", "user.name", "tester")
-	runGitCmd(repo, "config", "user.email", "tester@example.com")
-	if err := os.WriteFile(filepath.Join(repo, "shared.txt"), []byte("line1\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	runGitCmd(repo, "add", ".")
-	runGitCmd(repo, "commit", "-m", "init")
-
+	repo := initSoloGitRepo(t)
+	writeSoloFile(t, repo, "shared.txt", "line1\n")
+	soloGit(t, repo, "add", "shared.txt")
+	soloGit(t, repo, "commit", "-m", "add shared file")
+	base := soloGit(t, repo, "rev-parse", "HEAD")
 	if _, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
 		WorkspaceRoot: repo,
 		ID:            "wi-conflict-auto",
 		Title:         "Auto Resolve Rebase Conflict",
-		Objective:     "Append line2 and survive concurrent primary edit",
-		Nodes: []workflow.TaskNode{
-			{
-				ID:         "n1",
-				Title:      "Update shared.txt",
-				Role:       "implementer",
-				VerifySpec: &workflow.VerifyCommandSpec{Command: "sh", Args: []string{"-c", "grep -q line2 shared.txt && grep -q line1 shared.txt"}, ExpectedExitCode: 0},
+		Nodes: []workflow.TaskNode{{
+			ID:    "n1",
+			Title: "Update shared.txt",
+			VerifySpec: &workflow.VerifyCommandSpec{
+				Command: "sh",
+				Args:    []string{"-c", "grep -qx line2 shared.txt || { echo 'feature line missing'; exit 1; }"},
 			},
-		},
+		}},
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	turnCount := 0
-	mockRunner := stubAgentRunner{
-		fn: func(_ context.Context, in runner.RunTurnInput) (runner.RunTurnResult, error) {
-			turnCount++
-			if turnCount == 1 {
-				// Edit shared.txt in isolated worktree.
-				if err := os.WriteFile(filepath.Join(in.ExecutionCwd, "shared.txt"), []byte("line1\nline2\n"), 0o644); err != nil {
-					return runner.RunTurnResult{}, err
-				}
-				// Simultaneously advance primary worktree on the exact same line to force a rebase conflict!
-				if err := os.WriteFile(filepath.Join(repo, "shared.txt"), []byte("line1\nline_primary\n"), 0o644); err != nil {
-					return runner.RunTurnResult{}, err
-				}
-				runGitCmd(repo, "add", "shared.txt")
-				runGitCmd(repo, "commit", "-m", "concurrent primary change")
-				return runner.RunTurnResult{
-					ExitCode: 0,
-					ParsedJSON: map[string]any{
-						"outcome":      "success",
-						"summary":      "added line2",
-						"nextAction":   "",
-						"evidenceRefs": []any{"file:shared.txt"},
-						"filesTouched": []any{"shared.txt"},
-						"selfReport": map[string]any{
-							"progressMade":  true,
-							"blockedReason": "",
-							"blockerKind":   "none",
-							"summary":       "added line2",
-						},
-					},
-				}, nil
+	calls := 0
+	var primaryHead string
+	mockRunner := stubAgentRunner{fn: func(_ context.Context, in runner.RunTurnInput) (runner.RunTurnResult, error) {
+		calls++
+		wt := in.ExecutionCwd
+		switch calls {
+		case 1:
+			writeSoloFile(t, wt, "shared.txt", "line1\nline2\n")
+			return soloSuccess("added line2", "file:shared.txt")
+		case 2:
+			if !strings.Contains(in.UserPrompt, "Primary HEAD at host inspection: "+base) {
+				t.Fatalf("expected original primary HEAD before the concurrent advance: %s", in.UserPrompt)
 			}
-
-			// Turn 2: Conflict resolution turn inside isolated worktree!
-			if !strings.Contains(in.UserPrompt, "Rebase Conflict Resolution") {
-				t.Fatalf("expected conflict resolution prompt on turn 2, got: %s", in.UserPrompt)
+			soloGit(t, wt, "add", "shared.txt")
+			soloGit(t, wt, "commit", "-m", "feat: add line2")
+			// Advance primary after the integrator was scheduled.
+			writeSoloFile(t, repo, "shared.txt", "line1\nline_primary\n")
+			soloGit(t, repo, "add", "shared.txt")
+			soloGit(t, repo, "commit", "-m", "concurrent primary change")
+			primaryHead = soloGit(t, repo, "rev-parse", "HEAD")
+			return soloSuccess("committed line2")
+		case 3:
+			if !strings.Contains(in.UserPrompt, "Rebase onto primary HEAD "+primaryHead) {
+				t.Fatalf("stale-base retry omitted the latest primary HEAD: %s", in.UserPrompt)
 			}
-			if !runner.IsRebaseInProgress(in.ExecutionCwd) {
-				t.Fatalf("expected git rebase to be in progress during conflict resolution turn")
+			cmd := exec.Command("git", "rebase", "--onto", primaryHead, base)
+			cmd.Dir = wt
+			if out, err := cmd.CombinedOutput(); err == nil || !runner.IsRebaseInProgress(wt) {
+				t.Fatalf("expected the integrator's rebase to hit a conflict, got %v\n%s", err, out)
 			}
-			// Preserve BOTH primary and worktree lines, then git add & git rebase --continue!
-			if err := os.WriteFile(filepath.Join(in.ExecutionCwd, "shared.txt"), []byte("line1\nline_primary\nline2\n"), 0o644); err != nil {
-				return runner.RunTurnResult{}, err
+			writeSoloFile(t, wt, "shared.txt", "line1\nline_primary\nline_typo\n")
+			soloGit(t, wt, "add", "shared.txt")
+			soloGit(t, wt, "-c", "core.editor=true", "rebase", "--continue")
+			return soloSuccess("resolved conflict with an incorrect feature line")
+		case 4:
+			if !strings.Contains(in.UserPrompt, "integration verification failed for node n1") || !strings.Contains(in.UserPrompt, "feature line missing") {
+				t.Fatalf("failed post-rebase receipt was not sent to the retry: %s", in.UserPrompt)
 			}
-			runGitCmd(in.ExecutionCwd, "add", "shared.txt")
-			cmd := exec.Command("git", "rebase", "--continue")
-			cmd.Dir = in.ExecutionCwd
-			cmd.Env = append(os.Environ(), "GIT_EDITOR=true")
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("git rebase --continue: %v\n%s", err, string(out))
+			if head := soloGit(t, repo, "rev-parse", "HEAD"); head != primaryHead {
+				t.Fatalf("failed verification advanced primary to %s", head)
 			}
-			return runner.RunTurnResult{
-				ExitCode: 0,
-				ParsedJSON: map[string]any{
-					"outcome":      "success",
-					"summary":      "resolved conflict keeping both lines",
-					"nextAction":   "",
-					"evidenceRefs": []any{"file:shared.txt"},
-					"filesTouched": []any{"shared.txt"},
-					"selfReport": map[string]any{
-						"progressMade":  true,
-						"blockedReason": "",
-						"blockerKind":   "none",
-						"summary":       "conflict resolved",
-					},
-				},
-			}, nil
-		},
-	}
+			writeSoloFile(t, wt, "shared.txt", "line1\nline_primary\nline2\n")
+			soloGit(t, wt, "add", "shared.txt")
+			soloGit(t, wt, "commit", "--amend", "--no-edit")
+			return soloSuccess("fixed feature line while keeping both changes")
+		default:
+			t.Fatalf("unexpected turn %d: %s", calls, in.UserPrompt)
+			return runner.RunTurnResult{}, nil
+		}
+	}}
 
 	svc := &SoloService{Workflow: wf}
 	res, err := svc.Run(ctx, SoloRunInput{
 		WorkspaceRoot:  repo,
 		WorkItemID:     "wi-conflict-auto",
-		Provider:       "codex",
 		UseWorktree:    true,
+		MaxIterations:  2,
 		RunnerOverride: mockRunner,
 	})
 	if err != nil {
-		t.Fatalf("Solo Run error: %v", err)
+		t.Fatalf("Solo Run: %v", err)
 	}
-	if turnCount != 2 {
-		t.Fatalf("expected 2 turns (1 impl + 1 conflict resolve), got %d", turnCount)
+	if res.Turns != 4 || res.Run.Status != "done" || res.WorkItem.Status != workflow.WorkDone || !res.Run.Worktree.Integrated || res.Run.Worktree.Path != "" {
+		t.Fatalf("expected a verified rebase and cleanup after four turns, got %+v", res)
 	}
-	if res.Run.Status != "done" || res.WorkItem.Status != workflow.WorkDone {
-		t.Fatalf("expected auto-resolved run to complete cleanly, got run=%q wi=%q note=%q", res.Run.Status, res.WorkItem.Status, res.FinalNote)
+	if content, err := os.ReadFile(filepath.Join(repo, "shared.txt")); err != nil || string(content) != "line1\nline_primary\nline2\n" {
+		t.Fatalf("expected both sides after rebase, got %q (%v)", content, err)
 	}
-	if res.Run.Worktree == nil || !res.Run.Worktree.Integrated {
-		t.Fatalf("expected integrated=true after auto conflict resolution, got %+v", res.Run.Worktree)
+	if merges := soloGit(t, repo, "rev-list", "--merges", base+"..HEAD"); merges != "" {
+		t.Fatalf("expected linear task history, got merge commits %q", merges)
 	}
-	finalContent, err := os.ReadFile(filepath.Join(repo, "shared.txt"))
-	if err != nil {
-		t.Fatal(err)
+	snap, err := InspectRun(ctx, wf, repo, res.Run.ID, "")
+	if err != nil || len(snap.Turns) != 4 {
+		t.Fatalf("read turns: %+v (%v)", snap, err)
 	}
-	if string(finalContent) != "line1\nline_primary\nline2\n" {
-		t.Fatalf("expected merged content preserving both sides, got %q", string(finalContent))
-	}
-	// Verify linear history (no merge commits).
-	merges := runGitCmd(repo, "rev-list", "--merges", "HEAD")
-	if merges != "" {
-		t.Fatalf("expected strictly linear history with zero merge commits, got %q", merges)
+	for _, check := range []struct{ turn, exitCode int }{{0, 0}, {2, 1}, {3, 0}} {
+		turn := snap.Turns[check.turn]
+		if len(turn.ReceiptIDs) != 1 {
+			t.Fatalf("expected a real receipt for turn %d, got %+v", check.turn+1, turn)
+		}
+		rec, err := wf.GetReceipt(ctx, repo, turn.ReceiptIDs[0])
+		if err != nil || rec == nil || rec.NodeID != "n1" || rec.ExitCode != check.exitCode || rec.Cwd == repo {
+			t.Fatalf("unexpected verification receipt on turn %d: %+v (%v)", check.turn+1, rec, err)
+		}
 	}
 }

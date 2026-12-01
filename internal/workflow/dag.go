@@ -576,6 +576,15 @@ func (s *SQLiteService) ClaimNode(ctx context.Context, workspaceRoot, workItemID
 // SubmitNodeResult validates the one-time execution token, evidence refs, and optional
 // real command receipt, then transitions the DAG cleanly.
 func (s *SQLiteService) SubmitNodeResult(ctx context.Context, in SubmitNodeResultInput) (AdvanceNodeResult, error) {
+	return s.submitNodeResult(ctx, in, false)
+}
+
+// SkipIntegrationNode completes a claimed integration gate when the host finds no work to integrate.
+func (s *SQLiteService) SkipIntegrationNode(ctx context.Context, in SubmitNodeResultInput) (AdvanceNodeResult, error) {
+	return s.submitNodeResult(ctx, in, true)
+}
+
+func (s *SQLiteService) submitNodeResult(ctx context.Context, in SubmitNodeResultInput, skipIntegration bool) (AdvanceNodeResult, error) {
 	detail, err := s.GetWorkItem(ctx, in.WorkspaceRoot, in.WorkItemID)
 	if err != nil {
 		return AdvanceNodeResult{}, err
@@ -603,6 +612,13 @@ func (s *SQLiteService) SubmitNodeResult(ctx context.Context, in SubmitNodeResul
 		if err := ValidateEvidenceRef(ref); err != nil {
 			return AdvanceNodeResult{}, err
 		}
+	}
+
+	if skipIntegration {
+		if node.NodeKind != NodeKindMergeGate {
+			return AdvanceNodeResult{}, fmt.Errorf("node %s is not an integration gate", node.ID)
+		}
+		return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, NodeSkipped, node.RetryCount, evidence, in.Handoff, DecisionContinue, in.Summary)
 	}
 
 	status := strings.ToLower(strings.TrimSpace(in.Status))

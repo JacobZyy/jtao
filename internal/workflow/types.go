@@ -67,12 +67,13 @@ type PolicyDecision struct {
 type WorkItemStatus string
 
 const (
-	WorkActive    WorkItemStatus = "active"
-	WorkApproved  WorkItemStatus = "approved"
-	WorkExecuting WorkItemStatus = "executing"
-	WorkDone      WorkItemStatus = "done"
-	WorkBlocked   WorkItemStatus = "blocked"
-	WorkCancelled WorkItemStatus = "cancelled"
+	WorkActive       WorkItemStatus = "active"
+	WorkApproved     WorkItemStatus = "approved"
+	WorkExecuting    WorkItemStatus = "executing"
+	WorkMergePending WorkItemStatus = "merge_pending"
+	WorkDone         WorkItemStatus = "done"
+	WorkBlocked      WorkItemStatus = "blocked"
+	WorkCancelled    WorkItemStatus = "cancelled"
 )
 
 // NodeStatus represents the lifecycle state of a single DAG node.

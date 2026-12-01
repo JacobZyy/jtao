@@ -152,6 +152,10 @@ func EvaluateWorkItemDependencies(
 			itemStatus.Status = "running"
 			itemStatus.Reason = "上游执行中"
 			waitingParts = append(waitingParts, fmt.Sprintf("%s/%s（执行中）", filepath.Base(depWS), dep.WorkItemID))
+		case upDetail.Status == workflow.WorkMergePending:
+			itemStatus.Status = string(workflow.WorkMergePending)
+			itemStatus.Reason = "等待上游工单合入主分支"
+			waitingParts = append(waitingParts, fmt.Sprintf("%s/%s（待合入）", filepath.Base(depWS), dep.WorkItemID))
 		case upDetail.Status == workflow.WorkBlocked || (upSnap != nil && (upSnap.Run.Status == "blocked" || upSnap.Run.Status == "failed" || upSnap.Run.Status == "human-gate")):
 			itemStatus.Status = "blocked"
 			itemStatus.Reason = "上游已阻塞"

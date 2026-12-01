@@ -2,12 +2,15 @@ export type ProgressState =
   | 'running'
   | 'waiting'
   | 'blocked'
+  | 'merge_pending'
   | 'paused'
   | 'idle'
   | 'done'
   | 'cancelled'
 
 export type NodeStatus = 'pending' | 'active' | 'done' | 'blocked' | 'skipped' | 'failed'
+
+export type NodeKind = 'task' | 'phase' | 'merge_gate'
 
 export interface WorkspaceSummary {
   path: string
@@ -21,6 +24,7 @@ export interface OverviewCounts {
   running: number
   waiting: number
   blocked: number
+  mergePending: number
   paused: number
   idle: number
   done: number
@@ -45,6 +49,7 @@ export interface NodeProgress {
   id: string
   title: string
   role: string
+  nodeKind: NodeKind
   status: NodeStatus
   elapsedMs: number
   startedAt?: string
@@ -135,6 +140,7 @@ export interface WorkItemProgress {
   statusLine: string
   commit?: WorkItemCommit
   integration?: WorkItemIntegration
+  integrationNodeId?: string
   dependsOn?: WorkItemDepProgress[]
   updatedAt: string
   nodes: NodeProgress[]

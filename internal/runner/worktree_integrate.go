@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -36,9 +37,9 @@ type IntegrateWorktreeInput struct {
 	LockWaitTimeout time.Duration
 }
 
-// IntegrateWorktreeResult reports the exact outcome of S5 commit & rebase integration.
+// IntegrateWorktreeResult reports the outcome of advancing the primary worktree.
 type IntegrateWorktreeResult struct {
-	Status            string   `json:"status"` // integrated | noop | blocked | conflict
+	Status            string   `json:"status"` // integrated | noop | blocked | conflict | dirty-primary | stale-base
 	CommitSHA         string   `json:"commitSha,omitempty"`
 	CommitMessage     string   `json:"commitMessage,omitempty"`
 	PrimaryBranch     string   `json:"primaryBranch,omitempty"`
@@ -46,7 +47,19 @@ type IntegrateWorktreeResult struct {
 	PrimaryHeadAfter  string   `json:"primaryHeadAfter,omitempty"`
 	CommittedFiles    []string `json:"committedFiles,omitempty"`
 	ConflictFiles     []string `json:"conflictFiles,omitempty"`
+	DirtyFiles        []string `json:"dirtyFiles,omitempty"`
 	Reason            string   `json:"reason,omitempty"`
+}
+
+// WorktreeCommitState reports whether a source worktree is ready for integration.
+type WorktreeCommitState struct {
+	Status      string   `json:"status"` // ready | noop | dirty | rebase-in-progress | merge-commit | invalid-base | runtime-files
+	SourceHead  string   `json:"sourceHead"`
+	Base        string   `json:"base,omitempty"`
+	PrimaryHead string   `json:"primaryHead,omitempty"`
+	Rebased     bool     `json:"rebased,omitempty"`
+	DirtyFiles  []string `json:"dirtyFiles,omitempty"`
+	Reason      string   `json:"reason,omitempty"`
 }
 
 // PushWorktreeResult reports the outcome of pushing a repository's primary worktree branch.
@@ -214,6 +227,283 @@ type integrationLockOwner struct {
 	WorkItemID string `json:"workItemId"`
 	Worktree   string `json:"worktree"`
 	AcquiredAt string `json:"acquiredAt"`
+}
+
+// InspectWorktreeCommitState checks the worktree and its commits since initialHead.
+// A ready result pins the source commit that can be passed to FastForwardPrimaryFromWorktree.
+func InspectWorktreeCommitState(sourceDir, initialHead string) (WorktreeCommitState, error) {
+	return inspectWorktreeCommitState(sourceDir, initialHead, "")
+}
+
+// InspectWorktreeForIntegration checks only task commits, excluding primary commits
+// already incorporated by a rebase.
+func InspectWorktreeForIntegration(h WorktreeHandle) (WorktreeCommitState, error) {
+	primaryDir, err := ResolvePrimaryWorktree(h.Path)
+	if err != nil {
+		return WorktreeCommitState{}, err
+	}
+	primaryHead, err := runGit(primaryDir, "rev-parse", "--verify", "HEAD")
+	if err != nil {
+		return WorktreeCommitState{}, fmt.Errorf("read primary HEAD: %w", err)
+	}
+	return inspectWorktreeCommitState(h.Path, h.InitialHead, primaryHead)
+}
+
+func inspectWorktreeCommitState(sourceDir, initialHead, primaryHead string) (WorktreeCommitState, error) {
+	if strings.TrimSpace(sourceDir) == "" {
+		return WorktreeCommitState{}, fmt.Errorf("source worktree path is required")
+	}
+	sourceHead, err := runGit(sourceDir, "rev-parse", "--verify", "HEAD")
+	if err != nil {
+		return WorktreeCommitState{}, fmt.Errorf("read source HEAD: %w", err)
+	}
+	state := WorktreeCommitState{SourceHead: sourceHead, Base: initialHead, PrimaryHead: primaryHead}
+	if IsRebaseInProgress(sourceDir) {
+		state.Status = "rebase-in-progress"
+		state.Reason = "source worktree has an unfinished rebase"
+		return state, nil
+	}
+	state.DirtyFiles, err = listIntegrationDirtyFiles(sourceDir)
+	if err != nil {
+		return state, fmt.Errorf("inspect source worktree status: %w", err)
+	}
+	base, err := runGit(sourceDir, "rev-parse", "--verify", "--end-of-options", initialHead+"^{commit}")
+	if err != nil {
+		return state, fmt.Errorf("resolve initial HEAD: %w", err)
+	}
+	ancestor, err := gitCommitIsAncestor(sourceDir, base, sourceHead)
+	if err != nil {
+		return state, err
+	}
+	if primaryHead != "" && sourceHead != base {
+		shared, err := worktreeMergeBase(sourceDir, primaryHead, sourceHead)
+		if err != nil {
+			return state, err
+		}
+		if shared != "" && shared != base {
+			advanced, err := gitCommitIsAncestor(sourceDir, base, shared)
+			if err != nil {
+				return state, err
+			}
+			if advanced || (!ancestor && shared == primaryHead) {
+				base, ancestor = shared, true
+				state.Rebased = true
+			}
+		}
+	}
+	state.Base = base
+	if len(state.DirtyFiles) > 0 {
+		state.Status = "dirty"
+		state.Reason = "source worktree has uncommitted changes"
+		return state, nil
+	}
+	if sourceHead == base {
+		state.Status = "noop"
+		state.Reason = "no file changes or commits to integrate"
+		return state, nil
+	}
+	if !ancestor {
+		state.Status = "invalid-base"
+		state.Reason = fmt.Sprintf("source HEAD %s does not descend from initial HEAD %s", shortSHA(sourceHead), shortSHA(base))
+		return state, nil
+	}
+	mergeCommit, err := runGit(sourceDir, "rev-list", "--merges", "--max-count=1", base+".."+sourceHead)
+	if err != nil {
+		return state, fmt.Errorf("inspect source commit history: %w", err)
+	}
+	if mergeCommit != "" {
+		state.Status = "merge-commit"
+		state.Reason = fmt.Sprintf("source history contains merge commit %s", shortSHA(mergeCommit))
+		return state, nil
+	}
+	if primaryHead != "" {
+		runtimeCommit, err := runGit(sourceDir, "log", "--format=%H", "--max-count=1", base+".."+sourceHead, "--", ".jtao")
+		if err != nil {
+			return state, fmt.Errorf("inspect task commits for .jtao paths: %w", err)
+		}
+		if runtimeCommit != "" {
+			state.Status = "runtime-files"
+			state.Reason = fmt.Sprintf("task commit %s contains .jtao runtime files", shortSHA(runtimeCommit))
+			return state, nil
+		}
+		if !state.Rebased {
+			reflog, err := runGit(sourceDir, "reflog", "show", "--format=%gs", "HEAD")
+			if err != nil {
+				return state, fmt.Errorf("inspect worktree HEAD reflog: %w", err)
+			}
+			for entry := range strings.SplitSeq(reflog, "\n") {
+				if strings.HasPrefix(entry, "rebase ") || strings.HasPrefix(entry, "rebase:") {
+					state.Rebased = true
+					break
+				}
+			}
+		}
+	}
+	state.Status = "ready"
+	return state, nil
+}
+
+func worktreeMergeBase(dir, a, b string) (string, error) {
+	base, err := runGit(dir, "merge-base", a, b)
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		return "", nil
+	}
+	return base, err
+}
+
+// FastForwardPrimaryFromWorktree advances the primary worktree to a verified source commit.
+// A stale base or dirty-primary result leaves the source available for another attempt.
+func FastForwardPrimaryFromWorktree(ctx context.Context, sourceDir, sourceHead, workItemID string) (IntegrateWorktreeResult, error) {
+	primaryDir, err := ResolvePrimaryWorktree(sourceDir)
+	if err != nil {
+		return IntegrateWorktreeResult{}, err
+	}
+	commonDir, err := ResolveGitCommonDir(primaryDir)
+	if err != nil {
+		return IntegrateWorktreeResult{}, fmt.Errorf("resolve git common dir: %w", err)
+	}
+	commit, err := runGit(sourceDir, "rev-parse", "--verify", "--end-of-options", sourceHead+"^{commit}")
+	if err != nil {
+		return IntegrateWorktreeResult{}, fmt.Errorf("resolve source commit: %w", err)
+	}
+	lockDir := filepath.Join(commonDir, DefaultIntegrationLockName)
+	releaseLock, err := acquireIntegrationLock(ctx, lockDir, workItemID, sourceDir, defaultLockWaitTimeout)
+	if err != nil {
+		return IntegrateWorktreeResult{CommitSHA: commit}, fmt.Errorf("acquire integration lock: %w", err)
+	}
+	defer releaseLock()
+
+	result, err := inspectFastForwardTarget(primaryDir, commit)
+	if err != nil || result.Status != "" {
+		return result, err
+	}
+	if len(result.DirtyFiles) > 0 {
+		overlap, err := integrationPathsOverlap(primaryDir, result.PrimaryHeadBefore, commit, result.DirtyFiles)
+		if err != nil {
+			return result, err
+		}
+		if overlap {
+			result.Status = "dirty-primary"
+			result.Reason = fmt.Sprintf("primary worktree has uncommitted changes that overlap incoming commits (%s)", summarizeFileList(result.DirtyFiles))
+			return result, nil
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	_, advanceErr := runGit(primaryDir, "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", commit)
+	if advanceErr == nil {
+		result.PrimaryHeadAfter, err = runGit(primaryDir, "rev-parse", "HEAD")
+		if err != nil {
+			return result, fmt.Errorf("read primary HEAD after fast-forward: %w", err)
+		}
+		if result.PrimaryHeadAfter == commit {
+			result.Status = "integrated"
+			result.Reason = fmt.Sprintf("fast-forwarded %s to %s", result.PrimaryBranch, shortSHA(commit))
+			return result, nil
+		}
+		advanceErr = fmt.Errorf("primary HEAD is %s, expected %s", shortSHA(result.PrimaryHeadAfter), shortSHA(commit))
+	}
+
+	// Git operations outside the shared lock can change the HEAD or index before the update.
+	latest, err := inspectFastForwardTarget(primaryDir, commit)
+	if err != nil {
+		return result, fmt.Errorf("fast-forward primary worktree: %w", errors.Join(advanceErr, err))
+	}
+	if latest.Status != "" {
+		return latest, nil
+	}
+	if len(latest.DirtyFiles) > 0 {
+		latest.Status = "dirty-primary"
+		latest.Reason = fmt.Sprintf("fast-forward refused with uncommitted primary changes: %v", advanceErr)
+		return latest, nil
+	}
+	return latest, fmt.Errorf("fast-forward primary worktree: %w", advanceErr)
+}
+
+func inspectFastForwardTarget(primaryDir, commit string) (IntegrateWorktreeResult, error) {
+	result := IntegrateWorktreeResult{CommitSHA: commit, CommitMessage: readCommitSubject(primaryDir, commit)}
+	branch, head, err := readPrimaryWorktreeHead(primaryDir)
+	if err != nil {
+		return result, err
+	}
+	result.PrimaryBranch, result.PrimaryHeadBefore = branch, head
+	result.DirtyFiles, err = listIntegrationDirtyFiles(primaryDir)
+	if err != nil {
+		return result, fmt.Errorf("inspect primary worktree status: %w", err)
+	}
+	if head == commit {
+		result.Status = "noop"
+		result.PrimaryHeadAfter = commit
+		result.Reason = "primary worktree is already at the source commit"
+		return result, nil
+	}
+	ancestor, err := gitCommitIsAncestor(primaryDir, head, commit)
+	if err != nil {
+		return result, err
+	}
+	if !ancestor {
+		alreadyIntegrated, err := gitCommitIsAncestor(primaryDir, commit, head)
+		if err != nil {
+			return result, err
+		}
+		if alreadyIntegrated {
+			result.Status = "noop"
+			result.PrimaryHeadAfter = head
+			result.Reason = "source commit is already in primary history"
+			return result, nil
+		}
+		result.Status = "stale-base"
+		result.Reason = fmt.Sprintf("primary HEAD %s is not an ancestor of source commit %s", shortSHA(head), shortSHA(commit))
+	}
+	return result, nil
+}
+
+func gitCommitIsAncestor(dir, ancestor, descendant string) (bool, error) {
+	_, err := runGit(dir, "merge-base", "--is-ancestor", ancestor, descendant)
+	if err == nil {
+		return true, nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		return false, nil
+	}
+	return false, err
+}
+
+func listIntegrationDirtyFiles(dir string) ([]string, error) {
+	// Keep both sides of renames and individual untracked paths for the overlap check.
+	raw, err := runGitRaw(dir, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--ignore-submodules=none", "--", ":(top,exclude,literal).jtao")
+	if err != nil {
+		return nil, err
+	}
+	var files []string
+	for entry := range strings.SplitSeq(raw, "\x00") {
+		if len(entry) > 3 {
+			files = append(files, entry[3:])
+		}
+	}
+	return files, nil
+}
+
+func integrationPathsOverlap(dir, primaryHead, sourceHead string, dirtyFiles []string) (bool, error) {
+	// Inspect each commit, including paths changed and later restored in the incoming range.
+	raw, err := runGitRaw(dir, "log", "--format=", "--no-show-signature", "--name-only", "-z", "--no-renames", "--diff-merges=first-parent", primaryHead+".."+sourceHead, "--")
+	if err != nil {
+		return false, fmt.Errorf("list incoming commit paths: %w", err)
+	}
+	for incoming := range strings.SplitSeq(raw, "\x00") {
+		if incoming == "" {
+			continue
+		}
+		for _, dirty := range dirtyFiles {
+			if incoming == dirty || strings.HasPrefix(incoming, dirty+"/") || strings.HasPrefix(dirty, incoming+"/") {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 // IntegrateWorktree commits any pending worktree edits, acquires the repository integration lock,
@@ -630,19 +920,27 @@ func isCommitMessageHookError(err error) bool {
 }
 
 func inspectPrimaryWorktree(primaryDir string) (branch, head string, dirtyFiles []string, err error) {
-	branch, err = runGit(primaryDir, "symbolic-ref", "--quiet", "--short", "HEAD")
-	if err != nil || strings.TrimSpace(branch) == "" {
-		return "", "", nil, fmt.Errorf("primary worktree is detached or not on a branch; check out a branch before integrating")
-	}
-	head, err = runGit(primaryDir, "rev-parse", "HEAD")
+	branch, head, err = readPrimaryWorktreeHead(primaryDir)
 	if err != nil {
-		return "", "", nil, fmt.Errorf("read primary HEAD: %w", err)
+		return "", "", nil, err
 	}
 	dirtyFiles, err = listPorcelainFiles(primaryDir)
 	if err != nil {
 		return "", "", nil, fmt.Errorf("inspect primary worktree status: %w", err)
 	}
 	return branch, head, dirtyFiles, nil
+}
+
+func readPrimaryWorktreeHead(primaryDir string) (branch, head string, err error) {
+	branch, err = runGit(primaryDir, "symbolic-ref", "--quiet", "--short", "HEAD")
+	if err != nil || strings.TrimSpace(branch) == "" {
+		return "", "", fmt.Errorf("primary worktree is detached or not on a branch; check out a branch before integrating")
+	}
+	head, err = runGit(primaryDir, "rev-parse", "HEAD")
+	if err != nil {
+		return "", "", fmt.Errorf("read primary HEAD: %w", err)
+	}
+	return branch, head, nil
 }
 
 func acquireIntegrationLock(ctx context.Context, lockDir, workItemID, worktreePath string, timeout time.Duration) (func(), error) {
@@ -746,34 +1044,6 @@ func summarizeFileList(files []string) string {
 	return fmt.Sprintf("%s (+%d more)", strings.Join(files[:3], ", "), len(files)-3)
 }
 
-// StartRebaseForResolution starts `git rebase --onto ontoCommit baseCommit sourceHead`
-// inside the isolated worktree without aborting on conflict so an agent can resolve markers.
-// Returns (resolvedCleanly, conflictFiles, err).
-func StartRebaseForResolution(sourceDir, ontoCommit, baseCommit, sourceHead string) (bool, []string, error) {
-	if strings.TrimSpace(sourceDir) == "" || strings.TrimSpace(ontoCommit) == "" || strings.TrimSpace(sourceHead) == "" {
-		return false, nil, fmt.Errorf("sourceDir, ontoCommit, and sourceHead are required")
-	}
-	if strings.TrimSpace(baseCommit) == "" {
-		baseCommit = sourceHead
-	}
-	// Clean any stale rebase state before starting.
-	if IsRebaseInProgress(sourceDir) {
-		_, _ = runGit(sourceDir, "rebase", "--abort")
-	}
-	out, err := runGit(sourceDir, "rebase", "--onto", ontoCommit, baseCommit, sourceHead)
-	if err == nil {
-		return true, nil, nil
-	}
-	files := listConflictedFiles(sourceDir)
-	if len(files) == 0 {
-		files = parseConflictFilesFromOutput(out + "\n" + err.Error())
-	}
-	if !IsRebaseInProgress(sourceDir) && len(files) == 0 {
-		return false, nil, err
-	}
-	return false, files, nil
-}
-
 // IsRebaseInProgress reports whether dir currently has an unfinished git rebase.
 func IsRebaseInProgress(dir string) bool {
 	gitDir, err := runGit(dir, "rev-parse", "--git-dir")
@@ -789,49 +1059,6 @@ func IsRebaseInProgress(dir string) bool {
 		}
 	}
 	return false
-}
-
-// VerifyRebaseResolved verifies that no rebase is still in progress, the isolated worktree
-// has no uncommitted/unmerged files, and ontoCommit is an ancestor of the new HEAD.
-func VerifyRebaseResolved(sourceDir, ontoCommit string) (string, error) {
-	if IsRebaseInProgress(sourceDir) {
-		return "", fmt.Errorf("git rebase is still in progress in %s", sourceDir)
-	}
-	if unmerged := listConflictedFiles(sourceDir); len(unmerged) > 0 {
-		return "", fmt.Errorf("unmerged conflict files remain: %s", summarizeFileList(unmerged))
-	}
-	dirty, err := listPorcelainFiles(sourceDir)
-	if err != nil {
-		return "", fmt.Errorf("inspect worktree status after conflict resolution: %w", err)
-	}
-	if len(dirty) > 0 {
-		return "", fmt.Errorf("worktree still has uncommitted files after conflict resolution: %s", summarizeFileList(dirty))
-	}
-	newHead, err := runGit(sourceDir, "rev-parse", "HEAD")
-	if err != nil || strings.TrimSpace(newHead) == "" {
-		return "", fmt.Errorf("read resolved worktree HEAD: %w", err)
-	}
-	if strings.TrimSpace(ontoCommit) != "" {
-		if _, ancErr := runGit(sourceDir, "merge-base", "--is-ancestor", ontoCommit, newHead); ancErr != nil {
-			return "", fmt.Errorf("resolved HEAD %s does not descend from primary HEAD %s", shortSHA(newHead), shortSHA(ontoCommit))
-		}
-	}
-	return newHead, nil
-}
-
-// AbortAndResetWorktree aborts any active rebase and restores the isolated worktree
-// cleanly back to resetHead so no broken conflict markers remain.
-func AbortAndResetWorktree(sourceDir, resetHead string) error {
-	if IsRebaseInProgress(sourceDir) {
-		_, _ = runGit(sourceDir, "rebase", "--abort")
-	}
-	if strings.TrimSpace(resetHead) != "" {
-		if _, err := runGit(sourceDir, "checkout", "--detach", "--force", resetHead); err != nil {
-			return err
-		}
-		_, _ = runGit(sourceDir, "reset", "--hard", resetHead)
-	}
-	return nil
 }
 
 func listConflictedFiles(dir string) []string {

@@ -18,13 +18,14 @@ import (
 type ProgressState string
 
 const (
-	StateRunning   ProgressState = "running"
-	StateWaiting   ProgressState = "waiting"
-	StateBlocked   ProgressState = "blocked"
-	StatePaused    ProgressState = "paused"
-	StateIdle      ProgressState = "idle"
-	StateDone      ProgressState = "done"
-	StateCancelled ProgressState = "cancelled"
+	StateRunning      ProgressState = "running"
+	StateWaiting      ProgressState = "waiting"
+	StateBlocked      ProgressState = "blocked"
+	StateMergePending ProgressState = "merge_pending"
+	StatePaused       ProgressState = "paused"
+	StateIdle         ProgressState = "idle"
+	StateDone         ProgressState = "done"
+	StateCancelled    ProgressState = "cancelled"
 )
 
 // OverviewSnapshot is the read-only global progress view across registered workspaces.
@@ -45,15 +46,16 @@ type WorkspaceSummary struct {
 
 // OverviewCounts aggregates unarchived WorkItems by derived ProgressState, plus Archived count.
 type OverviewCounts struct {
-	Total     int `json:"total"`
-	Running   int `json:"running"`
-	Waiting   int `json:"waiting"`
-	Blocked   int `json:"blocked"`
-	Paused    int `json:"paused"`
-	Idle      int `json:"idle"`
-	Done      int `json:"done"`
-	Cancelled int `json:"cancelled"`
-	Archived  int `json:"archived"`
+	Total        int `json:"total"`
+	Running      int `json:"running"`
+	Waiting      int `json:"waiting"`
+	Blocked      int `json:"blocked"`
+	MergePending int `json:"mergePending"`
+	Paused       int `json:"paused"`
+	Idle         int `json:"idle"`
+	Done         int `json:"done"`
+	Cancelled    int `json:"cancelled"`
+	Archived     int `json:"archived"`
 }
 
 // WorkItemCommit summarizes the Git commit produced by a WorkItem's isolated worktree integration.
@@ -66,7 +68,7 @@ type WorkItemCommit struct {
 	Pushed     bool   `json:"pushed"`
 }
 
-// WorkItemIntegration describes a blocked or conflicted post-completion worktree integration.
+// WorkItemIntegration explains why a worktree integration could not finish.
 type WorkItemIntegration struct {
 	Status        string   `json:"status"` // conflict | dirty-primary | blocked
 	Summary       string   `json:"summary"`
@@ -92,7 +94,7 @@ type WorkItemDepProgress struct {
 	WorkItemID    string `json:"workItemId"`
 	Title         string `json:"title,omitempty"`
 	Require       string `json:"require"` // done | pushed
-	Status        string `json:"status"`  // running | waiting | blocked | paused | idle | done | cancelled | missing
+	Status        string `json:"status"`  // running | waiting | blocked | merge_pending | paused | idle | done | cancelled | missing
 	Satisfied     bool   `json:"satisfied"`
 	Failed        bool   `json:"failed"`
 	Pushed        bool   `json:"pushed"`
@@ -136,6 +138,7 @@ type WorkItemProgress struct {
 	StatusLine           string                  `json:"statusLine"`
 	Commit               *WorkItemCommit         `json:"commit,omitempty"`
 	Integration          *WorkItemIntegration    `json:"integration,omitempty"`
+	IntegrationNodeID    string                  `json:"integrationNodeId,omitempty"`
 	DependsOn            []WorkItemDepProgress   `json:"dependsOn,omitempty"`
 	UpdatedAt            string                  `json:"updatedAt"`
 	Nodes                []NodeProgress          `json:"nodes"`
@@ -161,6 +164,7 @@ type NodeProgress struct {
 	ID               string              `json:"id"`
 	Title            string              `json:"title"`
 	Role             string              `json:"role"`
+	NodeKind         workflow.NodeKind   `json:"nodeKind"`
 	Status           workflow.NodeStatus `json:"status"`
 	ElapsedMs        int64               `json:"elapsedMs"`
 	StartedAt        string              `json:"startedAt,omitempty"`
@@ -358,6 +362,7 @@ func buildWorkItemProgress(
 			ID:            n.ID,
 			Title:         n.Title,
 			Role:          n.Role,
+			NodeKind:      n.NodeKind,
 			Status:        n.Status,
 			ElapsedMs:     timing.elapsedMs,
 			StartedAt:     timing.activeStartedAt,
@@ -460,6 +465,7 @@ func buildWorkItemProgress(
 			out.LogPath = strings.TrimSpace(runSnap.LogPath)
 		}
 		if wt := runSnap.Run.Worktree; wt != nil {
+			out.IntegrationNodeID = wt.IntegrationNodeID
 			if strings.TrimSpace(wt.Path) != "" {
 				out.WorktreePath = strings.TrimSpace(wt.Path)
 			}
@@ -650,6 +656,9 @@ func deriveProgressState(detail workflow.WorkItemDetail, runSnap *scheduler.RunS
 	if detail.Status == workflow.WorkCancelled {
 		return StateCancelled
 	}
+	if runSnap != nil && runSnap.Run.Status == string(workflow.WorkMergePending) {
+		return StateMergePending
+	}
 	if runSnap != nil && runSnap.LiveProcess {
 		if runSnap.Run.Status == "waiting" {
 			return StateWaiting
@@ -687,6 +696,15 @@ func deriveStatusLine(
 			return strings.TrimSpace(runSnap.Run.SummaryText)
 		}
 		return "等待前置依赖工单完成"
+
+	case StateMergePending:
+		if integration != nil {
+			return integration.Summary
+		}
+		if runSnap != nil && strings.TrimSpace(runSnap.Run.SummaryText) != "" {
+			return strings.TrimSpace(runSnap.Run.SummaryText)
+		}
+		return "隔离工作区已提交，待合入主工作区"
 
 	case StateRunning:
 		if len(activeNodes) == 1 {
@@ -756,6 +774,8 @@ func incrementCounts(c *OverviewCounts, state ProgressState) {
 		c.Waiting++
 	case StateBlocked:
 		c.Blocked++
+	case StateMergePending:
+		c.MergePending++
 	case StatePaused:
 		c.Paused++
 	case StateIdle:
@@ -775,16 +795,18 @@ func stateSortRank(state ProgressState) int {
 		return 1
 	case StateBlocked:
 		return 2
-	case StatePaused:
+	case StateMergePending:
 		return 3
-	case StateIdle:
+	case StatePaused:
 		return 4
-	case StateDone:
+	case StateIdle:
 		return 5
-	case StateCancelled:
+	case StateDone:
 		return 6
-	default:
+	case StateCancelled:
 		return 7
+	default:
+		return 8
 	}
 }
 
@@ -885,6 +907,16 @@ func buildWorkItemIntegration(
 
 	lower := strings.ToLower(raw)
 	switch {
+	case strings.Contains(lower, "primary worktree has uncommitted changes") ||
+		strings.Contains(lower, "primary worktree became dirty") ||
+		strings.HasPrefix(lower, "fast-forward refused with uncommitted primary changes:"):
+		info.Status = "dirty-primary"
+		info.DirtyFiles = extractDirtyFiles(raw)
+		if targetBranch != "" {
+			info.Summary = fmt.Sprintf("主工作区（%s）存在未提交改动，已暂停合入", targetBranch)
+		} else {
+			info.Summary = "主工作区存在未提交改动，已暂停合入"
+		}
 	case strings.Contains(lower, "conflict") || strings.Contains(lower, "could not apply"):
 		info.Status = "conflict"
 		info.ConflictFiles = extractConflictFiles(raw)
@@ -896,14 +928,6 @@ func buildWorkItemIntegration(
 			info.Summary = fmt.Sprintf("合入分支 %s 发生 Rebase 冲突，需处理冲突后重试合入", targetBranch)
 		} else {
 			info.Summary = "Rebase 合入冲突，需处理冲突后重试合入"
-		}
-	case strings.Contains(lower, "primary worktree has uncommitted changes") || strings.Contains(lower, "primary worktree became dirty"):
-		info.Status = "dirty-primary"
-		info.DirtyFiles = extractDirtyFiles(raw)
-		if targetBranch != "" {
-			info.Summary = fmt.Sprintf("主工作区（%s）存在未提交改动，已暂停合入", targetBranch)
-		} else {
-			info.Summary = "主工作区存在未提交改动，已暂停合入"
 		}
 	default:
 		info.Summary = summarizeGenericIntegrationError(raw)
@@ -940,6 +964,7 @@ func extractConflictFiles(raw string) []string {
 func extractDirtyFiles(raw string) []string {
 	markers := []string{
 		"uncommitted changes (",
+		"uncommitted changes that overlap incoming commits (",
 		"became dirty before integration (",
 	}
 	for _, marker := range markers {

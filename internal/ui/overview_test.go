@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -135,6 +136,109 @@ func TestCollectOverviewAcrossWorkspacesAndStates(t *testing.T) {
 
 	if !snap.Items[0].LiveProcess || snap.Items[0].DoneNodes != 1 || snap.Items[0].TotalNodes != 2 || snap.Items[0].ActiveNodeID != "n2" {
 		t.Fatalf("unexpected running item progress: %+v", snap.Items[0])
+	}
+}
+
+func TestCollectOverviewMergePending(t *testing.T) {
+	ctx := context.Background()
+	wf := workflow.NewService()
+	defer wf.Close()
+
+	ws := t.TempDir()
+	if _, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+		WorkspaceRoot: ws,
+		ID:            "wi-merge",
+		Title:         "Awaiting integration",
+		Objective:     "Integrate the verified commit",
+		Nodes: []workflow.TaskNode{
+			{ID: "final", Title: "Final gate", Role: "reviewer", NodeKind: workflow.NodeKindMergeGate},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+		WorkspaceRoot: ws,
+		ID:            "wi-downstream",
+		Title:         "Downstream task",
+		Objective:     "Wait for the upstream commit to integrate",
+		DependsOn:     []workflow.WorkItemDependency{{WorkItemID: "wi-merge", Require: "done"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wf.SetWorkItemStatus(ctx, ws, "wi-merge", workflow.WorkMergePending, false); err != nil {
+		t.Fatal(err)
+	}
+
+	const hash = "5d549acad2fa67608e54666fa564c1cb42705aaf"
+	wtJSON, err := json.Marshal(runner.WorktreeHandle{
+		Enabled:           true,
+		Preserved:         true,
+		Path:              filepath.Join(ws, "isolated"),
+		IntegratedCommit:  hash,
+		IntegratedBranch:  "main",
+		IntegrationNodeID: "final",
+		IntegrationError:  "primary worktree has uncommitted changes that overlap incoming commits (src/conflict.go, README.md)",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := wf.DB(ctx, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO runs (id, work_item_id, mode, provider, status, worktree_json, created_at, updated_at)
+		VALUES ('run:solo:merge', 'wi-merge', 'solo', 'codex', 'merge_pending', ?, ?, ?)
+	`, string(wtJSON), now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	snap := CollectOverview(ctx, wf, []string{ws})
+	if snap.Counts != (OverviewCounts{Total: 2, MergePending: 1, Idle: 1}) {
+		t.Fatalf("unexpected counts: %+v", snap.Counts)
+	}
+	item := snap.Items[0]
+	if item.State != StateMergePending || item.IntegrationNodeID != "final" || len(item.Nodes) != 1 || item.Nodes[0].NodeKind != workflow.NodeKindMergeGate {
+		t.Fatalf("expected merge pending with the selected gate: %+v", item)
+	}
+	if item.Commit == nil || item.Commit.Hash != hash || item.Commit.Integrated || item.CanPush {
+		t.Fatalf("expected a preserved commit awaiting integration: %+v", item)
+	}
+	info := item.Integration
+	if info == nil || info.Status != "dirty-primary" || !slices.Equal(info.DirtyFiles, []string{"src/conflict.go", "README.md"}) ||
+		info.CommitHash != hash || item.StatusLine != info.Summary {
+		t.Fatalf("expected dirty files and commit in integration details: %+v", info)
+	}
+	deps := snap.Items[1].DependsOn
+	if len(deps) != 1 || deps[0].Status != "merge_pending" || deps[0].Satisfied || deps[0].Failed {
+		t.Fatalf("expected downstream to wait for integration: %+v", deps)
+	}
+}
+
+func TestDeriveProgressStateMergePending(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		workStatus  workflow.WorkItemStatus
+		runStatus   string
+		live        bool
+		blockedNode bool
+		want        ProgressState
+	}{
+		{"pending over blocked node", workflow.WorkBlocked, "merge_pending", false, true, StateMergePending},
+		{"pending during lease release", workflow.WorkExecuting, "merge_pending", true, false, StateMergePending},
+		{"dependency wait", workflow.WorkExecuting, "waiting", true, false, StateWaiting},
+		{"blocked run", workflow.WorkBlocked, "blocked", false, true, StateBlocked},
+		{"cancelled with stale run", workflow.WorkCancelled, "merge_pending", false, false, StateCancelled},
+		{"done with stale run", workflow.WorkDone, "merge_pending", false, false, StateDone},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			detail := workflow.WorkItemDetail{WorkItem: workflow.WorkItem{Status: test.workStatus}}
+			run := &scheduler.RunSnapshot{Run: scheduler.RunRecord{Status: test.runStatus}, LiveProcess: test.live}
+			if got := deriveProgressState(detail, run, test.blockedNode); got != test.want {
+				t.Fatalf("state = %q, want %q", got, test.want)
+			}
+		})
 	}
 }
 

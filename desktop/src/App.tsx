@@ -24,6 +24,7 @@ type FilterKey =
   | 'running'
   | 'waiting'
   | 'blocked'
+  | 'merge_pending'
   | 'paused'
   | 'idle'
   | 'to_push'
@@ -46,6 +47,7 @@ const FILTER_DEFS: readonly FilterDef[] = [
   { key: 'running', label: '执行中', alwaysShow: true },
   { key: 'waiting', label: '等待依赖', alwaysShow: false, highlightDotClass: 'status-info' },
   { key: 'blocked', label: '阻塞', alwaysShow: true },
+  { key: 'merge_pending', label: '待合入', alwaysShow: true, highlightDotClass: 'status-warning' },
   { key: 'paused', label: '已暂停', alwaysShow: false },
   { key: 'idle', label: '待开始', alwaysShow: true },
   { key: 'to_push', label: '待推送', alwaysShow: true, highlightDotClass: 'status-info' },
@@ -194,7 +196,7 @@ export function App() {
             ? `${item.projectLabel} · ${pushRes.branch} 远端已是最新`
             : `${item.projectLabel} · 已推送分支 ${pushRes.branch}`
           showToast('success', msg)
-        } else if (action === 'retry' && item.integration) {
+        } else if (action === 'retry' && (item.state === 'merge_pending' || item.integration)) {
           showToast('success', `${item.projectLabel} · 已重新发起合入`)
         } else {
           showToast('success', `${item.projectLabel} · ${ACTION_LABELS[action]}`)
@@ -251,6 +253,7 @@ export function App() {
     running: 0,
     waiting: 0,
     blocked: 0,
+    mergePending: 0,
     paused: 0,
     idle: 0,
     done: 0,
@@ -264,6 +267,7 @@ export function App() {
     running: 0,
     waiting: 0,
     blocked: 0,
+    merge_pending: 0,
     paused: 0,
     idle: 0,
     to_push: 0,
@@ -363,6 +367,7 @@ export function App() {
             {counts.running > 0 ? ` · 执行中 ${counts.running}` : ''}
             {counts.waiting > 0 ? ` · 等待依赖 ${counts.waiting}` : ''}
             {counts.blocked > 0 ? ` · 阻塞 ${counts.blocked}` : ''}
+            {counts.mergePending > 0 ? ` · 待合入 ${counts.mergePending}` : ''}
             {counts.paused > 0 ? ` · 已暂停 ${counts.paused}` : ''}
             {filterCounts.to_push > 0 ? (
               <span className="text-info">{` · 待推送 ${filterCounts.to_push}`}</span>
@@ -634,6 +639,8 @@ export function App() {
 
       <WorkItemInfoModal
         item={inspectItem}
+        busy={inspectKey !== null && busyKeys.has(inspectKey)}
+        onAction={handleAction}
         onClose={handleCloseInspect}
         onCopy={handleCopyText}
       />

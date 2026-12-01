@@ -337,7 +337,7 @@ func TestPromptsAndSchemasEnforceSchemeValueEvidenceRefsContract(t *testing.T) {
 	}
 
 	prompts := map[string]string{
-		"solo": buildSoloTurnPrompt(node, 1, "", false),
+		"solo": buildSoloTurnPrompt(node, 1, "", false, ""),
 		"team": buildTeamNodePrompt(node, nil),
 	}
 	for name, prompt := range prompts {

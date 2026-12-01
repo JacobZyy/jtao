@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -228,6 +227,9 @@ func (s *SoloService) Run(ctx context.Context, in SoloRunInput) (SoloRunResult, 
 		CreatedAt:     now,
 		UpdatedAt:     now,
 	}
+	if in.DisableWorktree {
+		run.Worktree = &runner.WorktreeHandle{}
+	}
 
 	db, err := s.Workflow.DB(ctx, in.WorkspaceRoot)
 	if err != nil {
@@ -237,7 +239,7 @@ func (s *SoloService) Run(ctx context.Context, in SoloRunInput) (SoloRunResult, 
 		return SoloRunResult{}, fmt.Errorf("create solo run: %w", err)
 	}
 
-	effectiveWorktree := in.UseWorktree || (!in.DisableWorktree && runner.IsGitRepo(in.WorkspaceRoot))
+	effectiveWorktree := !in.DisableWorktree && (in.UseWorktree || runner.IsGitRepo(in.WorkspaceRoot))
 	return s.executeLoop(ctx, in.WorkspaceRoot, run, ag, in.TurnTimeout, in.Pacing, soloLoopOptions{
 		IgnoreDependencies: in.IgnoreDependencies,
 		PrepareWorktree:    effectiveWorktree,
@@ -309,20 +311,23 @@ func (s *SoloService) ResumeWithOptions(ctx context.Context, in SoloResumeInput)
 		}
 	}
 
+	if in.MaxIterations > run.CurrentIteration {
+		run.MaxIterations = in.MaxIterations
+	}
+	if run.Status == string(workflow.WorkMergePending) {
+		run.MaxIterations = max(run.MaxIterations, run.CurrentIteration+integrationIterationBudget)
+	}
 	run.StopRequested = false
 	run.StopReason = ""
 	run.Status = "running"
 	run.Backoff.ConsecutiveFailures = 0
 	run.Backoff.LastFailureClass = ""
-	if in.MaxIterations > 0 && in.MaxIterations > run.CurrentIteration {
-		run.MaxIterations = in.MaxIterations
-	}
 	run.UpdatedAt = now
 	if err := updateRun(ctx, db, *run); err != nil {
 		return SoloRunResult{}, err
 	}
 
-	prepareWT := run.Worktree == nil && (in.UseWorktree || (!in.DisableWorktree && runner.IsGitRepo(workspaceRoot)))
+	prepareWT := !in.DisableWorktree && (run.Worktree == nil || in.UseWorktree) && (in.UseWorktree || runner.IsGitRepo(workspaceRoot))
 	return s.executeLoop(ctx, workspaceRoot, *run, ag, in.TurnTimeout, in.Pacing, soloLoopOptions{
 		IgnoreDependencies: in.IgnoreDependencies,
 		PrepareWorktree:    prepareWT,
@@ -424,7 +429,26 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 		}
 		run.Worktree = &wt
 		run.UpdatedAt = s.now().UTC().Format(time.RFC3339Nano)
-		_ = updateRun(ctx, db, run)
+		if err := updateRun(ctx, db, run); err != nil {
+			return SoloRunResult{Run: run}, err
+		}
+	}
+
+	isolated := run.Worktree != nil && run.Worktree.Enabled
+	integrationNodeID := ""
+	if isolated {
+		newGate := run.Worktree.IntegrationNodeID == ""
+		integrationNodeID, err = s.Workflow.EnsureIntegrationNode(ctx, workspaceRoot, run.WorkItemID, newGate && !run.Worktree.Integrated)
+		if err != nil {
+			return SoloRunResult{Run: run}, fmt.Errorf("attach integration gate: %w", err)
+		}
+		if newGate {
+			run.MaxIterations = max(run.MaxIterations, run.CurrentIteration) + integrationIterationBudget
+		}
+		run.Worktree.IntegrationNodeID = integrationNodeID
+		if err := updateRun(ctx, db, run); err != nil {
+			return SoloRunResult{Run: run}, err
+		}
 	}
 
 	sessionID := ""
@@ -462,6 +486,11 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 		},
 		Offload: s.offloadHook(),
 	}
+	execCwd := runner.ResolveExecutionCwd(workspaceRoot, run.Worktree)
+	verify := soloVerification{executor: receiptExec, input: runner.ReceiptExecInput{
+		WorkspaceRoot: workspaceRoot, ExecutionCwd: execCwd,
+		WorkItemID: run.WorkItemID, RunID: run.ID, SessionID: sessionID,
+	}}
 
 	turnsExecuted := 0
 	finalNote := ""
@@ -472,7 +501,7 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 	bypassUsed := run.Pacing.SafeBypassUsed
 	bypassTurnActive := false
 
-	for run.CurrentIteration < run.MaxIterations {
+	for {
 		// 1. Check stop control or context cancellation before starting a new turn.
 		latest, _ := loadRun(ctx, db, run.ID)
 		if (latest != nil && latest.StopRequested) || ctx.Err() != nil {
@@ -487,7 +516,95 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 			break
 		}
 
-		// 1b. Unattended should-run pacing gate (wait does NOT consume an iteration).
+		// Claim the next node so host-only integration can finish even when model use is gated.
+		claimed, err := s.Workflow.ClaimNode(ctx, workspaceRoot, run.WorkItemID, "")
+		if err != nil {
+			run.Status = "failed"
+			finalNote = fmt.Sprintf("claim node failed: %v", err)
+			break
+		}
+		if claimed == nil {
+			gate, err := s.Workflow.EvaluateDoneGate(ctx, workspaceRoot, run.WorkItemID)
+			if err != nil {
+				run.Status = "failed"
+				finalNote = fmt.Sprintf("evaluate done gate: %v", err)
+			} else if gate.OK {
+				run.Status = "done"
+				finalNote = "all DAG nodes verified and completed"
+			} else {
+				run.Status = "blocked"
+				finalNote = "no ready nodes; done gate incomplete: " + strings.Join(gate.Reasons, "; ")
+			}
+			break
+		}
+
+		integrating := isolated && claimed.Node.ID == integrationNodeID
+		var gitState runner.WorktreeCommitState
+		var integrationFeedback string
+		var hostResult soloIntegrationResult
+		if integrating && !bypassTurnActive {
+			gitState, err = runner.InspectWorktreeForIntegration(*run.Worktree)
+			if err != nil {
+				run.Status = "blocked"
+				finalNote = fmt.Sprintf("inspect integration worktree: %v", err)
+				break
+			}
+			verified := run.Worktree.IntegrationVerifiedHead == gitState.SourceHead
+			handoff := claimed.Node.Handoff
+			firstAttempt := claimed.Node.RetryCount == 0 && (handoff == nil || handoff.Status == "pass" || handoff.Status == "skipped")
+			switch {
+			case (gitState.Status == "ready" && (verified || firstAttempt)) || (gitState.Status == "noop" && verified):
+				hostResult = s.fastForwardSoloIntegration(ctx, db, &run, verify, claimed.Node, gitState, nil)
+				if hostResult.primaryHead != "" {
+					gitState.PrimaryHead = hostResult.primaryHead
+				}
+			case gitState.Status == "noop" && firstAttempt && run.Worktree.IntegrationVerifiedHead == "":
+				hostResult = soloIntegrationResult{status: "skipped", reason: gitState.Reason}
+			}
+			integrationFeedback = hostResult.reason
+			if integrationFeedback == "" {
+				integrationFeedback = gitState.Reason
+			}
+		}
+		if !bypassTurnActive && !isolated && claimed.Node.NodeKind == workflow.NodeKindMergeGate && claimed.Node.Role == workflow.IntegratorRole {
+			hostResult = soloIntegrationResult{status: "skipped", reason: "worktree integration is disabled"}
+		}
+		if hostResult.status == "skipped" || hostResult.status == "pass" {
+			adv, err := s.finishHostIntegration(context.WithoutCancel(ctx), workspaceRoot, claimed, hostResult)
+			if err != nil {
+				run.Status = "blocked"
+				finalNote = fmt.Sprintf("submit integration result: %v", err)
+				break
+			}
+			if adv.Decision == workflow.DecisionContinue {
+				continue
+			}
+			if adv.Decision != workflow.DecisionCompleted {
+				run.Status = "blocked"
+				finalNote = adv.Reason
+				break
+			}
+			if isolated {
+				run.Worktree.Integrated = true
+				run.Worktree.IntegrationError = ""
+			}
+			run.Status = "done"
+			finalNote = hostResult.reason
+			break
+		}
+		if hostResult.status == string(workflow.WorkMergePending) {
+			run.Status = hostResult.status
+			finalNote = hostResult.reason
+			break
+		}
+
+		if run.CurrentIteration >= run.MaxIterations {
+			run.Status = "human-gate"
+			finalNote = fmt.Sprintf("reached maxIterations (%d)", run.MaxIterations)
+			break
+		}
+
+		// 2. Pacing applies only to model turns (waiting does not consume an iteration).
 		if pacing.Enabled && !bypassTurnActive {
 			nowMs := s.now().UnixMilli()
 			quota := ComputeQuotaState(run.Pacing.QuotaSpendMs, nowMs, pacing)
@@ -514,25 +631,6 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 			}
 		}
 
-		// 2. Claim the next ready node from the unified WorkItem DAG.
-		claimed, err := s.Workflow.ClaimNode(ctx, workspaceRoot, run.WorkItemID, "")
-		if err != nil {
-			run.Status = "failed"
-			finalNote = fmt.Sprintf("claim node failed: %v", err)
-			break
-		}
-		if claimed == nil {
-			gate, _ := s.Workflow.EvaluateDoneGate(ctx, workspaceRoot, run.WorkItemID)
-			if gate.OK {
-				run.Status = "done"
-				finalNote = "all DAG nodes verified and completed"
-			} else {
-				run.Status = "blocked"
-				finalNote = "no ready nodes; done gate incomplete: " + strings.Join(gate.Reasons, "; ")
-			}
-			break
-		}
-
 		bypassWasActive := bypassTurnActive
 		bypassTurnActive = false
 
@@ -556,8 +654,13 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 		if s.Memory != nil {
 			recalled, _ = s.Memory.RecallForTurn(ctx, workspaceRoot, claimed.Node.Title+" "+claimed.Node.Objective, sessionID, run.Provider, "")
 		}
-		prompt := buildSoloTurnPrompt(claimed.Node, run.CurrentIteration, recalled, bypassWasActive)
-		execCwd := runner.ResolveExecutionCwd(workspaceRoot, run.Worktree)
+		worktreeInstructions := ""
+		if !bypassWasActive && integrating {
+			worktreeInstructions = soloIntegrationPrompt(claimed.Node, gitState, integrationFeedback)
+		} else if !bypassWasActive && isolated {
+			worktreeInstructions = "Only develop and verify this business node inside the isolated worktree. Leave your changes uncommitted for the integration node. Do not run git commit or integrate into the primary worktree, even if repository instructions normally require automatic integration."
+		}
+		prompt := buildSoloTurnPrompt(claimed.Node, run.CurrentIteration, recalled, bypassWasActive, worktreeInstructions)
 
 		turnRes, runErr := ag.RunTurn(ctx, runner.RunTurnInput{
 			WorkspaceRoot: workspaceRoot,
@@ -587,21 +690,31 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 		}
 
 		var verifyExecErr string
-		if outcome == OutcomeSuccess && claimed.Node.VerifySpec != nil {
-			verifyCwd := execCwd
-			if rel := strings.TrimSpace(claimed.Node.VerifySpec.CwdRel); rel != "" {
-				verifyCwd = filepath.Join(execCwd, rel)
+		var integrationResult soloIntegrationResult
+		if outcome == OutcomeSuccess && integrating {
+			state, err := runner.InspectWorktreeForIntegration(*run.Worktree)
+			switch {
+			case err != nil:
+				integrationResult = soloIntegrationResult{status: "rejected", reason: fmt.Sprintf("inspect integration worktree: %v", err)}
+			case state.Status != "ready":
+				integrationResult = soloIntegrationResult{status: "rejected", reason: state.Reason}
+			default:
+				integrationResult = s.fastForwardSoloIntegration(ctx, db, &run, verify, claimed.Node, state, agentRefs)
 			}
-			recOut, recErr := receiptExec.RunAndRecord(ctx, runner.ReceiptExecInput{
-				WorkspaceRoot: workspaceRoot,
-				ExecutionCwd:  verifyCwd,
-				WorkItemID:    run.WorkItemID,
-				NodeID:        claimed.Node.ID,
-				RunID:         run.ID,
-				SessionID:     sessionID,
-				Command:       claimed.Node.VerifySpec.Command,
-				Args:          claimed.Node.VerifySpec.Args,
-			})
+			receiptIDs = integrationResult.receiptIDs
+			switch integrationResult.status {
+			case "pass":
+				summary = integrationResult.reason
+			case string(workflow.WorkMergePending):
+				summary = integrationResult.reason
+				shouldStop = true
+			default:
+				outcome = OutcomeBlocked
+				failureClass = "integration-gate"
+				summary = integrationResult.reason
+			}
+		} else if outcome == OutcomeSuccess && claimed.Node.VerifySpec != nil {
+			recOut, recErr := verify.run(ctx, claimed.Node)
 			if recErr != nil {
 				outcome = OutcomeBlocked
 				failureClass = "runtime-error"
@@ -617,7 +730,10 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 		// Noop polls and safe_bypass read-only probes do NOT consume DAG retries.
 		var advResult *workflow.AdvanceNodeResult
 		var turnHandoff *workflow.NodeHandoff
-		if !bypassWasActive && outcome != OutcomeStopped && outcome != OutcomeNoop && !(turnRes.TimedOut && turnRes.TreeAlive) {
+		mergePending := integrationResult.status == string(workflow.WorkMergePending)
+		if mergePending {
+			turnHandoff = &workflow.NodeHandoff{Status: integrationResult.status, Summary: summary, EvidenceRefs: receiptIDs}
+		} else if !bypassWasActive && outcome != OutcomeStopped && outcome != OutcomeNoop && !(turnRes.TimedOut && turnRes.TreeAlive) {
 			submitStatus := mapOutcomeToSubmitStatus(outcome)
 			receiptID := ""
 			if len(receiptIDs) > 0 {
@@ -674,6 +790,9 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 				case workflow.DecisionCompleted:
 					shouldStop = true
 					finalNote = adv.Reason
+					if integrating {
+						finalNote = summary
+					}
 				case workflow.DecisionRetry:
 					outcome = OutcomeBlocked
 					if isNonRetryableBlockerKind(selfReport.BlockerKind) {
@@ -682,13 +801,18 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 						_, _ = s.Workflow.SetWorkItemStatus(context.WithoutCancel(ctx), workspaceRoot, run.WorkItemID, workflow.WorkBlocked, true)
 					} else {
 						shouldStop = false
-						summary = adv.Reason
+						if !integrating {
+							summary = adv.Reason
+						}
 					}
 				case workflow.DecisionHumanGate:
 					outcome = OutcomeHumanGate
 					shouldStop = true
 					summary = adv.Reason
-					finalNote = adv.Reason
+					if integrating {
+						summary = adv.Reason + ": " + handoffSummary
+					}
+					finalNote = summary
 				case workflow.DecisionBlocked:
 					outcome = OutcomeBlocked
 					if verifyExecErr != "" {
@@ -751,6 +875,9 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 		_ = recordTurnFinish(persistCtx, db, turn)
 
 		run.Status = DeriveRunStatus(outcome, effectiveFailure, shouldStop)
+		if mergePending {
+			run.Status = integrationResult.status
+		}
 		run.SummaryText = summary
 		run.UpdatedAt = turn.FinishedAt
 		_ = updateRun(persistCtx, db, run)
@@ -782,57 +909,30 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 		}
 	}
 
-	if run.Status == "running" && run.CurrentIteration >= run.MaxIterations {
-		run.Status = "human-gate"
-		finalNote = fmt.Sprintf("reached maxIterations (%d)", run.MaxIterations)
-	}
-
 	persistCtx := context.WithoutCancel(ctx)
-	if run.Worktree != nil && run.Worktree.Enabled {
-		if run.Status == "done" {
-			intRes, intErr := s.integrateWorktreeWithAutoResolve(ctx, workspaceRoot, &run, ag, receiptExec, sessionID, turnTimeout)
-			if intErr != nil {
-				run.Worktree.IntegrationError = intErr.Error()
-				finalWT, _ := s.Worktree.Finalize(workspaceRoot, *run.Worktree, "blocked", true, false)
-				run.Worktree = &finalWT
-				run.Status = "blocked"
-				finalNote = fmt.Sprintf("worktree integration error: %v", intErr)
-				_, _ = s.Workflow.SetWorkItemStatus(persistCtx, workspaceRoot, run.WorkItemID, workflow.WorkBlocked, true)
-			} else if intRes.Status == "integrated" || intRes.Status == "noop" {
-				run.Worktree.Integrated = true
-				run.Worktree.IntegratedCommit = intRes.CommitSHA
-				run.Worktree.IntegratedMessage = intRes.CommitMessage
-				run.Worktree.IntegratedBranch = intRes.PrimaryBranch
-				run.Worktree.IntegrationError = ""
-				finalWT, _ := s.Worktree.Finalize(workspaceRoot, *run.Worktree, "done", false, true)
-				run.Worktree = &finalWT
-				_, _ = s.Workflow.SetWorkItemStatus(persistCtx, workspaceRoot, run.WorkItemID, workflow.WorkDone, false)
-				if intRes.Status == "integrated" {
-					finalNote = fmt.Sprintf("%s; %s", strings.TrimSpace(finalNote), intRes.Reason)
-				}
-			} else {
-				run.Worktree.Integrated = false
-				if intRes.CommitSHA != "" {
-					run.Worktree.IntegratedCommit = intRes.CommitSHA
-					run.Worktree.IntegratedMessage = intRes.CommitMessage
-					run.Worktree.IntegratedBranch = intRes.PrimaryBranch
-				}
-				run.Worktree.IntegrationError = intRes.Reason
-				finalWT, _ := s.Worktree.Finalize(workspaceRoot, *run.Worktree, "blocked", true, false)
-				run.Worktree = &finalWT
-				run.Status = "blocked"
-				finalNote = intRes.Reason
-				_, _ = s.Workflow.SetWorkItemStatus(persistCtx, workspaceRoot, run.WorkItemID, workflow.WorkBlocked, true)
-			}
-		} else {
-			finalWT, _ := s.Worktree.Finalize(workspaceRoot, *run.Worktree, run.Status, true, false)
-			run.Worktree = &finalWT
+	if run.Status == string(workflow.WorkMergePending) {
+		if _, err := s.Workflow.SetWorkItemStatus(persistCtx, workspaceRoot, run.WorkItemID, workflow.WorkMergePending, false); err != nil {
+			return SoloRunResult{Run: run, Turns: turnsExecuted}, fmt.Errorf("persist merge pending status: %w", err)
+		}
+	}
+	if isolated {
+		integrated := run.Status == "done" && run.Worktree.Integrated
+		if integrated {
+			// Clear the active-work-item marker now that primary contains the verified work.
+			_, _ = s.Workflow.SetWorkItemStatus(persistCtx, workspaceRoot, run.WorkItemID, workflow.WorkDone, false)
+		}
+		finalWT, cleanupErr := s.Worktree.Finalize(workspaceRoot, *run.Worktree, run.Status, true, integrated)
+		run.Worktree = &finalWT
+		if cleanupErr != nil {
+			finalNote = fmt.Sprintf("%s. Worktree finalization: %v", finalNote, cleanupErr)
 		}
 	}
 
 	run.SummaryText = finalNote
 	run.UpdatedAt = s.now().UTC().Format(time.RFC3339Nano)
-	_ = updateRun(persistCtx, db, run)
+	if err := updateRun(persistCtx, db, run); err != nil {
+		return SoloRunResult{Run: run, Turns: turnsExecuted, FinalNote: finalNote}, err
+	}
 
 	detail, _ := s.Workflow.GetWorkItem(persistCtx, workspaceRoot, run.WorkItemID)
 	var wi workflow.WorkItem
@@ -887,7 +987,7 @@ func resolveAgentRunner(in SoloRunInput) (runner.AgentRunner, string, error) {
 	return ag, provider, err
 }
 
-func buildSoloTurnPrompt(node workflow.TaskNode, iteration int, recalled string, safeBypass bool) string {
+func buildSoloTurnPrompt(node workflow.TaskNode, iteration int, recalled string, safeBypass bool, worktreeInstructions string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "## jtao Solo Turn %d — Node `%s`\n\n", iteration, node.ID)
 	if safeBypass {
@@ -906,6 +1006,9 @@ func buildSoloTurnPrompt(node workflow.TaskNode, iteration int, recalled string,
 	}
 	if recalled != "" {
 		b.WriteString("\n" + recalled + "\n")
+	}
+	if worktreeInstructions != "" {
+		b.WriteString("\n" + worktreeInstructions + "\n")
 	}
 	b.WriteString("\nReturn a single JSON object matching the required turn schema with `outcome`, `summary`, and `selfReport.progressMade`.\n")
 	b.WriteString("If blocked by sandbox/permission boundaries, missing external environment/dependencies, or a decision requiring the user, set `selfReport.blockerKind` to `permission`, `environment`, or `needs-input` and put the exact root cause in `selfReport.blockedReason` so the scheduler pauses cleanly instead of blindly retrying.\n")
