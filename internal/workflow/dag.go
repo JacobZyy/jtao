@@ -1114,6 +1114,7 @@ func (s *SQLiteService) normalizeAndValidateWorkItemDependencies(
 			WorkspaceRoot: depWS,
 			WorkItemID:    depID,
 			Require:       req,
+			Reason:        strings.TrimSpace(rawDep.Reason),
 		})
 	}
 	return normalized, nil

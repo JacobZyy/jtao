@@ -266,3 +266,73 @@ func TestMCPWorkflowReceiptRunFallbackPATHAndNotFoundError(t *testing.T) {
 		t.Fatalf("expected persisted receipt with ExecError, got err=%v stored=%+v", err, stored)
 	}
 }
+
+func TestMCPWorkCreatePersistsDependencyReasonAndMarkdown(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+
+	mem := memory.NewService()
+	defer mem.Close()
+	wf := workflow.NewService()
+	defer wf.Close()
+
+	srv := NewServer(Config{DefaultWorkspace: ws, Memory: mem, Workflow: wf})
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	serverSession, err := srv.Connect(ctx, serverTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serverSession.Close()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.0.1"}, nil)
+	clientSession, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientSession.Close()
+
+	upRes, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name: "workflow_work_create",
+		Arguments: map[string]any{
+			"id":    "wi-upstream",
+			"title": "Upstream contract change",
+		},
+	})
+	if err != nil || upRes.IsError {
+		t.Fatalf("upstream workflow_work_create failed: err=%v res=%+v", err, upRes)
+	}
+
+	downRes, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name: "workflow_work_create",
+		Arguments: map[string]any{
+			"id":              "wi-downstream",
+			"title":           "Downstream consumer",
+			"export_markdown": true,
+			"depends_on": []map[string]any{
+				{
+					"work_item_id": "wi-upstream",
+					"require":      "done",
+					"reason":       "  consumes newly added DTO field  ",
+				},
+			},
+		},
+	})
+	if err != nil || downRes.IsError {
+		t.Fatalf("downstream workflow_work_create failed: err=%v res=%+v", err, downRes)
+	}
+
+	detail, err := wf.GetWorkItem(ctx, ws, "wi-downstream")
+	if err != nil || detail == nil {
+		t.Fatalf("load downstream work item: err=%v detail=%+v", err, detail)
+	}
+	if len(detail.DependsOn) != 1 || detail.DependsOn[0].Reason != "consumes newly added DTO field" {
+		t.Fatalf("expected trimmed dependency reason, got %+v", detail.DependsOn)
+	}
+	planBytes, err := os.ReadFile(filepath.Join(ws, detail.PlanMDPath))
+	if err != nil {
+		t.Fatalf("read plan markdown: %v", err)
+	}
+	if !strings.Contains(string(planBytes), "— consumes newly added DTO field") {
+		t.Fatalf("expected plan markdown to contain dependency reason, got:\n%s", string(planBytes))
+	}
+}

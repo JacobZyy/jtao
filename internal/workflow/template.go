@@ -240,10 +240,14 @@ func renderWorkItemMarkdown(d WorkItemDetail) string {
 			if req == "" {
 				req = "done"
 			}
+			reasonSuffix := ""
+			if strings.TrimSpace(dep.Reason) != "" {
+				reasonSuffix = " — " + strings.TrimSpace(dep.Reason)
+			}
 			if dep.WorkspaceRoot != "" {
-				fmt.Fprintf(&b, "- `%s` (`%s`, require=`%s`)\n", dep.WorkItemID, dep.WorkspaceRoot, req)
+				fmt.Fprintf(&b, "- `%s` (`%s`, require=`%s`)%s\n", dep.WorkItemID, dep.WorkspaceRoot, req, reasonSuffix)
 			} else {
-				fmt.Fprintf(&b, "- `%s` (require=`%s`)\n", dep.WorkItemID, req)
+				fmt.Fprintf(&b, "- `%s` (require=`%s`)%s\n", dep.WorkItemID, req, reasonSuffix)
 			}
 		}
 		b.WriteString("\n")

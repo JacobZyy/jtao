@@ -155,6 +155,7 @@ type WorkItemDependency struct {
 	WorkspaceRoot string `json:"workspaceRoot,omitempty"`
 	WorkItemID    string `json:"workItemId"`
 	Require       string `json:"require,omitempty"` // "done" (default) | "pushed"
+	Reason        string `json:"reason,omitempty"`  // Concrete prerequisite rationale
 }
 
 // WorkItem is the unified top-level plan and delivery ledger.

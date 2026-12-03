@@ -13,18 +13,19 @@ The user explicitly invoked `$jtao-work` to run a structured, receipt-verified W
 
 ## Workflow
 
-1. **Single-repo boundary & cross-repo chaining**:
+1. **Single-repo boundary, dependency discipline & cross-repo chaining**:
    - One WorkItem MUST edit only its own repository (`workspace_root`) so sandbox and worktree isolation stay clean. Never put external-repository file edits inside another repo's WorkItem.
-   - When a user requirement spans multiple repositories (for example, adding a backend DTO field in repo A and syncing/consuming it in frontend repo B), split it into separate per-repo WorkItems: create the upstream WorkItem first, then pass `depends_on: [{ workspace_root: "<repoA>", work_item_id: "<upstreamId>", require: "done" | "pushed" }]` when creating the downstream WorkItem.
+   - When a user requirement spans multiple repositories (for example, adding a backend DTO field in repo A and syncing/consuming it in frontend repo B), split it into separate per-repo WorkItems: create the upstream WorkItem first, then pass `depends_on: [{ workspace_root: "<repoA>", work_item_id: "<upstreamId>", require: "done" | "pushed", reason: "..." }]` when creating the downstream WorkItem.
+   - **Only declare `depends_on` for genuine prerequisites** (cross-repo contract, shared abstraction/removal prerequisite, or heavy refactor of the exact same core source file) and state the concrete `reason`. Do **not** chain unrelated same-repo WorkItems just because another run is active or touches a shared test file, and never tail-chain blindly onto the latest active WorkItem instead of the exact upstream modifying the same source file.
    - Always pass `origin_client` (e.g. `codex` / `antigravity`) and `origin_session_id` (current conversation/thread ID when known) on `workflow_work_create` so the WorkItem links back to this conversation.
 2. **Inspect existing state**: call `workflow_status` first (`workspace_root` may be omitted when `work_item_id` is given — jtao searches registered workspaces automatically).
    - If the user asks about status or wants to continue the active WorkItem, show the DAG state, ready nodes, and `DoneGate` summary.
    - If starting a new requirement, create a WorkItem with `workflow_work_create` (`set_active: true`, `export_markdown: true`). Prefer concrete custom `nodes` with `depends_on`, `acceptance`, and real `verify_spec` commands (`go test`, `pnpm test`, `pytest`, etc.) when the task has clear steps; otherwise choose a blueprint (`feature`, `bugfix`, `refactor`, `security`, or `single`).
-2. **Execute step by step**:
+3. **Execute step by step**:
    - Call `workflow_node_claim` to claim the next ready node and obtain its one-time `execution_token`.
    - Implement the node's scoped changes directly in the repository.
    - Run real verification through `workflow_receipt_run` (passing `work_item_id`, `node_id`, `command`, `args`) to obtain a tamper-evident `receipt:<id>`. Never fabricate pass evidence in prose.
    - Call `workflow_node_submit` with `execution_token`, `status` (`pass` / `blocked` / `needs-input` / `fail`), `summary`, `receipt_id`, and `evidence_refs`.
-3. **Pause or hand off cleanly**:
+4. **Pause or hand off cleanly**:
    - When pausing mid-WorkItem, call `session_checkpoint` with `work_item_id`, summary, and next actions.
    - If the user wants the remaining nodes finished unattended in the background, suggest invoking `$jtao-solo` (sequential loop) or `$jtao-team` (parallel multi-role DAG).

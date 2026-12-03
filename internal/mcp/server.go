@@ -339,8 +339,9 @@ type createWorkNodeArg struct {
 
 type workDependencyArg struct {
 	WorkspaceRoot string `json:"workspace_root,omitempty" jsonschema:"Absolute path to upstream project workspace (defaults to current workspace)"`
-	WorkItemID    string `json:"work_item_id" jsonschema:"Upstream WorkItem ID that must finish before this WorkItem starts"`
+	WorkItemID    string `json:"work_item_id" jsonschema:"Exact upstream WorkItem ID whose code/contract this WorkItem genuinely requires (not merely the latest active WorkItem)"`
 	Require       string `json:"require,omitempty" jsonschema:"done (default, completed and integrated into primary branch) | pushed (also pushed to remote)"`
+	Reason        string `json:"reason,omitempty" jsonschema:"Concrete prerequisite reason (e.g. 'backend DTO contract', 'deletes shared hook', 'heavy refactor of same source file'). If the only reason is another active run or a shared test file, omit depends_on and run in parallel."`
 }
 
 type workCreateArgs struct {
@@ -351,7 +352,7 @@ type workCreateArgs struct {
 	Blueprint       string              `json:"blueprint,omitempty" jsonschema:"single | feature | bugfix | refactor | security"`
 	OriginClient    string              `json:"origin_client,omitempty" jsonschema:"Originating client (e.g. antigravity | gemini | codex | claude)"`
 	OriginSessionID string              `json:"origin_session_id,omitempty" jsonschema:"Originating conversation or session ID so this WorkItem links back to the chat that created it"`
-	DependsOn       []workDependencyArg `json:"depends_on,omitempty" jsonschema:"Optional upstream WorkItem dependencies (same-repo or cross-repo)"`
+	DependsOn       []workDependencyArg `json:"depends_on,omitempty" jsonschema:"Optional upstream WorkItem dependencies. Only set for genuine code/contract prerequisites (cross-repo contract, shared abstraction/removal prerequisite, or heavy refactor of the same source file). Do NOT chain unrelated same-repo WorkItems just because another run is active or touches a shared test file — Solo/Team runs use isolated git worktrees and AI merge integration by default. When serializing on a specific source file, depend on the exact WorkItem modifying that file rather than tail-chaining onto the latest active WorkItem."`
 	Nodes           []createWorkNodeArg `json:"nodes,omitempty" jsonschema:"Custom DAG nodes (overrides blueprint)"`
 	SetActive       bool                `json:"set_active,omitempty" jsonschema:"Mark as workspace active WorkItem"`
 	ExportMarkdown  bool                `json:"export_markdown,omitempty" jsonschema:"Also project .jtao/workflow/plans/<date>-<id>.md"`
@@ -448,7 +449,7 @@ func registerWorkflowTools(srv *mcp.Server, cfg Config) {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "workflow_work_create",
-		Description: "Create a WorkItem with either a built-in blueprint or custom dependency-validated Task DAG.",
+		Description: "Create a WorkItem with either a built-in blueprint or custom dependency-validated Task DAG. Independent same-repo WorkItems can run in parallel via isolated git worktrees; only declare depends_on for genuine code/contract prerequisites.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in workCreateArgs) (*mcp.CallToolResult, workflow.WorkItemDetail, error) {
 		ws, err := resolveWS(in.WorkspaceRoot, cfg.DefaultWorkspace)
 		if err != nil {
@@ -484,6 +485,7 @@ func registerWorkflowTools(srv *mcp.Server, cfg Config) {
 				WorkspaceRoot: dep.WorkspaceRoot,
 				WorkItemID:    dep.WorkItemID,
 				Require:       dep.Require,
+				Reason:        dep.Reason,
 			})
 		}
 		originClient, originSession := resolveOriginSession(in.OriginClient, in.OriginSessionID)
@@ -701,7 +703,7 @@ type schedulerResumeArgs struct {
 func registerSchedulerTools(srv *mcp.Server, cfg Config) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "scheduler_solo_start",
-		Description: "Launch a detached background Solo loop on a WorkItem and return immediately with runId, pid, and logPath.",
+		Description: "Launch a detached background Solo loop on a WorkItem (with isolated git worktree and AI merge integration by default in git repos, so independent same-repo WorkItems can run concurrently) and return immediately with runId, pid, and logPath.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in soloStartArgs) (*mcp.CallToolResult, scheduler.BackgroundStartResult, error) {
 		ws, err := resolveWS(in.WorkspaceRoot, cfg.DefaultWorkspace)
 		if err != nil {
