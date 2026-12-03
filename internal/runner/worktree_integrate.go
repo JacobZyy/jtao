@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -222,11 +221,12 @@ func PushPrimaryWorktree(ctx context.Context, workspacePath string) (PushWorktre
 }
 
 type integrationLockOwner struct {
-	PID        int    `json:"pid"`
-	Hostname   string `json:"hostname"`
-	WorkItemID string `json:"workItemId"`
-	Worktree   string `json:"worktree"`
-	AcquiredAt string `json:"acquiredAt"`
+	PID           int    `json:"pid"`
+	OwnerIdentity string `json:"ownerIdentity,omitempty"`
+	Hostname      string `json:"hostname"`
+	WorkItemID    string `json:"workItemId"`
+	Worktree      string `json:"worktree"`
+	AcquiredAt    string `json:"acquiredAt"`
 }
 
 // InspectWorktreeCommitState checks the worktree and its commits since initialHead.
@@ -946,12 +946,15 @@ func readPrimaryWorktreeHead(primaryDir string) (branch, head string, err error)
 func acquireIntegrationLock(ctx context.Context, lockDir, workItemID, worktreePath string, timeout time.Duration) (func(), error) {
 	deadline := time.Now().Add(timeout)
 	host, _ := os.Hostname()
+	pid := os.Getpid()
+	ownerIdentity, _, _ := ProcessIdentity(pid)
 	owner := integrationLockOwner{
-		PID:        os.Getpid(),
-		Hostname:   host,
-		WorkItemID: workItemID,
-		Worktree:   worktreePath,
-		AcquiredAt: time.Now().UTC().Format(time.RFC3339Nano),
+		PID:           pid,
+		OwnerIdentity: ownerIdentity,
+		Hostname:      host,
+		WorkItemID:    workItemID,
+		Worktree:      worktreePath,
+		AcquiredAt:    time.Now().UTC().Format(time.RFC3339Nano),
 	}
 
 	for {
@@ -1001,21 +1004,13 @@ func isStaleIntegrationLock(lockDir, localHost string) bool {
 		}
 		return false
 	}
-	if owner.Hostname == localHost && owner.PID > 0 && !isLocalPIDAlive(owner.PID) {
+	if owner.Hostname == localHost && owner.PID > 0 && !IsProcessOwnerAlive(owner.PID, owner.OwnerIdentity) {
 		return true
 	}
 	if acquiredAt, parseErr := time.Parse(time.RFC3339Nano, owner.AcquiredAt); parseErr == nil {
 		return time.Since(acquiredAt) > defaultStaleLockAge
 	}
 	return false
-}
-
-func isLocalPIDAlive(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	err := syscall.Kill(pid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
 func readCommitSubject(dir, sha string) string {

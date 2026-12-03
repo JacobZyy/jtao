@@ -271,12 +271,13 @@ func markIncompleteTurnsCrashed(ctx context.Context, db *sql.DB, runID, nowISO s
 
 // LeaseInfo describes an active SQLite run lease in workflow.db.
 type LeaseInfo struct {
-	LeaseKey  string `json:"leaseKey"`
-	RunID     string `json:"runId"`
-	OwnerPID  int    `json:"ownerPid"`
-	Hostname  string `json:"hostname"`
-	Alive     bool   `json:"alive"`
-	ExpiresAt string `json:"expiresAt"`
+	LeaseKey      string `json:"leaseKey"`
+	RunID         string `json:"runId"`
+	OwnerPID      int    `json:"ownerPid"`
+	OwnerIdentity string `json:"ownerIdentity,omitempty"`
+	Hostname      string `json:"hostname"`
+	Alive         bool   `json:"alive"`
+	ExpiresAt     string `json:"expiresAt"`
 }
 
 // RunSnapshot is the single authoritative status view of a Solo or Team run.
@@ -313,9 +314,9 @@ func RunLogPath(wfDir, runID string) string {
 func loadLeaseByKey(ctx context.Context, db *sql.DB, leaseKey string) (*LeaseInfo, error) {
 	var info LeaseInfo
 	err := db.QueryRowContext(ctx, `
-		SELECT lease_key, run_id, owner_pid, hostname, expires_at
+		SELECT lease_key, run_id, owner_pid, owner_identity, hostname, expires_at
 		FROM run_leases WHERE lease_key = ?
-	`, leaseKey).Scan(&info.LeaseKey, &info.RunID, &info.OwnerPID, &info.Hostname, &info.ExpiresAt)
+	`, leaseKey).Scan(&info.LeaseKey, &info.RunID, &info.OwnerPID, &info.OwnerIdentity, &info.Hostname, &info.ExpiresAt)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -329,9 +330,9 @@ func loadLeaseByKey(ctx context.Context, db *sql.DB, leaseKey string) (*LeaseInf
 func loadLeaseByRunID(ctx context.Context, db *sql.DB, runID string) (*LeaseInfo, error) {
 	var info LeaseInfo
 	err := db.QueryRowContext(ctx, `
-		SELECT lease_key, run_id, owner_pid, hostname, expires_at
+		SELECT lease_key, run_id, owner_pid, owner_identity, hostname, expires_at
 		FROM run_leases WHERE run_id = ? LIMIT 1
-	`, runID).Scan(&info.LeaseKey, &info.RunID, &info.OwnerPID, &info.Hostname, &info.ExpiresAt)
+	`, runID).Scan(&info.LeaseKey, &info.RunID, &info.OwnerPID, &info.OwnerIdentity, &info.Hostname, &info.ExpiresAt)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -351,7 +352,7 @@ func isLeaseLive(info LeaseInfo) bool {
 	if info.Hostname != host {
 		return true
 	}
-	return isPIDAlive(info.OwnerPID)
+	return runner.IsProcessOwnerAlive(info.OwnerPID, info.OwnerIdentity)
 }
 
 func latestWorkspaceRun(ctx context.Context, db *sql.DB) (*RunRecord, error) {

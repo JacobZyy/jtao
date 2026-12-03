@@ -3,11 +3,11 @@ package scheduler
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"os"
-	"syscall"
 	"time"
+
+	"github.com/JacobZyy/jtao/internal/runner"
 )
 
 const defaultLeaseTTL = 2 * time.Minute
@@ -20,12 +20,13 @@ type Lease struct {
 	stopCh   chan struct{}
 }
 
-// AcquireLease claims leaseKey in workflow.db, taking over expired or dead-PID leases
-// and failing if another live local process currently owns the lease.
+// AcquireLease claims leaseKey in workflow.db, taking over expired, dead, zombie,
+// or PID-reused leases and failing if another live local process currently owns it.
 func AcquireLease(ctx context.Context, db *sql.DB, leaseKey, runID string) (*Lease, error) {
 	now := time.Now().UTC()
 	host, _ := os.Hostname()
 	pid := os.Getpid()
+	ownerIdentity, _, _ := runner.ProcessIdentity(pid)
 	expiresAt := now.Add(defaultLeaseTTL).Format(time.RFC3339Nano)
 	nowISO := now.Format(time.RFC3339Nano)
 
@@ -35,17 +36,17 @@ func AcquireLease(ctx context.Context, db *sql.DB, leaseKey, runID string) (*Lea
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var existingRun, existingHost, existingExpires string
+	var existingRun, existingIdentity, existingHost, existingExpires string
 	var existingPID int
 	err = tx.QueryRowContext(ctx, `
-		SELECT run_id, owner_pid, hostname, expires_at FROM run_leases WHERE lease_key = ?
-	`, leaseKey).Scan(&existingRun, &existingPID, &existingHost, &existingExpires)
+		SELECT run_id, owner_pid, owner_identity, hostname, expires_at FROM run_leases WHERE lease_key = ?
+	`, leaseKey).Scan(&existingRun, &existingPID, &existingIdentity, &existingHost, &existingExpires)
 
 	if err == nil {
 		expTime, parseErr := time.Parse(time.RFC3339Nano, existingExpires)
 		notExpired := parseErr == nil && expTime.After(now)
 		sameHost := existingHost == host
-		if notExpired && existingRun != runID && (!sameHost || isPIDAlive(existingPID)) {
+		if notExpired && existingRun != runID && (!sameHost || runner.IsProcessOwnerAlive(existingPID, existingIdentity)) {
 			return nil, fmt.Errorf("lease %s is already held by run %s (pid=%d, host=%s)", leaseKey, existingRun, existingPID, existingHost)
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM run_leases WHERE lease_key = ?`, leaseKey); err != nil {
@@ -56,9 +57,9 @@ func AcquireLease(ctx context.Context, db *sql.DB, leaseKey, runID string) (*Lea
 	}
 
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO run_leases (lease_key, run_id, owner_pid, hostname, acquired_at, heartbeat_at, expires_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
-	`, leaseKey, runID, pid, host, nowISO, nowISO, expiresAt); err != nil {
+		INSERT INTO run_leases (lease_key, run_id, owner_pid, owner_identity, hostname, acquired_at, heartbeat_at, expires_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	`, leaseKey, runID, pid, ownerIdentity, host, nowISO, nowISO, expiresAt); err != nil {
 		return nil, fmt.Errorf("acquire lease %s: %w", leaseKey, err)
 	}
 
@@ -104,12 +105,4 @@ func (l *Lease) Release() {
 		close(l.stopCh)
 	}
 	_, _ = l.db.Exec(`DELETE FROM run_leases WHERE lease_key = ? AND run_id = ?`, l.leaseKey, l.runID)
-}
-
-func isPIDAlive(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	err := syscall.Kill(pid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
 }

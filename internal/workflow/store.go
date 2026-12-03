@@ -127,6 +127,10 @@ func (s *SQLiteService) openDB(ctx context.Context, workspaceRoot string) (*sql.
 		_ = db.Close()
 		return nil, "", fmt.Errorf("migrate work_items archived_at: %w", err)
 	}
+	if err := ensureRunLeasesOwnerIdentityColumn(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, "", fmt.Errorf("migrate run_leases owner_identity: %w", err)
+	}
 
 	s.dbs[dbPath] = db
 	return db, wfDir, nil
@@ -142,6 +146,10 @@ func ensureWorkItemsArchivedAtColumn(ctx context.Context, db *sql.DB) error {
 
 func ensureReceiptExecErrorColumn(ctx context.Context, db *sql.DB) error {
 	return ensureTableColumn(ctx, db, "execution_receipts", "exec_error", "TEXT NOT NULL DEFAULT ''")
+}
+
+func ensureRunLeasesOwnerIdentityColumn(ctx context.Context, db *sql.DB) error {
+	return ensureTableColumn(ctx, db, "run_leases", "owner_identity", "TEXT NOT NULL DEFAULT ''")
 }
 
 func ensureTableColumn(ctx context.Context, db *sql.DB, tableName, colName, colDef string) error {
@@ -321,13 +329,14 @@ CREATE TABLE IF NOT EXISTS run_turns (
 );
 
 CREATE TABLE IF NOT EXISTS run_leases (
-  lease_key    TEXT PRIMARY KEY,
-  run_id       TEXT NOT NULL,
-  owner_pid    INTEGER NOT NULL,
-  hostname     TEXT NOT NULL,
-  acquired_at  TEXT NOT NULL,
-  heartbeat_at TEXT NOT NULL,
-  expires_at   TEXT NOT NULL
+  lease_key      TEXT PRIMARY KEY,
+  run_id         TEXT NOT NULL,
+  owner_pid      INTEGER NOT NULL,
+  owner_identity TEXT NOT NULL DEFAULT '',
+  hostname       TEXT NOT NULL,
+  acquired_at    TEXT NOT NULL,
+  heartbeat_at   TEXT NOT NULL,
+  expires_at     TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_nodes_work_status ON task_nodes(work_item_id, status, order_index);
