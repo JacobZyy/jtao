@@ -6,6 +6,7 @@ import {
   pickScanDirectory,
   scanWorkspaces,
 } from './bridge/runtime'
+import { ProjectFilterTabs } from './components/ProjectFilterTabs'
 import { ThemeSwitcher } from './components/ThemeSwitcher'
 import { WorkItemCard } from './components/WorkItemCard'
 import { WorkItemDepGraph } from './components/WorkItemDepGraph'
@@ -160,6 +161,12 @@ export function App() {
 
   const handleInspect = useCallback((item: WorkItemProgress) => {
     setInspectKey(workItemKey(item.workspacePath, item.id))
+  }, [])
+
+  const handleSelectProject = useCallback((nextProject: string) => {
+    startTransition(() => {
+      setProject(nextProject)
+    })
   }, [])
 
   const handleCloseInspect = useCallback(() => {
@@ -483,58 +490,13 @@ export function App() {
           </div>
 
           {workspaces.length > 1 ? (
-            <div
-              role="tablist"
-              aria-label="按项目筛选"
-              className="tabs tabs-border tabs-sm flex-wrap border-b border-base-300/80"
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={effectiveProject === 'all'}
-                className={`tab gap-1.5 font-mono text-xs ${
-                  effectiveProject === 'all'
-                    ? 'tab-active font-medium text-base-content'
-                    : 'text-base-content/65'
-                }`}
-                onClick={() => {
-                  startTransition(() => {
-                    setProject('all')
-                  })
-                }}
-              >
-                <span>全部项目</span>
-                <span className="tabular-nums opacity-65">{statusFilteredItems.length}</span>
-              </button>
-              {workspaces.map(ws => {
-                const selected = effectiveProject === ws.path
-                const tabCount = projectCounts.get(ws.path) ?? 0
-                return (
-                  <button
-                    key={ws.path}
-                    type="button"
-                    role="tab"
-                    aria-selected={selected}
-                    title={ws.path}
-                    className={`tab gap-1.5 font-mono text-xs ${
-                      selected
-                        ? 'tab-active font-medium text-base-content'
-                        : tabCount === 0
-                          ? 'text-base-content/40'
-                          : 'text-base-content/65'
-                    }`}
-                    onClick={() => {
-                      startTransition(() => {
-                        setProject(ws.path)
-                      })
-                    }}
-                  >
-                    <span>{ws.label}</span>
-                    <span className="tabular-nums opacity-65">{tabCount}</span>
-                  </button>
-                )
-              })}
-            </div>
+            <ProjectFilterTabs
+              workspaces={workspaces}
+              effectiveProject={effectiveProject}
+              totalCount={statusFilteredItems.length}
+              projectCounts={projectCounts}
+              onSelectProject={handleSelectProject}
+            />
           ) : null}
         </section>
 
