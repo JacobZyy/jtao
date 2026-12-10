@@ -536,6 +536,166 @@ func TestSoloDoesNotAttachIntegrationWithoutGitWorktree(t *testing.T) {
 	}
 }
 
+func TestSoloBranchReleaseCommitsWithoutIntegrating(t *testing.T) {
+	repo := initSoloGitRepo(t)
+	initialHead := soloGit(t, repo, "rev-parse", "HEAD")
+	wf := workflow.NewService()
+	t.Cleanup(func() { _ = wf.Close() })
+	ctx := t.Context()
+	item, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+		WorkspaceRoot: repo,
+		Title:         "Deliver on branch",
+		SetActive:     true,
+		Nodes: []workflow.TaskNode{{
+			ID: "build", VerifySpec: &workflow.VerifyCommandSpec{Command: "test", Args: []string{"-f", "deliver.txt"}},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	svc := &SoloService{Workflow: wf}
+	res, err := svc.Run(ctx, SoloRunInput{
+		WorkspaceRoot: repo, WorkItemID: item.ID, DeliveryMode: workflow.DeliveryBranchRelease,
+		RunnerOverride: stubAgentRunner{fn: func(_ context.Context, in runner.RunTurnInput) (runner.RunTurnResult, error) {
+			if in.ExecutionCwd == repo || !strings.Contains(in.UserPrompt, "release branch") {
+				t.Fatalf("expected branch-release worktree execution, got %+v", in)
+			}
+			writeSoloFile(t, in.ExecutionCwd, "deliver.txt", "release output")
+			return soloSuccess("built release branch contents")
+		}},
+	})
+	if err != nil || res.Run.Status != "done" || res.Turns != 1 {
+		t.Fatalf("branch release did not complete: %+v, %v", res, err)
+	}
+	wt := res.Run.Worktree
+	if wt == nil || !wt.Preserved || wt.Integrated || wt.IntegrationNodeID != "" {
+		t.Fatalf("unexpected release worktree: %+v", wt)
+	}
+	detail, err := wf.GetWorkItem(ctx, repo, item.ID)
+	if err != nil || detail == nil || len(detail.Nodes) != 1 || detail.IsActive || detail.DeliveryMode != workflow.DeliveryBranchRelease ||
+		detail.DeliveryState != workflow.DeliveryReadyForRelease || detail.DeliveryRef == "" {
+		t.Fatalf("unexpected persisted branch delivery: %+v, %v", detail, err)
+	}
+	if branch := soloGit(t, wt.Path, "branch", "--show-current"); branch != detail.DeliveryRef {
+		t.Fatalf("release ref %q does not match checked-out branch %q", detail.DeliveryRef, branch)
+	}
+	if output := soloGit(t, repo, "show", detail.DeliveryRef+":deliver.txt"); output != "release output" {
+		t.Fatalf("release branch does not contain the verified change: %q", output)
+	}
+	if head := soloGit(t, repo, "rev-parse", "HEAD"); head != initialHead {
+		t.Fatalf("primary advanced during branch release: %s -> %s", initialHead, head)
+	}
+	if eval := EvaluateWorkItemDependencies(ctx, wf, repo, []workflow.WorkItemDependency{{WorkItemID: item.ID}}); !eval.AllSatisfied {
+		t.Fatalf("branch release did not satisfy a done dependency: %+v", eval)
+	}
+
+	resumed, err := svc.Resume(ctx, repo, res.Run.ID, 0, time.Minute, PacingConfig{}, stubAgentRunner{fn: func(context.Context, runner.RunTurnInput) (runner.RunTurnResult, error) {
+		t.Fatal("resuming a completed branch release must not invoke the agent")
+		return runner.RunTurnResult{}, nil
+	}})
+	if err != nil || resumed.Run.Status != "done" || resumed.WorkItem.DeliveryRef != detail.DeliveryRef {
+		t.Fatalf("branch release was not retained on resume: %+v, %v", resumed, err)
+	}
+}
+
+func TestSoloBranchReleaseResumesAfterCommitHookFailure(t *testing.T) {
+	repo := initSoloGitRepo(t)
+	hook := filepath.Join(repo, ".git", "hooks", "pre-commit")
+	if err := os.WriteFile(hook, []byte("#!/bin/sh\necho 'release hook rejected commit' >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	wf := workflow.NewService()
+	t.Cleanup(func() { _ = wf.Close() })
+	item, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+		WorkspaceRoot: repo, Title: "Release after hook retry", DeliveryMode: workflow.DeliveryBranchRelease,
+		Nodes: []workflow.TaskNode{{ID: "edit"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := &SoloService{Workflow: wf}
+	input := SoloRunInput{
+		WorkspaceRoot: repo, WorkItemID: item.ID,
+		RunnerOverride: stubAgentRunner{fn: func(_ context.Context, in runner.RunTurnInput) (runner.RunTurnResult, error) {
+			writeSoloFile(t, in.ExecutionCwd, "output.txt", "verified changes")
+			return soloSuccess("verified changes", "file:output.txt")
+		}},
+	}
+	first, err := svc.Run(ctx, input)
+	if err != nil || first.Run.Status != "blocked" || first.WorkItem.DeliveryRef != "" ||
+		first.Run.Worktree == nil || !first.Run.Worktree.Preserved || !strings.Contains(first.FinalNote, "release hook rejected commit") {
+		t.Fatalf("failed delivery should preserve the worktree without marking readiness: %+v, %v", first, err)
+	}
+	if _, err := svc.Run(ctx, input); err == nil || !strings.Contains(err.Error(), first.Run.ID) {
+		t.Fatalf("a new run should direct the operator back to the preserved worktree, got %v", err)
+	}
+	if err := os.Remove(hook); err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := svc.Resume(ctx, repo, first.Run.ID, 0, time.Minute, PacingConfig{}, stubAgentRunner{fn: func(context.Context, runner.RunTurnInput) (runner.RunTurnResult, error) {
+		t.Fatal("retrying branch delivery must not rerun completed nodes")
+		return runner.RunTurnResult{}, nil
+	}})
+	if err != nil || resumed.Run.Status != "done" || resumed.Turns != 0 ||
+		resumed.WorkItem.DeliveryState != workflow.DeliveryReadyForRelease {
+		t.Fatalf("resume did not finish delivery: %+v, %v", resumed, err)
+	}
+	if got := soloGit(t, repo, "show", resumed.WorkItem.DeliveryRef+":output.txt"); got != "verified changes" {
+		t.Fatalf("resumed release lost verified changes: %q", got)
+	}
+}
+
+func TestSoloWorkspacePoliciesSkipGitIntegration(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		isolation workflow.IsolationMode
+		delivery  workflow.DeliveryMode
+		readOnly  bool
+	}{
+		{name: "direct", isolation: workflow.IsolationDirect},
+		{name: "readonly", isolation: workflow.IsolationReadOnly, readOnly: true},
+		{name: "report only", isolation: workflow.IsolationWorktree, delivery: workflow.DeliveryReportOnly, readOnly: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			repo := initSoloGitRepo(t)
+			wf := workflow.NewService()
+			t.Cleanup(func() { _ = wf.Close() })
+			ctx := t.Context()
+			item, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+				WorkspaceRoot: repo, Title: "Check workspace", IsolationMode: test.isolation,
+				Nodes: []workflow.TaskNode{
+					{ID: "inspect"},
+					{ID: "integrate", NodeKind: workflow.NodeKindMergeGate, Role: workflow.IntegratorRole},
+				},
+				Edges: []workflow.TaskEdge{{FromNodeID: "inspect", ToNodeID: "integrate"}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			svc := &SoloService{Workflow: wf}
+			res, err := svc.Run(ctx, SoloRunInput{
+				WorkspaceRoot: repo, WorkItemID: item.ID, DeliveryMode: test.delivery, MaxIterations: 1,
+				RunnerOverride: stubAgentRunner{fn: func(_ context.Context, in runner.RunTurnInput) (runner.RunTurnResult, error) {
+					if in.ExecutionCwd != repo || (in.SandboxMode == "read-only") != test.readOnly ||
+						!strings.Contains(in.UserPrompt, "Node `inspect`") {
+						t.Fatalf("unexpected agent turn: %+v", in)
+					}
+					return soloSuccess("inspected workspace", "file:.gitignore")
+				}},
+			})
+			if err != nil || res.Run.Status != "done" || res.Run.Worktree != nil || res.Turns != 1 {
+				t.Fatalf("unexpected workspace run: %+v, %v", res, err)
+			}
+			detail, err := wf.GetWorkItem(ctx, repo, item.ID)
+			if err != nil || len(detail.Nodes) != 2 || detail.Nodes[1].Status != workflow.NodeSkipped || detail.DeliveryState != "" {
+				t.Fatalf("unexpected graph or delivery state: %+v, %v", detail, err)
+			}
+		})
+	}
+}
+
 func TestSoloFastForwardsPrecommittedWorkThroughExistingTerminalGate(t *testing.T) {
 	ctx := t.Context()
 	repo := initSoloGitRepo(t)

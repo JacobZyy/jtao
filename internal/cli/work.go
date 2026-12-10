@@ -23,6 +23,7 @@ func newWorkCmd(app *App) *cobra.Command {
 
 	// jtao work create
 	var id, title, objective, blueprint, graphFile, originClient, originSessionID string
+	var isolationMode, deliveryMode string
 	var dependsOnFlags []string
 	var setActive, exportMD bool
 	createCmd := &cobra.Command{
@@ -56,12 +57,21 @@ func newWorkCmd(app *App) *cobra.Command {
 				}
 				dependsOn = append(dependsOn, workflow.WorkItemDependency{WorkItemID: trimmed})
 			}
+			policy, err := scheduler.ResolveWorkspacePolicy(app.Workspace, scheduler.WorkspacePolicy{
+				IsolationMode: workflow.IsolationMode(isolationMode),
+				DeliveryMode:  workflow.DeliveryMode(deliveryMode),
+			})
+			if err != nil {
+				return err
+			}
 			detail, err := app.Workflow.CreateWorkItem(cmd.Context(), workflow.CreateWorkItemInput{
 				WorkspaceRoot:   app.Workspace,
 				ID:              id,
 				Title:           title,
 				Objective:       objective,
 				Blueprint:       blueprint,
+				IsolationMode:   policy.IsolationMode,
+				DeliveryMode:    policy.DeliveryMode,
 				OriginClient:    originClient,
 				OriginSessionID: originSessionID,
 				DependsOn:       dependsOn,
@@ -82,6 +92,8 @@ func newWorkCmd(app *App) *cobra.Command {
 	createCmd.Flags().StringVar(&title, "title", "", "WorkItem title")
 	createCmd.Flags().StringVar(&objective, "objective", "", "WorkItem objective")
 	createCmd.Flags().StringVar(&blueprint, "blueprint", "single", "single|feature|bugfix|refactor|security")
+	createCmd.Flags().StringVar(&isolationMode, "isolation-mode", "", "worktree|direct|readonly (defaults to workspace policy)")
+	createCmd.Flags().StringVar(&deliveryMode, "delivery-mode", "", "merge_and_push|branch_release|local_only|report_only (defaults to workspace policy)")
 	createCmd.Flags().StringVar(&graphFile, "graph", "", "Path to JSON file with {nodes, edges, dependsOn}")
 	createCmd.Flags().StringVar(&originClient, "origin-client", "", "Origin client name (e.g. antigravity|codex|cli)")
 	createCmd.Flags().StringVar(&originSessionID, "origin-session-id", "", "Origin conversation/session ID")
@@ -325,7 +337,7 @@ func newSoloCmd(app *App) *cobra.Command {
 		Short: "Run, resume, inspect, or stop graph-driven Solo agent loops",
 	}
 
-	var wiID, runIDFlag, provider, baseRef string
+	var wiID, runIDFlag, provider, baseRef, isolationMode, deliveryMode string
 	var useWorktree, disableWorktree, ignoreDeps, ignoreConcurrency, dryRun, unattended, safeBypass bool
 	var maxIter, timeoutSec, quotaMax, quotaWinMin, cadenceBaseSec, cadenceMaxSec, quietThreshold int
 	runCmd := &cobra.Command{
@@ -340,12 +352,23 @@ func newSoloCmd(app *App) *cobra.Command {
 				wiID = active.ID
 			}
 			svc := app.newSoloService()
+			in := scheduler.SoloRunInput{
+				WorkspaceRoot:      app.Workspace,
+				WorkItemID:         wiID,
+				RunID:              runIDFlag,
+				Provider:           provider,
+				IsolationMode:      workflow.IsolationMode(isolationMode),
+				DeliveryMode:       workflow.DeliveryMode(deliveryMode),
+				UseWorktree:        useWorktree,
+				DisableWorktree:    disableWorktree,
+				IgnoreDependencies: ignoreDeps,
+				IgnoreConcurrency:  ignoreConcurrency,
+				BaseRef:            baseRef,
+				MaxIterations:      maxIter,
+				TurnTimeout:        time.Duration(timeoutSec) * time.Second,
+			}
 			if dryRun {
-				rep, err := svc.DryRun(cmd.Context(), scheduler.SoloRunInput{
-					WorkspaceRoot: app.Workspace,
-					WorkItemID:    wiID,
-					Provider:      provider,
-				})
+				rep, err := svc.DryRun(cmd.Context(), in)
 				if err != nil {
 					return err
 				}
@@ -353,7 +376,7 @@ func newSoloCmd(app *App) *cobra.Command {
 					return fmt.Sprintf("dry-run verdict=%s workItem=%s provider=%s ready=%v", rep.Verdict, rep.WorkItemID, rep.Provider, rep.ReadyNodes)
 				})
 			}
-			pacing := scheduler.PacingConfig{
+			in.Pacing = scheduler.PacingConfig{
 				Enabled:        unattended || quotaMax > 0 || cadenceBaseSec > 0 || quietThreshold > 0,
 				QuotaMaxTurns:  quotaMax,
 				QuotaWindow:    time.Duration(quotaWinMin) * time.Minute,
@@ -362,20 +385,7 @@ func newSoloCmd(app *App) *cobra.Command {
 				QuietThreshold: quietThreshold,
 				SafeBypass:     safeBypass,
 			}
-			res, err := svc.Run(cmd.Context(), scheduler.SoloRunInput{
-				WorkspaceRoot:      app.Workspace,
-				WorkItemID:         wiID,
-				RunID:              runIDFlag,
-				Provider:           provider,
-				UseWorktree:        useWorktree,
-				DisableWorktree:    disableWorktree,
-				IgnoreDependencies: ignoreDeps,
-				IgnoreConcurrency:  ignoreConcurrency,
-				BaseRef:            baseRef,
-				MaxIterations:      maxIter,
-				TurnTimeout:        time.Duration(timeoutSec) * time.Second,
-				Pacing:             pacing,
-			})
+			res, err := svc.Run(cmd.Context(), in)
 			if err != nil {
 				return err
 			}
@@ -387,8 +397,10 @@ func newSoloCmd(app *App) *cobra.Command {
 	runCmd.Flags().StringVar(&wiID, "work-item", "", "WorkItem ID (defaults to active)")
 	runCmd.Flags().StringVar(&runIDFlag, "run-id", "", "Optional pre-allocated Run ID")
 	runCmd.Flags().StringVar(&provider, "provider", "codex", "codex|claude")
-	runCmd.Flags().BoolVar(&useWorktree, "worktree", false, "Explicitly require an isolated git worktree (enabled automatically in git repos unless --no-worktree)")
-	runCmd.Flags().BoolVar(&disableWorktree, "no-worktree", false, "Run directly in the primary workspace without git worktree isolation")
+	runCmd.Flags().StringVar(&isolationMode, "isolation-mode", "", "worktree|direct|readonly (defaults to WorkItem policy)")
+	runCmd.Flags().StringVar(&deliveryMode, "delivery-mode", "", "merge_and_push|branch_release|local_only|report_only (defaults to WorkItem policy)")
+	runCmd.Flags().BoolVar(&useWorktree, "worktree", false, "Legacy option to select worktree isolation")
+	runCmd.Flags().BoolVar(&disableWorktree, "no-worktree", false, "Legacy option to select direct isolation")
 	runCmd.Flags().BoolVar(&ignoreDeps, "ignore-dependencies", false, "Bypass upstream WorkItem dependency wait and start immediately")
 	runCmd.Flags().BoolVar(&ignoreConcurrency, "ignore-concurrency", false, "Bypass global/per-workspace execution concurrency limits")
 	runCmd.Flags().StringVar(&baseRef, "base-ref", "HEAD", "Base git ref for worktree isolation")

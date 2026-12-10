@@ -109,21 +109,31 @@ func EvaluateWorkItemDependencies(
 		}
 
 		if upDetail.Status == workflow.WorkDone {
-			// Ensure worktree integration finished if a worktree run existed.
+			itemStatus.Status = "done"
+			isSolo := upSnap != nil && upSnap.Run.Mode == "solo"
+			policy := WorkspacePolicy{IsolationMode: upDetail.IsolationMode, DeliveryMode: upDetail.DeliveryMode}
+			if isSolo && !policy.readOnly() && policy.DeliveryMode == workflow.DeliveryBranchRelease && upDetail.DeliveryRef == "" {
+				res.AllSatisfied = false
+				itemStatus.Reason = "等待上游工单完成发布分支"
+				waitingParts = append(waitingParts, fmt.Sprintf("%s/%s（待交付分支）", filepath.Base(depWS), dep.WorkItemID))
+				res.Items = append(res.Items, itemStatus)
+				continue
+			}
+
+			primaryDelivery := !isSolo || (!policy.readOnly() && policy.DeliveryMode == workflow.DeliveryMergeAndPush)
 			integrated := true
 			pushed := false
-			if upSnap != nil && upSnap.Run.Worktree != nil && upSnap.Run.Worktree.Enabled {
+			if primaryDelivery && upSnap != nil && upSnap.Run.Worktree != nil && upSnap.Run.Worktree.Enabled {
 				integrated = upSnap.Run.Worktree.Integrated
 				if integrated && strings.TrimSpace(upSnap.Run.Worktree.IntegratedCommit) != "" {
 					gitSync := runner.InspectPrimaryGitSync(depWS)
 					pushed = runner.IsCommitPushed(gitSync.PrimaryWorktree, upSnap.Run.Worktree.IntegratedCommit, gitSync.RemoteRef)
 				}
-			} else if req == "pushed" {
+			} else if primaryDelivery && req == "pushed" {
 				// Non-worktree done item: check primary repo has no unpushed commits.
 				gitSync := runner.InspectPrimaryGitSync(depWS)
 				pushed = gitSync.RemoteRef != "" && gitSync.AheadCount == 0
 			}
-			itemStatus.Status = "done"
 			itemStatus.Pushed = pushed
 
 			if !integrated {

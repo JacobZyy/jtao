@@ -100,7 +100,7 @@ func concurrencyControlDisabledInTest() bool {
 		strings.TrimSpace(os.Getenv("JTAO_SCHEDULER_DB")) == ""
 }
 
-// ResolveConcurrencyConfigPath returns the global config path (~/.jtao/config.json),
+// ResolveConcurrencyConfigPath returns the shared config path (~/.jtao/config.json),
 // honoring JTAO_CONFIG_PATH or JTAO_STATE_DIR when set.
 func ResolveConcurrencyConfigPath() (string, error) {
 	if explicit := strings.TrimSpace(os.Getenv("JTAO_CONFIG_PATH")); explicit != "" {
@@ -187,9 +187,11 @@ func SaveConcurrencyConfig(cfg ConcurrencyConfig) (ConcurrencyConfig, error) {
 	if err != nil {
 		return ConcurrencyConfig{}, err
 	}
-	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
-		return ConcurrencyConfig{}, fmt.Errorf("create config directory: %w", err)
+	lock, err := lockConfigFile(cfgPath)
+	if err != nil {
+		return ConcurrencyConfig{}, err
 	}
+	defer lock.Close()
 
 	root := make(map[string]json.RawMessage)
 	if existing, err := os.ReadFile(cfgPath); err == nil && len(existing) > 0 {

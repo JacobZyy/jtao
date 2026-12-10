@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -48,6 +49,30 @@ func TestReceiptExecutorRunsAndRecords(t *testing.T) {
 	}
 	if out.ReceiptID != "receipt:test-1" || captured.ExitCode != 0 || captured.StdoutSHA256 == "" {
 		t.Fatalf("unexpected receipt output: %+v captured=%+v", out, captured)
+	}
+}
+
+func TestReceiptExecutorReadOnlyDeniesWrites(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("exercises the native macOS sandbox")
+	}
+	ws := t.TempDir()
+	command := []string{"-c", "echo attempted > write-probe"}
+	out, err := (ReceiptExecutor{}).RunAndRecord(t.Context(), ReceiptExecInput{
+		WorkspaceRoot: ws,
+		Command:       "sh",
+		Args:          command,
+		ReadOnly:      true,
+	})
+	if err != nil || out.Record.ExitCode == 0 || out.Record.ExecError != "" {
+		t.Fatalf("read-only verification should execute and fail on the write: %+v, %v", out, err)
+	}
+	if !strings.Contains(out.Record.OutputExcerpt, "write-probe") ||
+		out.Record.Command != "sh" || !slices.Equal(out.Record.Args, command) {
+		t.Fatalf("unexpected verification receipt: %+v", out.Record)
+	}
+	if _, err := os.Stat(filepath.Join(ws, "write-probe")); !os.IsNotExist(err) {
+		t.Fatalf("verification wrote to the workspace: %v", err)
 	}
 }
 

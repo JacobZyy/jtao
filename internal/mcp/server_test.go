@@ -12,12 +12,22 @@ import (
 
 	"github.com/JacobZyy/jtao/internal/memory"
 	"github.com/JacobZyy/jtao/internal/runner"
+	"github.com/JacobZyy/jtao/internal/scheduler"
 	"github.com/JacobZyy/jtao/internal/workflow"
 )
 
 func TestMCPServerToolDiscoveryAndRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	ws := t.TempDir()
+	binDir := t.TempDir()
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := os.WriteFile(filepath.Join(binDir, "codex"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	probeWorker := filepath.Join(binDir, "jtao")
+	if err := os.WriteFile(probeWorker, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 
 	mem := memory.NewService()
 	defer mem.Close()
@@ -26,6 +36,7 @@ func TestMCPServerToolDiscoveryAndRoundTrip(t *testing.T) {
 
 	srv := NewServer(Config{
 		DefaultWorkspace: ws,
+		BinaryPath:       probeWorker,
 		Memory:           mem,
 		Workflow:         wf,
 	})
@@ -57,9 +68,9 @@ func TestMCPServerToolDiscoveryAndRoundTrip(t *testing.T) {
 	writeRes, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
 		Name: "memory_write",
 		Arguments: map[string]any{
-			"text":        "MCP 回环测试：记住订单状态机严格单向流转",
+			"text":         "MCP 回环测试：记住订单状态机严格单向流转",
 			"work_item_id": "wi-mcp-test",
-			"entities":    []string{"order-fsm"},
+			"entities":     []string{"order-fsm"},
 		},
 	})
 	if err != nil || writeRes.IsError {
@@ -85,9 +96,11 @@ func TestMCPServerToolDiscoveryAndRoundTrip(t *testing.T) {
 	createRes, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
 		Name: "workflow_work_create",
 		Arguments: map[string]any{
-			"id":         "mcp-e2e",
-			"title":      "MCP E2E Delivery",
-			"set_active": true,
+			"id":             "mcp-e2e",
+			"title":          "MCP E2E Delivery",
+			"set_active":     true,
+			"isolation_mode": "direct",
+			"delivery_mode":  "local_only",
 			"nodes": []map[string]any{
 				{
 					"id":    "n1",
@@ -103,6 +116,10 @@ func TestMCPServerToolDiscoveryAndRoundTrip(t *testing.T) {
 	})
 	if err != nil || createRes.IsError {
 		t.Fatalf("workflow_work_create failed: err=%v res=%+v", err, createRes)
+	}
+	detail, err := wf.GetWorkItem(ctx, ws, "mcp-e2e")
+	if err != nil || detail == nil || detail.IsolationMode != workflow.IsolationDirect || detail.DeliveryMode != workflow.DeliveryLocalOnly {
+		t.Fatalf("unexpected MCP WorkItem policy: %+v, %v", detail, err)
 	}
 
 	claimRes, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
@@ -173,6 +190,27 @@ func TestMCPServerToolDiscoveryAndRoundTrip(t *testing.T) {
 	var stOut schedulerStatusOut
 	if err := json.Unmarshal(stBytes, &stOut); err != nil || stOut.Found {
 		t.Fatalf("expected found=false when no runs exist, got %s", string(stBytes))
+	}
+
+	startRes, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name: "scheduler_solo_start",
+		Arguments: map[string]any{
+			"work_item_id":   "mcp-e2e",
+			"isolation_mode": "readonly",
+			"delivery_mode":  "report_only",
+		},
+	})
+	if err != nil || startRes.IsError {
+		t.Fatalf("scheduler_solo_start failed: err=%v res=%+v", err, startRes)
+	}
+	startBytes, _ := json.Marshal(startRes.StructuredContent)
+	var start scheduler.BackgroundStartResult
+	if err := json.Unmarshal(startBytes, &start); err != nil {
+		t.Fatal(err)
+	}
+	args, err := os.ReadFile(start.LogPath)
+	if err != nil || !strings.Contains(string(args), "--isolation-mode\nreadonly\n--delivery-mode\nreport_only\n") {
+		t.Fatalf("background launcher dropped Solo policy overrides: args=%q, err=%v", args, err)
 	}
 }
 

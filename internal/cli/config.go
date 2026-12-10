@@ -6,6 +6,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/JacobZyy/jtao/internal/scheduler"
+	"github.com/JacobZyy/jtao/internal/workflow"
 )
 
 func newConfigCmd(app *App) *cobra.Command {
@@ -49,6 +50,42 @@ func newConfigCmd(app *App) *cobra.Command {
 	concCmd.Flags().IntVar(&maxGlobal, "global", scheduler.DefaultMaxConcurrentRuns, "Max concurrent executing runs globally (0 = unlimited)")
 	concCmd.Flags().IntVar(&maxPerWorkspace, "per-workspace", scheduler.DefaultMaxConcurrentPerWorkspace, "Max concurrent executing runs per repository (0 = unlimited)")
 
-	cfgCmd.AddCommand(concCmd)
+	printPolicy := func(cmd *cobra.Command, policy scheduler.WorkspacePolicy) error {
+		return app.printResult(cmd, policy, func() string {
+			return fmt.Sprintf("isolationMode=%s\ndeliveryMode=%s", policy.IsolationMode, policy.DeliveryMode)
+		})
+	}
+	getCmd := &cobra.Command{
+		Use:   "get",
+		Short: "Show the effective policy for this workspace",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			policy, err := scheduler.ReadWorkspacePolicy(app.Workspace)
+			if err != nil {
+				return err
+			}
+			return printPolicy(cmd, policy)
+		},
+	}
+	var isolationMode, deliveryMode string
+	setCmd := &cobra.Command{
+		Use:   "set",
+		Short: "Set one or both policy defaults for this workspace",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			policy, err := scheduler.WriteWorkspacePolicy(app.Workspace, scheduler.WorkspacePolicy{
+				IsolationMode: workflow.IsolationMode(isolationMode),
+				DeliveryMode:  workflow.DeliveryMode(deliveryMode),
+			})
+			if err != nil {
+				return err
+			}
+			return printPolicy(cmd, policy)
+		},
+	}
+	setCmd.Flags().StringVar(&isolationMode, "isolation-mode", "", "worktree, direct, or readonly")
+	setCmd.Flags().StringVar(&deliveryMode, "delivery-mode", "", "merge_and_push, branch_release, local_only, or report_only")
+
+	cfgCmd.AddCommand(concCmd, getCmd, setCmd)
 	return cfgCmd
 }

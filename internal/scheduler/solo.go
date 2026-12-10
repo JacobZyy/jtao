@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"strings"
@@ -24,10 +25,12 @@ type SoloRunInput struct {
 	WorkItemID         string
 	RunID              string // Optional pre-allocated Run ID (auto-generated if empty)
 	Provider           string // codex | claude
-	UseWorktree        bool   // Explicitly require an isolated git worktree
-	DisableWorktree    bool   // Explicitly opt out of automatic worktree isolation in git repos
-	IgnoreDependencies bool   // Bypass upstream WorkItem dependency waiting
-	IgnoreConcurrency  bool   // Bypass global/per-workspace execution concurrency limits
+	IsolationMode      workflow.IsolationMode
+	DeliveryMode       workflow.DeliveryMode
+	UseWorktree        bool // Legacy worktree opt-in when IsolationMode is omitted
+	DisableWorktree    bool // Legacy worktree opt-out when IsolationMode is omitted
+	IgnoreDependencies bool // Bypass upstream WorkItem dependency waiting
+	IgnoreConcurrency  bool // Bypass global/per-workspace execution concurrency limits
 	BaseRef            string
 	MaxIterations      int
 	TurnTimeout        time.Duration
@@ -141,6 +144,15 @@ func (s *SoloService) DryRun(ctx context.Context, in SoloRunInput) (SoloReadines
 		report.Reasons = append(report.Reasons, fmt.Sprintf("work item %s is cancelled and cannot be run", in.WorkItemID))
 		return report, nil
 	}
+	policy, err := selectSoloPolicy(detail.WorkItem, in)
+	if err != nil {
+		return SoloReadinessReport{}, err
+	}
+	if _, err := policy.useSoloWorktree(in.WorkspaceRoot, in.IsolationMode == workflow.IsolationWorktree || in.UseWorktree); err != nil {
+		report.Verdict = "blocked"
+		report.Reasons = append(report.Reasons, err.Error())
+		return report, nil
+	}
 
 	readyNodes, err := s.Workflow.ListReadyNodes(ctx, in.WorkspaceRoot, in.WorkItemID)
 	if err != nil {
@@ -193,6 +205,20 @@ func (s *SoloService) Run(ctx context.Context, in SoloRunInput) (SoloRunResult, 
 		}
 	}
 
+	runID := strings.TrimSpace(in.RunID)
+	if runID == "" {
+		runID = newRunID("run:solo")
+	}
+	db, err := s.Workflow.DB(ctx, in.WorkspaceRoot)
+	if err != nil {
+		return SoloRunResult{}, err
+	}
+	lease, err := AcquireLease(ctx, db, "workitem:"+strings.TrimSpace(in.WorkItemID), runID)
+	if err != nil {
+		return SoloRunResult{}, err
+	}
+	defer lease.Release()
+
 	detail, err := s.Workflow.GetWorkItem(ctx, in.WorkspaceRoot, in.WorkItemID)
 	if err != nil {
 		return SoloRunResult{}, err
@@ -203,16 +229,30 @@ func (s *SoloService) Run(ctx context.Context, in SoloRunInput) (SoloRunResult, 
 	if detail.Status == workflow.WorkCancelled {
 		return SoloRunResult{}, fmt.Errorf("work item %s is cancelled and cannot be run", in.WorkItemID)
 	}
+	policy, err := selectSoloPolicy(detail.WorkItem, in)
+	if err != nil {
+		return SoloRunResult{}, err
+	}
+	prepareWorktree, err := policy.useSoloWorktree(in.WorkspaceRoot, in.IsolationMode == workflow.IsolationWorktree || in.UseWorktree)
+	if err != nil {
+		return SoloRunResult{}, err
+	}
+	if prepareWorktree && policy.DeliveryMode == workflow.DeliveryBranchRelease &&
+		detail.DeliveryMode == workflow.DeliveryBranchRelease && detail.Status == workflow.WorkDone && detail.DeliveryRef == "" {
+		prior, err := latestRunForWorkItem(ctx, db, detail.ID)
+		if err != nil {
+			return SoloRunResult{}, err
+		}
+		if prior != nil && prior.Mode == "solo" && prior.Worktree != nil && prior.Worktree.Enabled && prior.Worktree.Path != "" && !prior.Worktree.Integrated {
+			return SoloRunResult{}, fmt.Errorf("resume Solo run %s to finish releasing its existing worktree at %s", prior.ID, prior.Worktree.Path)
+		}
+	}
 
 	maxIter := in.MaxIterations
 	if maxIter <= 0 {
 		maxIter = defaultMaxIterations
 	}
 
-	runID := strings.TrimSpace(in.RunID)
-	if runID == "" {
-		runID = newRunID("run:solo")
-	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	initialStatus := "running"
 	initialSummary := ""
@@ -234,23 +274,15 @@ func (s *SoloService) Run(ctx context.Context, in SoloRunInput) (SoloRunResult, 
 		CreatedAt:     now,
 		UpdatedAt:     now,
 	}
-	if in.DisableWorktree {
-		run.Worktree = &runner.WorktreeHandle{}
-	}
-
-	db, err := s.Workflow.DB(ctx, in.WorkspaceRoot)
-	if err != nil {
-		return SoloRunResult{}, err
-	}
 	if err := insertRun(ctx, db, run); err != nil {
 		return SoloRunResult{}, fmt.Errorf("create solo run: %w", err)
 	}
 
-	effectiveWorktree := !in.DisableWorktree && (in.UseWorktree || runner.IsGitRepo(in.WorkspaceRoot))
-	return s.executeLoop(ctx, in.WorkspaceRoot, run, ag, in.TurnTimeout, in.Pacing, soloLoopOptions{
+	return s.executeLoop(ctx, db, in.WorkspaceRoot, run, detail.WorkItem, ag, in.TurnTimeout, in.Pacing, soloLoopOptions{
 		IgnoreDependencies: in.IgnoreDependencies,
 		IgnoreConcurrency:  in.IgnoreConcurrency,
-		PrepareWorktree:    effectiveWorktree,
+		Policy:             policy,
+		PrepareWorktree:    prepareWorktree,
 		BaseRef:            in.BaseRef,
 	})
 }
@@ -281,6 +313,33 @@ func (s *SoloService) ResumeWithOptions(ctx context.Context, in SoloResumeInput)
 	if run == nil {
 		return SoloRunResult{}, fmt.Errorf("run not found: %s", in.RunID)
 	}
+	lease, err := AcquireLease(ctx, db, "workitem:"+run.WorkItemID, run.ID)
+	if err != nil {
+		return SoloRunResult{Run: *run}, err
+	}
+	defer lease.Release()
+
+	detail, err := s.Workflow.GetWorkItem(ctx, workspaceRoot, run.WorkItemID)
+	if err != nil {
+		return SoloRunResult{}, err
+	}
+	if detail == nil {
+		return SoloRunResult{}, fmt.Errorf("work item not found: %s", run.WorkItemID)
+	}
+	if detail.Status == workflow.WorkCancelled {
+		return SoloRunResult{}, fmt.Errorf("work item %s is cancelled and cannot be resumed", run.WorkItemID)
+	}
+	policy, err := selectSoloPolicy(detail.WorkItem, SoloRunInput{
+		UseWorktree:     in.UseWorktree,
+		DisableWorktree: in.DisableWorktree || (run.Worktree != nil && !run.Worktree.Enabled && !in.UseWorktree),
+	})
+	if err != nil {
+		return SoloRunResult{}, err
+	}
+	useWorktree, err := policy.useSoloWorktree(workspaceRoot, in.UseWorktree)
+	if err != nil {
+		return SoloRunResult{}, err
+	}
 
 	if override := strings.TrimSpace(in.Provider); override != "" {
 		run.Provider = normalizeProvider(override)
@@ -294,31 +353,31 @@ func (s *SoloService) ResumeWithOptions(ctx context.Context, in SoloResumeInput)
 	}
 
 	if run.Worktree != nil && run.Worktree.Enabled {
-		if strings.TrimSpace(run.Worktree.Path) == "" {
+		if !useWorktree {
+			return SoloRunResult{}, fmt.Errorf("cannot resume run %s outside its isolated worktree", run.ID)
+		}
+		if run.Worktree.Path == "" && detail.DeliveryState != workflow.DeliveryReadyForRelease {
 			return SoloRunResult{}, fmt.Errorf("cannot resume run %s: isolated worktree was already cleaned up", run.ID)
 		}
-		if info, statErr := os.Stat(run.Worktree.Path); statErr != nil || !info.IsDir() {
-			return SoloRunResult{}, fmt.Errorf("cannot resume run %s: preserved worktree missing at %s", run.ID, run.Worktree.Path)
+		if run.Worktree.Path != "" {
+			if info, statErr := os.Stat(run.Worktree.Path); statErr != nil || !info.IsDir() {
+				return SoloRunResult{}, fmt.Errorf("cannot resume run %s: preserved worktree missing at %s", run.ID, run.Worktree.Path)
+			}
 		}
 	}
 
 	now := s.now().UTC().Format(time.RFC3339Nano)
 	_, _ = markIncompleteTurnsCrashed(ctx, db, run.ID, now)
 
-	if detail, err := s.Workflow.GetWorkItem(ctx, workspaceRoot, run.WorkItemID); err == nil && detail != nil {
-		if detail.Status == workflow.WorkCancelled {
-			return SoloRunResult{}, fmt.Errorf("work item %s is cancelled and cannot be resumed", run.WorkItemID)
+	reopen := make(map[string]bool)
+	for _, n := range detail.Nodes {
+		if n.Status == workflow.NodeBlocked || n.Status == workflow.NodeFailed {
+			reopen[n.ID] = true
 		}
-		reopen := make(map[string]bool)
-		for _, n := range detail.Nodes {
-			if n.Status == workflow.NodeBlocked || n.Status == workflow.NodeFailed {
-				reopen[n.ID] = true
-			}
-		}
-		if len(reopen) > 0 {
-			if err := resetNodesForRetry(ctx, db, run.WorkItemID, reopen); err != nil {
-				return SoloRunResult{}, fmt.Errorf("reopen blocked nodes: %w", err)
-			}
+	}
+	if len(reopen) > 0 {
+		if err := resetNodesForRetry(ctx, db, run.WorkItemID, reopen); err != nil {
+			return SoloRunResult{}, fmt.Errorf("reopen blocked nodes: %w", err)
 		}
 	}
 
@@ -338,11 +397,11 @@ func (s *SoloService) ResumeWithOptions(ctx context.Context, in SoloResumeInput)
 		return SoloRunResult{}, err
 	}
 
-	prepareWT := !in.DisableWorktree && (run.Worktree == nil || in.UseWorktree) && (in.UseWorktree || runner.IsGitRepo(workspaceRoot))
-	return s.executeLoop(ctx, workspaceRoot, *run, ag, in.TurnTimeout, in.Pacing, soloLoopOptions{
+	return s.executeLoop(ctx, db, workspaceRoot, *run, detail.WorkItem, ag, in.TurnTimeout, in.Pacing, soloLoopOptions{
 		IgnoreDependencies: in.IgnoreDependencies,
 		IgnoreConcurrency:  in.IgnoreConcurrency,
-		PrepareWorktree:    prepareWT,
+		Policy:             policy,
+		PrepareWorktree:    useWorktree,
 	})
 }
 
@@ -386,38 +445,85 @@ func (s *SoloService) Status(ctx context.Context, workspaceRoot, runID, workItem
 type soloLoopOptions struct {
 	IgnoreDependencies bool
 	IgnoreConcurrency  bool
+	Policy             WorkspacePolicy
 	PrepareWorktree    bool
 	BaseRef            string
 }
 
-func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run RunRecord, ag runner.AgentRunner, turnTimeout time.Duration, pacing PacingConfig, opts soloLoopOptions) (SoloRunResult, error) {
-	db, err := s.Workflow.DB(ctx, workspaceRoot)
-	if err != nil {
-		return SoloRunResult{}, err
-	}
-
-	lease, err := AcquireLease(ctx, db, "workitem:"+run.WorkItemID, run.ID)
-	if err != nil {
-		return SoloRunResult{Run: run}, err
-	}
-	defer lease.Release()
-
-	// Wait for upstream WorkItem dependencies BEFORE preparing worktree so this run
-	// always branches from the latest primary HEAD after upstream integration completes.
-	if !opts.IgnoreDependencies {
-		if detail, err := s.Workflow.GetWorkItem(ctx, workspaceRoot, run.WorkItemID); err == nil && detail != nil && len(detail.DependsOn) > 0 {
-			proceed, waitNote := waitForWorkItemDependencies(ctx, s.Workflow, db, &run, workspaceRoot, detail.DependsOn, s.SleepFunc, s.now)
-			if !proceed {
-				persistCtx := context.WithoutCancel(ctx)
-				run.SummaryText = waitNote
-				run.UpdatedAt = s.now().UTC().Format(time.RFC3339Nano)
-				_ = updateRun(persistCtx, db, run)
-				return SoloRunResult{
-					Run:       run,
-					WorkItem:  detail.WorkItem,
-					FinalNote: waitNote,
-				}, nil
+func selectSoloPolicy(item workflow.WorkItem, in SoloRunInput) (WorkspacePolicy, error) {
+	policy := WorkspacePolicy{IsolationMode: in.IsolationMode, DeliveryMode: in.DeliveryMode}
+	if policy.IsolationMode == "" {
+		policy.IsolationMode = item.IsolationMode
+		if policy.IsolationMode != workflow.IsolationReadOnly {
+			switch {
+			case in.DisableWorktree:
+				policy.IsolationMode = workflow.IsolationDirect
+			case in.UseWorktree:
+				policy.IsolationMode = workflow.IsolationWorktree
 			}
+		}
+	}
+	if policy.DeliveryMode == "" {
+		policy.DeliveryMode = item.DeliveryMode
+	}
+	return policy.normalized()
+}
+
+func (p WorkspacePolicy) readOnly() bool {
+	return p.IsolationMode == workflow.IsolationReadOnly || p.DeliveryMode == workflow.DeliveryReportOnly
+}
+
+func (p WorkspacePolicy) integratesPrimary() bool {
+	return p.IsolationMode == workflow.IsolationWorktree && p.DeliveryMode == workflow.DeliveryMergeAndPush
+}
+
+func (p WorkspacePolicy) useSoloWorktree(workspaceRoot string, required bool) (bool, error) {
+	if p.readOnly() || (p.IsolationMode != workflow.IsolationWorktree && p.DeliveryMode != workflow.DeliveryBranchRelease) {
+		return false, nil
+	}
+	if p.IsolationMode == workflow.IsolationDirect {
+		_, err := runner.CurrentGitBranch(workspaceRoot)
+		return false, err
+	}
+	if runner.IsGitRepo(workspaceRoot) {
+		return true, nil
+	}
+	if required || p.DeliveryMode == workflow.DeliveryBranchRelease {
+		return false, fmt.Errorf("worktree isolation requires a Git repository at %s", workspaceRoot)
+	}
+	return false, nil
+}
+
+func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot string, run RunRecord, item workflow.WorkItem, ag runner.AgentRunner, turnTimeout time.Duration, pacing PacingConfig, opts soloLoopOptions) (SoloRunResult, error) {
+	policy := opts.Policy
+	readOnly := policy.readOnly()
+	branchRelease := !readOnly && policy.DeliveryMode == workflow.DeliveryBranchRelease
+	if policy.IsolationMode != item.IsolationMode || policy.DeliveryMode != item.DeliveryMode {
+		if err := s.Workflow.SetWorkItemPolicy(ctx, workspaceRoot, item.ID, policy.IsolationMode, policy.DeliveryMode); err != nil {
+			run.Status = "failed"
+			run.SummaryText = fmt.Sprintf("persist Solo policy: %v", err)
+			run.UpdatedAt = s.now().UTC().Format(time.RFC3339Nano)
+			_ = updateRun(context.WithoutCancel(ctx), db, run)
+			return SoloRunResult{Run: run, WorkItem: item, FinalNote: run.SummaryText}, fmt.Errorf("persist Solo policy: %w", err)
+		}
+		item.IsolationMode, item.DeliveryMode = policy.IsolationMode, policy.DeliveryMode
+		item.DeliveryState, item.DeliveryRef = "", ""
+	}
+	if branchRelease && item.Status == workflow.WorkDone && item.DeliveryState == workflow.DeliveryReadyForRelease {
+		run.Status = "done"
+		run.SummaryText = "branch ready for release: " + item.DeliveryRef
+		run.UpdatedAt = s.now().UTC().Format(time.RFC3339Nano)
+		return SoloRunResult{Run: run, WorkItem: item, FinalNote: run.SummaryText}, updateRun(ctx, db, run)
+	}
+
+	// Wait for dependencies before preparing a worktree so it branches from the current HEAD.
+	if !opts.IgnoreDependencies && len(item.DependsOn) > 0 {
+		proceed, waitNote := waitForWorkItemDependencies(ctx, s.Workflow, db, &run, workspaceRoot, item.DependsOn, s.SleepFunc, s.now)
+		if !proceed {
+			run.SummaryText = waitNote
+			run.UpdatedAt = s.now().UTC().Format(time.RFC3339Nano)
+			_ = updateRun(context.WithoutCancel(ctx), db, run)
+			return SoloRunResult{Run: run, WorkItem: item, FinalNote: waitNote}, nil
 		}
 	}
 
@@ -454,11 +560,7 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 			run.SummaryText = wtErr.Error()
 			run.UpdatedAt = s.now().UTC().Format(time.RFC3339Nano)
 			_ = updateRun(persistCtx, db, run)
-			var wi workflow.WorkItem
-			if d, _ := s.Workflow.GetWorkItem(persistCtx, workspaceRoot, run.WorkItemID); d != nil {
-				wi = d.WorkItem
-			}
-			return SoloRunResult{Run: run, WorkItem: wi, FinalNote: wtErr.Error()}, wtErr
+			return SoloRunResult{Run: run, WorkItem: item, FinalNote: wtErr.Error()}, wtErr
 		}
 		run.Worktree = &wt
 		run.UpdatedAt = s.now().UTC().Format(time.RFC3339Nano)
@@ -469,8 +571,9 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 
 	isolated := run.Worktree != nil && run.Worktree.Enabled
 	integrationNodeID := ""
-	if isolated {
+	if isolated && policy.integratesPrimary() {
 		newGate := run.Worktree.IntegrationNodeID == ""
+		var err error
 		integrationNodeID, err = s.Workflow.EnsureIntegrationNode(ctx, workspaceRoot, run.WorkItemID, newGate && !run.Worktree.Integrated)
 		if err != nil {
 			return SoloRunResult{Run: run}, fmt.Errorf("attach integration gate: %w", err)
@@ -486,12 +589,7 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 
 	sessionID := ""
 	if s.Memory != nil {
-		detail, _ := s.Workflow.GetWorkItem(ctx, workspaceRoot, run.WorkItemID)
-		goal := ""
-		if detail != nil {
-			goal = detail.Objective
-		}
-		sessionID, _ = s.Memory.EnsureSession(ctx, workspaceRoot, run.ID, run.Provider, goal, run.WorkItemID)
+		sessionID, _ = s.Memory.EnsureSession(ctx, workspaceRoot, run.ID, run.Provider, item.Objective, run.WorkItemID)
 	}
 
 	receiptExec := runner.ReceiptExecutor{
@@ -521,7 +619,7 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 	}
 	execCwd := runner.ResolveExecutionCwd(workspaceRoot, run.Worktree)
 	verify := soloVerification{executor: receiptExec, input: runner.ReceiptExecInput{
-		WorkspaceRoot: workspaceRoot, ExecutionCwd: execCwd,
+		WorkspaceRoot: workspaceRoot, ExecutionCwd: execCwd, ReadOnly: readOnly,
 		WorkItemID: run.WorkItemID, RunID: run.ID, SessionID: sessionID,
 	}}
 
@@ -571,7 +669,7 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 			break
 		}
 
-		integrating := isolated && claimed.Node.ID == integrationNodeID
+		integrating := claimed.Node.ID == integrationNodeID
 		var gitState runner.WorktreeCommitState
 		var integrationFeedback string
 		var hostResult soloIntegrationResult
@@ -600,8 +698,9 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 				integrationFeedback = gitState.Reason
 			}
 		}
-		if !bypassTurnActive && !isolated && claimed.Node.NodeKind == workflow.NodeKindMergeGate && claimed.Node.Role == workflow.IntegratorRole {
-			hostResult = soloIntegrationResult{status: "skipped", reason: "worktree integration is disabled"}
+		if !bypassTurnActive && integrationNodeID == "" && claimed.Node.NodeKind == workflow.NodeKindMergeGate &&
+			(claimed.Node.Role == workflow.IntegratorRole || (isolated && claimed.Node.ID == run.Worktree.IntegrationNodeID)) {
+			hostResult = soloIntegrationResult{status: "skipped", reason: "primary integration is disabled by the Solo policy"}
 		}
 		if hostResult.status == "skipped" || hostResult.status == "pass" {
 			adv, err := s.finishHostIntegration(context.WithoutCancel(ctx), workspaceRoot, claimed, hostResult)
@@ -618,7 +717,7 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 				finalNote = adv.Reason
 				break
 			}
-			if isolated {
+			if integrating {
 				run.Worktree.Integrated = true
 				run.Worktree.IntegrationError = ""
 			}
@@ -632,8 +731,7 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 			break
 		}
 
-		// For pure verify nodes with a VerifySpec, run the host-side verification directly first
-		// outside the agent sandbox: pass in 0 tokens when green, or feed real failure output to the model to fix.
+		// For pure verify nodes, use host verification before spending a model turn.
 		verifyPrecheckFeedback := ""
 		if !bypassTurnActive && !integrating && isHostPrecheckVerifyNode(claimed.Node) {
 			recOut, recErr := verify.run(ctx, claimed.Node)
@@ -680,14 +778,20 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 				} else {
 					var fb strings.Builder
 					fmt.Fprintf(&fb, "### Host pre-verification failed (receipt: %s)\n", recOut.ReceiptID)
-					fmt.Fprintf(&fb, "The host already ran this verify node's VerifySpec outside the agent sandbox and it failed (%s, exit=%d).\n", sealed.Reason, recOut.Record.ExitCode)
+					if readOnly {
+						fmt.Fprintf(&fb, "The read-only verification failed (%s, exit=%d). Report the findings without modifying the workspace.\n", sealed.Reason, recOut.Record.ExitCode)
+					} else {
+						fmt.Fprintf(&fb, "The host already ran this verify node's VerifySpec outside the agent sandbox and it failed (%s, exit=%d).\n", sealed.Reason, recOut.Record.ExitCode)
+					}
 					if recOut.Record.ExecError != "" {
 						fmt.Fprintf(&fb, "Exec error: %s\n", recOut.Record.ExecError)
 					}
 					if excerpt := strings.TrimSpace(recOut.Record.OutputExcerpt); excerpt != "" {
 						fmt.Fprintf(&fb, "Failure output:\n```\n%s\n```\n", excerpt)
 					}
-					fb.WriteString("Fix the underlying failure directly in the repository. Do NOT report blocked solely because your sandbox forbids loopback ports or running VerifySpec; after fixing the code, return outcome \"success\" so the host re-runs VerifySpec outside the sandbox.\n")
+					if !readOnly {
+						fb.WriteString("Fix the underlying failure directly in the repository. Do NOT report blocked solely because your sandbox forbids loopback ports or running VerifySpec; after fixing the code, return outcome \"success\" so the host re-runs VerifySpec outside the sandbox.\n")
+					}
 					verifyPrecheckFeedback = fb.String()
 				}
 			}
@@ -749,23 +853,37 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 		if s.Memory != nil {
 			recalled, _ = s.Memory.RecallForTurn(ctx, workspaceRoot, claimed.Node.Title+" "+claimed.Node.Objective, sessionID, run.Provider, "")
 		}
-		worktreeInstructions := ""
-		if !bypassWasActive && integrating {
-			worktreeInstructions = soloIntegrationPrompt(claimed.Node, gitState, integrationFeedback)
-		} else if !bypassWasActive && isolated {
-			worktreeInstructions = "Only develop and verify this business node inside the isolated worktree. Leave your changes uncommitted for the integration node. Do not run git commit or integrate into the primary worktree, even if repository instructions normally require automatic integration."
-		}
-		if !bypassWasActive && verifyPrecheckFeedback != "" {
-			if worktreeInstructions != "" {
-				worktreeInstructions += "\n\n" + verifyPrecheckFeedback
-			} else {
-				worktreeInstructions = verifyPrecheckFeedback
+		executionInstructions := ""
+		if !bypassWasActive && !readOnly {
+			switch {
+			case integrating:
+				executionInstructions = soloIntegrationPrompt(claimed.Node, gitState, integrationFeedback)
+			case integrationNodeID != "":
+				executionInstructions = "Only develop and verify this business node inside the isolated worktree. Leave your changes uncommitted for the integration node. Do not run git commit or integrate into the primary worktree, even if repository instructions normally require automatic integration."
+			case branchRelease && isolated:
+				executionInstructions = "Develop and verify in this isolated worktree. Leave your changes for the host to commit to the release branch after verification. Do not merge or push."
+			case branchRelease:
+				executionInstructions = "Develop and verify in this checkout. If you made changes, commit only your task's files to the current branch with native hooks enabled. Do not merge or push."
+			case isolated:
+				executionInstructions = "Keep your changes in this isolated worktree. Do not merge, integrate, or push."
+			case policy.IsolationMode == workflow.IsolationDirect:
+				executionInstructions = "Work directly in this workspace. Preserve unrelated changes. Do not create a worktree, merge, or push."
 			}
 		}
-		prompt := buildSoloTurnPrompt(claimed.Node, run.CurrentIteration, recalled, bypassWasActive, worktreeInstructions)
+		if !bypassWasActive && verifyPrecheckFeedback != "" {
+			if executionInstructions != "" {
+				executionInstructions += "\n\n" + verifyPrecheckFeedback
+			} else {
+				executionInstructions = verifyPrecheckFeedback
+			}
+		}
+		prompt := buildSoloTurnPrompt(claimed.Node, run.CurrentIteration, recalled, bypassWasActive, readOnly, executionInstructions)
 
 		sandboxMode := ""
-		if integrating {
+		switch {
+		case readOnly:
+			sandboxMode = "read-only"
+		case integrating:
 			// Integration nodes must write to .git/worktrees/*/index.lock for native git commit/rebase,
 			// which Codex's workspace-write sandbox forcibly mounts read-only even with --add-dir.
 			sandboxMode = "danger-full-access"
@@ -1063,6 +1181,15 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 			return SoloRunResult{Run: run, Turns: turnsExecuted}, fmt.Errorf("persist merge pending status: %w", err)
 		}
 	}
+	if run.Status == "done" && branchRelease {
+		branch, err := s.finishSoloBranchRelease(persistCtx, workspaceRoot, run, item.Title)
+		if err != nil {
+			run.Status = "blocked"
+			finalNote = fmt.Sprintf("prepare release branch: %v", err)
+		} else {
+			finalNote = "branch ready for release: " + branch
+		}
+	}
 	if isolated {
 		integrated := run.Status == "done" && run.Worktree.Integrated
 		if integrated {
@@ -1142,11 +1269,13 @@ func resolveAgentRunner(in SoloRunInput) (runner.AgentRunner, string, error) {
 	return ag, provider, err
 }
 
-func buildSoloTurnPrompt(node workflow.TaskNode, iteration int, recalled string, safeBypass bool, worktreeInstructions string) string {
+func buildSoloTurnPrompt(node workflow.TaskNode, iteration int, recalled string, safeBypass, readOnly bool, executionInstructions string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "## jtao Solo Turn %d — Node `%s`\n\n", iteration, node.ID)
 	if safeBypass {
 		b.WriteString("**SAFE-BYPASS READ-ONLY PROBE**: Do NOT modify repository files; collect diagnostic context for the operator.\n\n")
+	} else if readOnly {
+		b.WriteString("This work item is read-only. Inspect the workspace and report your findings. Do not edit files or change Git state.\n\n")
 	}
 	fmt.Fprintf(&b, "- Title: %s\n", node.Title)
 	if node.Objective != "" {
@@ -1156,15 +1285,20 @@ func buildSoloTurnPrompt(node workflow.TaskNode, iteration int, recalled string,
 		fmt.Fprintf(&b, "- Acceptance: %s\n", node.Acceptance)
 	}
 	if node.VerifySpec != nil {
-		fmt.Fprintf(&b, "- Verification command (host will execute and verify receipt outside the sandbox): `%s %s` (expected exit=%d)\n",
-			node.VerifySpec.Command, strings.Join(node.VerifySpec.Args, " "), node.VerifySpec.ExpectedExitCode)
-		b.WriteString("  If sandbox restrictions (such as loopback port binding in httptest or restricted network) prevent running this command inside the sandbox, do NOT report blocked solely for that; complete your code changes and return outcome \"success\" so the host executes and verifies the command.\n")
+		if readOnly {
+			fmt.Fprintf(&b, "- Verification command (the host runs it read-only): `%s %s` (expected exit=%d)\n",
+				node.VerifySpec.Command, strings.Join(node.VerifySpec.Args, " "), node.VerifySpec.ExpectedExitCode)
+		} else {
+			fmt.Fprintf(&b, "- Verification command (host will execute and verify receipt outside the sandbox): `%s %s` (expected exit=%d)\n",
+				node.VerifySpec.Command, strings.Join(node.VerifySpec.Args, " "), node.VerifySpec.ExpectedExitCode)
+			b.WriteString("  If sandbox restrictions (such as loopback port binding in httptest or restricted network) prevent running this command inside the sandbox, do NOT report blocked solely for that; complete your code changes and return outcome \"success\" so the host executes and verifies the command.\n")
+		}
 	}
 	if recalled != "" {
 		b.WriteString("\n" + recalled + "\n")
 	}
-	if worktreeInstructions != "" {
-		b.WriteString("\n" + worktreeInstructions + "\n")
+	if executionInstructions != "" {
+		b.WriteString("\n" + executionInstructions + "\n")
 	}
 	b.WriteString("\nReturn a single JSON object matching the required turn schema with `outcome`, `summary`, and `selfReport.progressMade`.\n")
 	b.WriteString("If blocked by sandbox/permission boundaries, missing external environment/dependencies, or a decision requiring the user, set `selfReport.blockerKind` to `permission`, `environment`, or `needs-input` and put the exact root cause in `selfReport.blockedReason` so the scheduler pauses cleanly instead of blindly retrying.\n")

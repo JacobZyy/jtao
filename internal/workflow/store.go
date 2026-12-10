@@ -127,6 +127,10 @@ func (s *SQLiteService) openDB(ctx context.Context, workspaceRoot string) (*sql.
 		_ = db.Close()
 		return nil, "", fmt.Errorf("migrate work_items archived_at: %w", err)
 	}
+	if err := ensureWorkItemPolicyColumns(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, "", fmt.Errorf("migrate work_items policy: %w", err)
+	}
 	if err := ensureRunLeasesOwnerIdentityColumn(ctx, db); err != nil {
 		_ = db.Close()
 		return nil, "", fmt.Errorf("migrate run_leases owner_identity: %w", err)
@@ -144,6 +148,25 @@ func ensureWorkItemsArchivedAtColumn(ctx context.Context, db *sql.DB) error {
 	return ensureTableColumn(ctx, db, "work_items", "archived_at", "TEXT NOT NULL DEFAULT ''")
 }
 
+const (
+	isolationModeColumnDef = "TEXT NOT NULL DEFAULT '" + string(IsolationWorktree) + "'"
+	deliveryModeColumnDef  = "TEXT NOT NULL DEFAULT '" + string(DeliveryMergeAndPush) + "'"
+)
+
+func ensureWorkItemPolicyColumns(ctx context.Context, db *sql.DB) error {
+	for _, col := range []struct{ name, definition string }{
+		{"isolation_mode", isolationModeColumnDef},
+		{"delivery_mode", deliveryModeColumnDef},
+		{"delivery_state", "TEXT NOT NULL DEFAULT ''"},
+		{"delivery_ref", "TEXT NOT NULL DEFAULT ''"},
+	} {
+		if err := ensureTableColumn(ctx, db, "work_items", col.name, col.definition); err != nil {
+			return fmt.Errorf("add %s: %w", col.name, err)
+		}
+	}
+	return nil
+}
+
 func ensureReceiptExecErrorColumn(ctx context.Context, db *sql.DB) error {
 	return ensureTableColumn(ctx, db, "execution_receipts", "exec_error", "TEXT NOT NULL DEFAULT ''")
 }
@@ -153,34 +176,40 @@ func ensureRunLeasesOwnerIdentityColumn(ctx context.Context, db *sql.DB) error {
 }
 
 func ensureTableColumn(ctx context.Context, db *sql.DB, tableName, colName, colDef string) error {
-	rows, err := db.QueryContext(ctx, fmt.Sprintf(`PRAGMA table_info(%s)`, tableName))
-	if err != nil {
+	found, err := hasTableColumn(ctx, db, tableName, colName)
+	if err != nil || found {
 		return err
 	}
-	found := false
+	_, err = db.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, tableName, colName, colDef))
+	if err == nil {
+		return nil
+	}
+	// Another process may have added the column after the schema check.
+	if found, checkErr := hasTableColumn(ctx, db, tableName, colName); checkErr == nil && found {
+		return nil
+	}
+	return err
+}
+
+func hasTableColumn(ctx context.Context, db *sql.DB, tableName, colName string) (bool, error) {
+	rows, err := db.QueryContext(ctx, fmt.Sprintf(`PRAGMA table_info(%s)`, tableName))
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
 	for rows.Next() {
 		var cid int
 		var name, colType string
 		var notNull, pk int
 		var dflt sql.NullString
 		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
-			_ = rows.Close()
-			return err
+			return false, err
 		}
 		if name == colName {
-			found = true
+			return true, nil
 		}
 	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return err
-	}
-	_ = rows.Close()
-	if found {
-		return nil
-	}
-	_, err = db.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, tableName, colName, colDef))
-	return err
+	return false, rows.Err()
 }
 
 func (s *SQLiteService) nowISO() string {
@@ -223,6 +252,10 @@ CREATE TABLE IF NOT EXISTS work_items (
   route               TEXT NOT NULL DEFAULT 'implement',
   blueprint           TEXT NOT NULL DEFAULT 'single',
   status              TEXT NOT NULL DEFAULT 'active',
+  isolation_mode      ` + isolationModeColumnDef + `,
+  delivery_mode       ` + deliveryModeColumnDef + `,
+  delivery_state      TEXT NOT NULL DEFAULT '',
+  delivery_ref        TEXT NOT NULL DEFAULT '',
   is_active           INTEGER NOT NULL DEFAULT 0,
   baseline_receipt_id TEXT NOT NULL DEFAULT '',
   origin_client       TEXT NOT NULL DEFAULT 'unknown',

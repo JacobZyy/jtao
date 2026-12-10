@@ -1,6 +1,9 @@
 package workflow
 
-import "context"
+import (
+	"context"
+	"fmt"
+)
 
 // PolicyMode controls how aggressively plans are persisted.
 type PolicyMode string
@@ -9,6 +12,55 @@ const (
 	PolicyAdaptive PolicyMode = "adaptive"
 	PolicyStrict   PolicyMode = "strict"
 )
+
+// IsolationMode selects the workspace in which a work item executes.
+type IsolationMode string
+
+const (
+	IsolationWorktree IsolationMode = "worktree"
+	IsolationDirect   IsolationMode = "direct"
+	IsolationReadOnly IsolationMode = "readonly"
+)
+
+// NormalizeIsolationMode validates a mode and applies the default when omitted.
+func NormalizeIsolationMode(mode IsolationMode) (IsolationMode, error) {
+	switch mode {
+	case "":
+		return IsolationWorktree, nil
+	case IsolationWorktree, IsolationDirect, IsolationReadOnly:
+		return mode, nil
+	default:
+		return "", fmt.Errorf("invalid isolationMode %q, expected worktree, direct, or readonly", mode)
+	}
+}
+
+// DeliveryMode selects how a work item's result is delivered.
+type DeliveryMode string
+
+const (
+	DeliveryMergeAndPush  DeliveryMode = "merge_and_push"
+	DeliveryBranchRelease DeliveryMode = "branch_release"
+	DeliveryLocalOnly     DeliveryMode = "local_only"
+	DeliveryReportOnly    DeliveryMode = "report_only"
+)
+
+// NormalizeDeliveryMode validates a mode and applies the default when omitted.
+func NormalizeDeliveryMode(mode DeliveryMode) (DeliveryMode, error) {
+	switch mode {
+	case "":
+		return DeliveryMergeAndPush, nil
+	case DeliveryMergeAndPush, DeliveryBranchRelease, DeliveryLocalOnly, DeliveryReportOnly:
+		return mode, nil
+	default:
+		return "", fmt.Errorf("invalid deliveryMode %q, expected merge_and_push, branch_release, local_only, or report_only", mode)
+	}
+}
+
+// DeliveryState records the delivery lifecycle separately from work item status.
+// An empty value means that delivery has yet to be recorded.
+type DeliveryState string
+
+const DeliveryReadyForRelease DeliveryState = "ready_for_release"
 
 // Disposition is the deterministic workflow classification of a turn.
 type Disposition string
@@ -166,6 +218,10 @@ type WorkItem struct {
 	Route             string               `json:"route"`
 	Blueprint         string               `json:"blueprint"`
 	Status            WorkItemStatus       `json:"status"`
+	IsolationMode     IsolationMode        `json:"isolationMode"`
+	DeliveryMode      DeliveryMode         `json:"deliveryMode"`
+	DeliveryState     DeliveryState        `json:"deliveryState,omitempty"`
+	DeliveryRef       string               `json:"deliveryRef,omitempty"`
 	IsActive          bool                 `json:"isActive"`
 	BaselineReceiptID string               `json:"baselineReceiptId,omitempty"`
 	OriginClient      string               `json:"originClient"`
@@ -192,6 +248,8 @@ type CreateWorkItemInput struct {
 	Objective         string
 	Route             string
 	Blueprint         string
+	IsolationMode     IsolationMode
+	DeliveryMode      DeliveryMode
 	BaselineReceiptID string
 	BaselineSpec      *VerifyCommandSpec
 	OriginClient      string

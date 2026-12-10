@@ -120,6 +120,10 @@ type WorkItemProgress struct {
 	PrimaryBranch        string                  `json:"primaryBranch,omitempty"`
 	PrimaryAhead         int                     `json:"primaryAhead,omitempty"`
 	WorkItemStatus       workflow.WorkItemStatus `json:"workItemStatus"`
+	IsolationMode        workflow.IsolationMode  `json:"isolationMode"`
+	DeliveryMode         workflow.DeliveryMode   `json:"deliveryMode"`
+	DeliveryState        workflow.DeliveryState  `json:"deliveryState,omitempty"`
+	DeliveryRef          string                  `json:"deliveryRef,omitempty"`
 	State                ProgressState           `json:"state"`
 	RunID                string                  `json:"runId,omitempty"`
 	Mode                 string                  `json:"mode,omitempty"`
@@ -443,6 +447,10 @@ func buildWorkItemProgress(
 		PrimaryBranch:        gitSync.Branch,
 		PrimaryAhead:         gitSync.AheadCount,
 		WorkItemStatus:       detail.Status,
+		IsolationMode:        detail.IsolationMode,
+		DeliveryMode:         detail.DeliveryMode,
+		DeliveryState:        detail.DeliveryState,
+		DeliveryRef:          detail.DeliveryRef,
 		State:                state,
 		DoneNodes:            doneCount,
 		TotalNodes:           len(detail.Nodes),
@@ -492,7 +500,8 @@ func buildWorkItemProgress(
 		}
 	}
 
-	if isGit && gitSync.HasRemote && gitSync.Branch != "" && out.Commit != nil && out.Commit.Integrated && !out.Commit.Pushed {
+	if out.DeliveryMode == workflow.DeliveryMergeAndPush && isGit && gitSync.HasRemote && gitSync.Branch != "" &&
+		out.Commit != nil && out.Commit.Integrated && !out.Commit.Pushed {
 		branchMatches := out.Commit.Branch == "" || out.Commit.Branch == gitSync.Branch
 		if branchMatches && runner.IsCommitOnHead(gitSync.PrimaryWorktree, out.Commit.Hash) {
 			out.CanPush = true

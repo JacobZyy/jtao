@@ -252,6 +252,20 @@ func (s *SoloService) finishHostIntegration(
 	return s.Workflow.SubmitNodeResult(ctx, in)
 }
 
+func (s *SoloService) finishSoloBranchRelease(ctx context.Context, workspaceRoot string, run RunRecord, title string) (string, error) {
+	var branch string
+	var err error
+	if run.Worktree != nil && run.Worktree.Enabled {
+		branch, err = runner.CommitWorktreeRelease(*run.Worktree, run.WorkItemID, title)
+	} else {
+		branch, err = runner.CurrentGitBranch(workspaceRoot)
+	}
+	if err != nil {
+		return "", err
+	}
+	return branch, s.Workflow.MarkWorkItemReadyForRelease(ctx, workspaceRoot, run.WorkItemID, branch)
+}
+
 func soloIntegrationPrompt(node workflow.TaskNode, state runner.WorktreeCommitState, feedback string) string {
 	var b strings.Builder
 	b.WriteString(`### Worktree integration

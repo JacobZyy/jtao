@@ -135,6 +135,7 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/overview", s.handleOverview)
 	mux.HandleFunc("/api/events", s.handleEvents)
+	mux.HandleFunc("/api/config/workspace-policy", s.handleWorkspacePolicy)
 	mux.HandleFunc("/api/workitems/stop", s.handleStop)
 	mux.HandleFunc("/api/workitems/resume", s.handleResume)
 	mux.HandleFunc("/api/workitems/start", s.handleStart)
@@ -181,6 +182,55 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleWorkspacePolicy(w http.ResponseWriter, r *http.Request) {
+	var policy scheduler.WorkspacePolicy
+	var err error
+	switch r.Method {
+	case http.MethodGet:
+		workspace := r.URL.Query().Get("workspace")
+		if strings.TrimSpace(workspace) == "" {
+			writeJSONError(w, http.StatusBadRequest, "workspace query parameter is required")
+			return
+		}
+		policy, err = scheduler.ReadWorkspacePolicy(workspace)
+	case http.MethodPost:
+		var req struct {
+			WorkspacePath string `json:"workspacePath"`
+			scheduler.WorkspacePolicy
+		}
+		if err := decodeJSONBody(r, &req); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if strings.TrimSpace(req.WorkspacePath) == "" {
+			writeJSONError(w, http.StatusBadRequest, "workspacePath is required")
+			return
+		}
+		if req.IsolationMode == "" && req.DeliveryMode == "" {
+			writeJSONError(w, http.StatusBadRequest, "provide an isolation mode or delivery mode")
+			return
+		}
+		if _, err := workflow.NormalizeIsolationMode(req.IsolationMode); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if _, err := workflow.NormalizeDeliveryMode(req.DeliveryMode); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		policy, err = scheduler.WriteWorkspacePolicy(req.WorkspacePath, req.WorkspacePolicy)
+	default:
+		w.Header().Set("Allow", "GET, POST")
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, policy)
 }
 
 func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {

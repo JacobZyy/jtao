@@ -25,21 +25,23 @@ type BackgroundSoloInput struct {
 	WorkspaceRoot      string
 	WorkItemID         string
 	Provider           string
+	IsolationMode      workflow.IsolationMode
+	DeliveryMode       workflow.DeliveryMode
 	UseWorktree        bool
 	DisableWorktree    bool
 	IgnoreDependencies bool
 	IgnoreConcurrency  bool
 	BaseRef            string
 	MaxIterations      int
-	TimeoutSec     int
-	Unattended     bool
-	Quota          int
-	QuotaWindowMin int
-	CadenceBaseSec int
-	CadenceMaxSec  int
-	QuietThreshold int
-	SafeBypass     *bool
-	BinaryPath     string
+	TimeoutSec         int
+	Unattended         bool
+	Quota              int
+	QuotaWindowMin     int
+	CadenceBaseSec     int
+	CadenceMaxSec      int
+	QuietThreshold     int
+	SafeBypass         *bool
+	BinaryPath         string
 }
 
 // BackgroundTeamInput configures an asynchronous detached Team DAG launch.
@@ -95,9 +97,13 @@ func StartBackgroundSolo(ctx context.Context, wf *workflow.SQLiteService, in Bac
 	// Fast synchronous preflight (zero model calls).
 	soloSvc := &SoloService{Workflow: wf}
 	rep, err := soloSvc.DryRun(ctx, SoloRunInput{
-		WorkspaceRoot: ws,
-		WorkItemID:    wi.ID,
-		Provider:      provider,
+		WorkspaceRoot:   ws,
+		WorkItemID:      wi.ID,
+		Provider:        provider,
+		IsolationMode:   in.IsolationMode,
+		DeliveryMode:    in.DeliveryMode,
+		UseWorktree:     in.UseWorktree,
+		DisableWorktree: in.DisableWorktree,
 	})
 	if err != nil {
 		return BackgroundStartResult{}, err
@@ -117,6 +123,12 @@ func StartBackgroundSolo(ctx context.Context, wf *workflow.SQLiteService, in Bac
 		"--work-item", wi.ID,
 		"--run-id", runID,
 		"--provider", provider,
+	}
+	if in.IsolationMode != "" {
+		args = append(args, "--isolation-mode", string(in.IsolationMode))
+	}
+	if in.DeliveryMode != "" {
+		args = append(args, "--delivery-mode", string(in.DeliveryMode))
 	}
 	if in.UseWorktree {
 		args = append(args, "--worktree")

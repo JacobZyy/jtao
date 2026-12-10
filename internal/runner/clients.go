@@ -270,6 +270,9 @@ func (CodexRunner) RunTurn(ctx context.Context, in RunTurnInput) (RunTurnResult,
 	if passSandbox {
 		args = append(args, "--sandbox", sandboxVal)
 	}
+	if in.SandboxMode == "read-only" {
+		args = append([]string{"--ask-for-approval", "never"}, args...)
+	}
 	if sandboxVal == "workspace-write" && IsLinkedWorktree(cwd) {
 		if commonDir, err := ResolveGitCommonDir(cwd); err == nil && commonDir != "" {
 			args = append(args, "--add-dir", commonDir)
@@ -351,6 +354,9 @@ func (ClaudeRunner) RunTurn(ctx context.Context, in RunTurnInput) (RunTurnResult
 		args = append(args, "--append-system-prompt", strings.TrimSpace(in.SystemPrompt))
 	}
 	args = append(args, in.ExtraArgs...)
+	if in.SandboxMode == "read-only" {
+		args = append(args, "--safe-mode", "--strict-mcp-config", "--tools", "Read,Glob,Grep", "--")
+	}
 	args = append(args, in.UserPrompt)
 
 	env := BuildAugmentedEnv(in.Env, "")

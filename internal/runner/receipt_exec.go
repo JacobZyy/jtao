@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -56,6 +57,7 @@ type ReceiptExecInput struct {
 	Args          []string
 	Timeout       time.Duration
 	Env           []string
+	ReadOnly      bool
 }
 
 // ReceiptExecOutput returns both the recorded receipt ID and full process telemetry.
@@ -106,17 +108,22 @@ func (e ReceiptExecutor) RunAndRecord(ctx context.Context, in ReceiptExecInput) 
 			resolved, resErr := ResolveBinaryInEnv(cmdName, env)
 			if resErr != nil {
 				startErr = resErr
-				procRes = ProcessResult{ExitCode: -1, StartFailed: true, Err: startErr}
 			} else {
 				cmdName = resolved
 				env = BuildAugmentedEnv(env, filepath.Dir(resolved))
 			}
 		}
+		args := in.Args
+		if startErr == nil && in.ReadOnly {
+			cmdName, args, startErr = readOnlyVerifyCommand(cmdName, args, env)
+		}
 		if startErr == nil {
-			procRes = ExecProcessGroup(ctx, cmdName, in.Args, absCwd, env, timeout)
+			procRes = ExecProcessGroup(ctx, cmdName, args, absCwd, env, timeout)
 			if procRes.StartFailed {
 				startErr = procRes.Err
 			}
+		} else {
+			procRes = ProcessResult{ExitCode: -1, StartFailed: true, Err: startErr}
 		}
 	}
 
@@ -168,6 +175,18 @@ func (e ReceiptExecutor) RunAndRecord(ctx context.Context, in ReceiptExecInput) 
 		Record:    rec,
 		Result:    procRes,
 	}, nil
+}
+
+func readOnlyVerifyCommand(command string, args, env []string) (string, []string, error) {
+	if runtime.GOOS == "darwin" {
+		const profile = `(version 1) (allow default) (deny file-write*) (deny network*) (allow file-write-data (literal "/dev/null"))`
+		return "/usr/bin/sandbox-exec", append([]string{"-p", profile, command}, args...), nil
+	}
+	codex, err := ResolveBinaryInEnv("codex", env)
+	if err != nil {
+		return "", nil, fmt.Errorf("read-only verification requires the Codex sandbox: %w", err)
+	}
+	return codex, append([]string{"sandbox", "--permission-profile", ":read-only", "--", command}, args...), nil
 }
 
 func formatStartError(command, cwd string, err error) string {

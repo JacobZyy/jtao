@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -242,6 +244,63 @@ func TestDeriveProgressStateMergePending(t *testing.T) {
 	}
 }
 
+func TestServerOverviewExposesDelivery(t *testing.T) {
+	ctx := context.Background()
+	wf := workflow.NewService()
+	defer wf.Close()
+
+	ws := t.TempDir()
+	const workItemID = "wi-release"
+	const branch = "release/wi-release"
+	if _, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+		WorkspaceRoot: ws,
+		ID:            workItemID,
+		Title:         "Branch release",
+		Objective:     "Publish a release branch",
+		IsolationMode: workflow.IsolationDirect,
+		DeliveryMode:  workflow.DeliveryBranchRelease,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wf.SetWorkItemStatus(ctx, ws, workItemID, workflow.WorkDone, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := wf.MarkWorkItemReadyForRelease(ctx, ws, workItemID, branch); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := &Server{
+		Workflow: wf,
+		ResolveWorkspaces: func() ([]string, error) {
+			return []string{ws}, nil
+		},
+	}
+	res := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/api/overview", nil))
+	if res.Code != http.StatusOK {
+		t.Fatalf("GET /api/overview returned %d: %s", res.Code, res.Body)
+	}
+	var snap struct {
+		Items []map[string]any `json:"items"`
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &snap); err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Items) != 1 {
+		t.Fatalf("got %d items, want 1", len(snap.Items))
+	}
+	for key, want := range map[string]any{
+		"isolationMode": "direct",
+		"deliveryMode":  "branch_release",
+		"deliveryState": "ready_for_release",
+		"deliveryRef":   branch,
+	} {
+		if got := snap.Items[0][key]; got != want {
+			t.Errorf("%s = %v, want %v", key, got, want)
+		}
+	}
+}
+
 func TestServerEndpointsReadOnlyAndSSE(t *testing.T) {
 	ctx := context.Background()
 	wf := workflow.NewService()
@@ -347,6 +406,75 @@ func TestServerEndpointsReadOnlyAndSSE(t *testing.T) {
 	if second.Items[0].State != StateDone {
 		t.Fatalf("expected updated SSE state done, got %s", second.Items[0].State)
 	}
+}
+
+func TestServerWorkspacePolicyEndpoint(t *testing.T) {
+	t.Setenv("JTAO_STATE_DIR", t.TempDir())
+	workspace := t.TempDir()
+	const path = "/api/config/workspace-policy"
+	target := path + "?workspace=" + url.QueryEscape(workspace)
+
+	handler := (&Server{}).Handler()
+	request := func(method, target, body string) *httptest.ResponseRecorder {
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, httptest.NewRequest(method, target, strings.NewReader(body)))
+		return res
+	}
+	assertPolicy := func(res *httptest.ResponseRecorder, want scheduler.WorkspacePolicy) {
+		t.Helper()
+		if res.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200: %s", res.Code, res.Body)
+		}
+		var got scheduler.WorkspacePolicy
+		if err := json.Unmarshal(res.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Fatalf("policy = %+v, want %+v", got, want)
+		}
+	}
+
+	defaults := scheduler.WorkspacePolicy{
+		IsolationMode: workflow.IsolationWorktree,
+		DeliveryMode:  workflow.DeliveryMergeAndPush,
+	}
+	assertPolicy(request(http.MethodGet, target, ""), defaults)
+
+	initial := scheduler.WorkspacePolicy{
+		IsolationMode: workflow.IsolationDirect,
+		DeliveryMode:  workflow.DeliveryLocalOnly,
+	}
+	assertPolicy(request(http.MethodPost, path, fmt.Sprintf(`{"workspacePath":%q,"isolationMode":"direct","deliveryMode":"local_only"}`, workspace)), initial)
+
+	updated := scheduler.WorkspacePolicy{
+		IsolationMode: workflow.IsolationDirect,
+		DeliveryMode:  workflow.DeliveryBranchRelease,
+	}
+	assertPolicy(request(http.MethodPost, path, fmt.Sprintf(`{"workspacePath":%q,"deliveryMode":"branch_release"}`, workspace)), updated)
+	assertPolicy(request(http.MethodGet, path+"?workspace="+url.QueryEscape(t.TempDir()), ""), defaults)
+
+	for _, test := range []struct {
+		name   string
+		method string
+		body   string
+		status int
+	}{
+		{"missing workspace query", http.MethodGet, "", http.StatusBadRequest},
+		{"missing workspace path", http.MethodPost, `{"deliveryMode":"branch_release"}`, http.StatusBadRequest},
+		{"invalid JSON", http.MethodPost, "{", http.StatusBadRequest},
+		{"missing modes", http.MethodPost, fmt.Sprintf(`{"workspacePath":%q}`, workspace), http.StatusBadRequest},
+		{"invalid isolation mode", http.MethodPost, fmt.Sprintf(`{"workspacePath":%q,"isolationMode":"unknown"}`, workspace), http.StatusBadRequest},
+		{"invalid delivery mode", http.MethodPost, fmt.Sprintf(`{"workspacePath":%q,"deliveryMode":"unknown"}`, workspace), http.StatusBadRequest},
+		{"unsupported method", http.MethodPut, "", http.StatusMethodNotAllowed},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			res := request(test.method, path, test.body)
+			if res.Code != test.status {
+				t.Fatalf("status = %d, want %d: %s", res.Code, test.status, res.Body)
+			}
+		})
+	}
+	assertPolicy(request(http.MethodGet, target, ""), updated)
 }
 
 func TestServerControlEndpointsAndCORS(t *testing.T) {
@@ -994,6 +1122,24 @@ func TestCollectOverviewCanPushOnlyForTaskWithOwnUnpushedHeadCommit(t *testing.T
 	}
 	if byID["wi-other-branch"].CanPush {
 		t.Fatalf("expected work item integrated on another branch to have CanPush=false")
+	}
+
+	for _, mode := range []workflow.DeliveryMode{
+		workflow.DeliveryBranchRelease, workflow.DeliveryLocalOnly, workflow.DeliveryReportOnly,
+	} {
+		t.Run(string(mode), func(t *testing.T) {
+			if err := wf.SetWorkItemPolicy(ctx, repo, "wi-owner", workflow.IsolationWorktree, mode); err != nil {
+				t.Fatal(err)
+			}
+			items := CollectOverview(ctx, wf, []string{repo}).Items
+			index := slices.IndexFunc(items, func(item WorkItemProgress) bool { return item.ID == "wi-owner" })
+			if index < 0 {
+				t.Fatal("overview is missing wi-owner")
+			}
+			if owner := items[index]; owner.DeliveryMode != mode || owner.CanPush {
+				t.Fatalf("deliveryMode = %q, canPush = %t, want %q and false", owner.DeliveryMode, owner.CanPush, mode)
+			}
+		})
 	}
 }
 

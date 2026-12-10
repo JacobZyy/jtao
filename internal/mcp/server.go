@@ -345,17 +345,19 @@ type workDependencyArg struct {
 }
 
 type workCreateArgs struct {
-	WorkspaceRoot   string              `json:"workspace_root,omitempty" jsonschema:"Absolute path to project workspace"`
-	ID              string              `json:"id,omitempty" jsonschema:"Canonical slug ID"`
-	Title           string              `json:"title" jsonschema:"WorkItem title"`
-	Objective       string              `json:"objective,omitempty" jsonschema:"WorkItem objective"`
-	Blueprint       string              `json:"blueprint,omitempty" jsonschema:"single | feature | bugfix | refactor | security"`
-	OriginClient    string              `json:"origin_client,omitempty" jsonschema:"Originating client (e.g. antigravity | gemini | codex | claude)"`
-	OriginSessionID string              `json:"origin_session_id,omitempty" jsonschema:"Originating conversation or session ID so this WorkItem links back to the chat that created it"`
-	DependsOn       []workDependencyArg `json:"depends_on,omitempty" jsonschema:"Optional upstream WorkItem dependencies. Only set for genuine code/contract prerequisites (cross-repo contract, shared abstraction/removal prerequisite, or heavy refactor of the same source file). Do NOT chain unrelated same-repo WorkItems just because another run is active or touches a shared test file — Solo/Team runs use isolated git worktrees and AI merge integration by default. When serializing on a specific source file, depend on the exact WorkItem modifying that file rather than tail-chaining onto the latest active WorkItem."`
-	Nodes           []createWorkNodeArg `json:"nodes,omitempty" jsonschema:"Custom DAG nodes (overrides blueprint)"`
-	SetActive       bool                `json:"set_active,omitempty" jsonschema:"Mark as workspace active WorkItem"`
-	ExportMarkdown  bool                `json:"export_markdown,omitempty" jsonschema:"Also project .jtao/workflow/plans/<date>-<id>.md"`
+	WorkspaceRoot   string                 `json:"workspace_root,omitempty" jsonschema:"Absolute path to project workspace"`
+	ID              string                 `json:"id,omitempty" jsonschema:"Canonical slug ID"`
+	Title           string                 `json:"title" jsonschema:"WorkItem title"`
+	Objective       string                 `json:"objective,omitempty" jsonschema:"WorkItem objective"`
+	Blueprint       string                 `json:"blueprint,omitempty" jsonschema:"single | feature | bugfix | refactor | security"`
+	IsolationMode   workflow.IsolationMode `json:"isolation_mode,omitempty" jsonschema:"worktree | direct | readonly (defaults to workspace policy)"`
+	DeliveryMode    workflow.DeliveryMode  `json:"delivery_mode,omitempty" jsonschema:"merge_and_push | branch_release | local_only | report_only (defaults to workspace policy)"`
+	OriginClient    string                 `json:"origin_client,omitempty" jsonschema:"Originating client (e.g. antigravity | gemini | codex | claude)"`
+	OriginSessionID string                 `json:"origin_session_id,omitempty" jsonschema:"Originating conversation or session ID so this WorkItem links back to the chat that created it"`
+	DependsOn       []workDependencyArg    `json:"depends_on,omitempty" jsonschema:"Optional upstream WorkItem dependencies. Only set for genuine code/contract prerequisites (cross-repo contract, shared abstraction/removal prerequisite, or heavy refactor of the same source file). Do NOT chain unrelated same-repo WorkItems just because another run is active or touches a shared test file — Solo/Team runs use isolated git worktrees and AI merge integration by default. When serializing on a specific source file, depend on the exact WorkItem modifying that file rather than tail-chaining onto the latest active WorkItem."`
+	Nodes           []createWorkNodeArg    `json:"nodes,omitempty" jsonschema:"Custom DAG nodes (overrides blueprint)"`
+	SetActive       bool                   `json:"set_active,omitempty" jsonschema:"Mark as workspace active WorkItem"`
+	ExportMarkdown  bool                   `json:"export_markdown,omitempty" jsonschema:"Also project .jtao/workflow/plans/<date>-<id>.md"`
 }
 
 type workStatusArgs struct {
@@ -455,6 +457,13 @@ func registerWorkflowTools(srv *mcp.Server, cfg Config) {
 		if err != nil {
 			return nil, workflow.WorkItemDetail{}, err
 		}
+		policy, err := scheduler.ResolveWorkspacePolicy(ws, scheduler.WorkspacePolicy{
+			IsolationMode: in.IsolationMode,
+			DeliveryMode:  in.DeliveryMode,
+		})
+		if err != nil {
+			return nil, workflow.WorkItemDetail{}, err
+		}
 		var nodes []workflow.TaskNode
 		var edges []workflow.TaskEdge
 		for idx, n := range in.Nodes {
@@ -495,6 +504,8 @@ func registerWorkflowTools(srv *mcp.Server, cfg Config) {
 			Title:           in.Title,
 			Objective:       in.Objective,
 			Blueprint:       in.Blueprint,
+			IsolationMode:   policy.IsolationMode,
+			DeliveryMode:    policy.DeliveryMode,
 			OriginClient:    originClient,
 			OriginSessionID: originSession,
 			DependsOn:       deps,
@@ -639,22 +650,24 @@ func registerWorkflowTools(srv *mcp.Server, cfg Config) {
 // --- Scheduler MCP Tools (Non-Blocking Detached Background Orchestration) ---
 
 type soloStartArgs struct {
-	WorkspaceRoot      string `json:"workspace_root,omitempty" jsonschema:"Absolute path to project workspace"`
-	WorkItemID         string `json:"work_item_id,omitempty" jsonschema:"WorkItem ID (defaults to active WorkItem)"`
-	Provider           string `json:"provider,omitempty" jsonschema:"Agent CLI provider: codex (default) | claude"`
-	UseWorktree        *bool  `json:"use_worktree,omitempty" jsonschema:"Run inside an isolated git worktree (default: auto-enabled in git repos; pass false to edit primary workspace directly)"`
-	IgnoreDependencies bool   `json:"ignore_dependencies,omitempty" jsonschema:"Bypass upstream WorkItem dependency waiting and start immediately"`
-	IgnoreConcurrency  bool   `json:"ignore_concurrency,omitempty" jsonschema:"Bypass global/per-workspace execution concurrency limits"`
-	BaseRef            string `json:"base_ref,omitempty" jsonschema:"Base git ref for worktree isolation (default: HEAD)"`
-	MaxIterations      int    `json:"max_iterations,omitempty" jsonschema:"Maximum Solo iterations (default: 20)"`
-	TimeoutSec         int    `json:"timeout_sec,omitempty" jsonschema:"Per-turn timeout in seconds (default: 1800)"`
-	Unattended         bool   `json:"unattended,omitempty" jsonschema:"Enable unattended pacing gate (quota/cadence/quiet/safe-bypass)"`
-	Quota              int    `json:"quota,omitempty" jsonschema:"Max material turns per rolling quota window (0 = unlimited)"`
-	QuotaWindowMin     int    `json:"quota_window_min,omitempty" jsonschema:"Rolling quota window in minutes (default: 60)"`
-	CadenceBaseSec     int    `json:"cadence_base_sec,omitempty" jsonschema:"Base backoff seconds for monitor_wait cadence"`
-	CadenceMaxSec      int    `json:"cadence_max_sec,omitempty" jsonschema:"Max backoff seconds for monitor_wait cadence"`
-	QuietThreshold     int    `json:"quiet_threshold,omitempty" jsonschema:"Consecutive noop turns before quiet stop"`
-	SafeBypass         *bool  `json:"safe_bypass,omitempty" jsonschema:"Grant one read-only probe turn before human-gate stop when unattended"`
+	WorkspaceRoot      string                 `json:"workspace_root,omitempty" jsonschema:"Absolute path to project workspace"`
+	WorkItemID         string                 `json:"work_item_id,omitempty" jsonschema:"WorkItem ID (defaults to active WorkItem)"`
+	Provider           string                 `json:"provider,omitempty" jsonschema:"Agent CLI provider: codex (default) | claude"`
+	IsolationMode      workflow.IsolationMode `json:"isolation_mode,omitempty" jsonschema:"worktree | direct | readonly (defaults to WorkItem policy)"`
+	DeliveryMode       workflow.DeliveryMode  `json:"delivery_mode,omitempty" jsonschema:"merge_and_push | branch_release | local_only | report_only (defaults to WorkItem policy)"`
+	UseWorktree        *bool                  `json:"use_worktree,omitempty" jsonschema:"Legacy isolation option: true selects worktree, false selects direct"`
+	IgnoreDependencies bool                   `json:"ignore_dependencies,omitempty" jsonschema:"Bypass upstream WorkItem dependency waiting and start immediately"`
+	IgnoreConcurrency  bool                   `json:"ignore_concurrency,omitempty" jsonschema:"Bypass global/per-workspace execution concurrency limits"`
+	BaseRef            string                 `json:"base_ref,omitempty" jsonschema:"Base git ref for worktree isolation (default: HEAD)"`
+	MaxIterations      int                    `json:"max_iterations,omitempty" jsonschema:"Maximum Solo iterations (default: 20)"`
+	TimeoutSec         int                    `json:"timeout_sec,omitempty" jsonschema:"Per-turn timeout in seconds (default: 1800)"`
+	Unattended         bool                   `json:"unattended,omitempty" jsonschema:"Enable unattended pacing gate (quota/cadence/quiet/safe-bypass)"`
+	Quota              int                    `json:"quota,omitempty" jsonschema:"Max material turns per rolling quota window (0 = unlimited)"`
+	QuotaWindowMin     int                    `json:"quota_window_min,omitempty" jsonschema:"Rolling quota window in minutes (default: 60)"`
+	CadenceBaseSec     int                    `json:"cadence_base_sec,omitempty" jsonschema:"Base backoff seconds for monitor_wait cadence"`
+	CadenceMaxSec      int                    `json:"cadence_max_sec,omitempty" jsonschema:"Max backoff seconds for monitor_wait cadence"`
+	QuietThreshold     int                    `json:"quiet_threshold,omitempty" jsonschema:"Consecutive noop turns before quiet stop"`
+	SafeBypass         *bool                  `json:"safe_bypass,omitempty" jsonschema:"Grant one read-only probe turn before human-gate stop when unattended"`
 }
 
 type teamStartArgs struct {
@@ -706,7 +719,7 @@ type schedulerResumeArgs struct {
 func registerSchedulerTools(srv *mcp.Server, cfg Config) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "scheduler_solo_start",
-		Description: "Launch a detached background Solo loop on a WorkItem (with isolated git worktree and AI merge integration by default in git repos, so independent same-repo WorkItems can run concurrently) and return immediately with runId, pid, and logPath.",
+		Description: "Launch a detached Solo loop using the WorkItem's isolation and delivery policies or supplied overrides. Returns runId, pid, and logPath.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in soloStartArgs) (*mcp.CallToolResult, scheduler.BackgroundStartResult, error) {
 		ws, err := resolveWS(in.WorkspaceRoot, cfg.DefaultWorkspace)
 		if err != nil {
@@ -725,6 +738,8 @@ func registerSchedulerTools(srv *mcp.Server, cfg Config) {
 			WorkspaceRoot:      ws,
 			WorkItemID:         in.WorkItemID,
 			Provider:           in.Provider,
+			IsolationMode:      in.IsolationMode,
+			DeliveryMode:       in.DeliveryMode,
 			UseWorktree:        useWT,
 			DisableWorktree:    disableWT,
 			IgnoreDependencies: in.IgnoreDependencies,

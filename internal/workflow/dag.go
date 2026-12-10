@@ -146,6 +146,14 @@ func (s *SQLiteService) CreateWorkItem(ctx context.Context, in CreateWorkItemInp
 	if err != nil {
 		return WorkItemDetail{}, err
 	}
+	isolationMode, err := NormalizeIsolationMode(in.IsolationMode)
+	if err != nil {
+		return WorkItemDetail{}, err
+	}
+	deliveryMode, err := NormalizeDeliveryMode(in.DeliveryMode)
+	if err != nil {
+		return WorkItemDetail{}, err
+	}
 
 	// Verify baseline receipt when configured (Rex long-running delivery invariant).
 	if strings.TrimSpace(in.BaselineReceiptID) != "" && in.BaselineSpec != nil {
@@ -214,11 +222,11 @@ func (s *SQLiteService) CreateWorkItem(ctx context.Context, in CreateWorkItemInp
 
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO work_items (
-			id, title, objective, route, blueprint, status, is_active,
+			id, title, objective, route, blueprint, status, is_active, isolation_mode, delivery_mode,
 			baseline_receipt_id, origin_client, origin_session_id, plan_md_path,
 			depends_on_json, metadata_json, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, '{}', ?, ?)
-	`, id, title, objective, route, blueprint, string(WorkActive), activeInt,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, '{}', ?, ?)
+	`, id, title, objective, route, blueprint, string(WorkActive), activeInt, isolationMode, deliveryMode,
 		strings.TrimSpace(in.BaselineReceiptID), client, strings.TrimSpace(in.OriginSessionID), depsJSON, now, now)
 	if err != nil {
 		return WorkItemDetail{}, fmt.Errorf("insert work_items: %w", err)
@@ -271,35 +279,42 @@ func (s *SQLiteService) OpenOrCreateWorkItem(ctx context.Context, in CreateWorkI
 	return created, err == nil, err
 }
 
+const workItemColumns = `id, title, objective, route, blueprint, status, is_active,
+	baseline_receipt_id, origin_client, origin_session_id, plan_md_path,
+	depends_on_json, archived_at, created_at, updated_at,
+	isolation_mode, delivery_mode, delivery_state, delivery_ref`
+
+func scanWorkItem(row interface{ Scan(...any) error }) (WorkItem, error) {
+	var wi WorkItem
+	var depsRaw string
+	var isActiveInt int
+	if err := row.Scan(
+		&wi.ID, &wi.Title, &wi.Objective, &wi.Route, &wi.Blueprint, &wi.Status, &isActiveInt,
+		&wi.BaselineReceiptID, &wi.OriginClient, &wi.OriginSessionID, &wi.PlanMDPath,
+		&depsRaw, &wi.ArchivedAt, &wi.CreatedAt, &wi.UpdatedAt,
+		&wi.IsolationMode, &wi.DeliveryMode, &wi.DeliveryState, &wi.DeliveryRef,
+	); err != nil {
+		return WorkItem{}, err
+	}
+	wi.IsActive = isActiveInt != 0
+	wi.DependsOn = unmarshalDependencies(depsRaw)
+	return wi, nil
+}
+
 // GetWorkItem loads a WorkItem together with all its TaskNodes and TaskEdges.
 func (s *SQLiteService) GetWorkItem(ctx context.Context, workspaceRoot, workItemID string) (*WorkItemDetail, error) {
 	db, _, err := s.openDB(ctx, workspaceRoot)
 	if err != nil {
 		return nil, err
 	}
-	var wi WorkItem
-	var statusStr, depsRaw string
-	var isActiveInt int
-	err = db.QueryRowContext(ctx, `
-		SELECT id, title, objective, route, blueprint, status, is_active,
-		       baseline_receipt_id, origin_client, origin_session_id, plan_md_path,
-		       depends_on_json, archived_at, created_at, updated_at
-		FROM work_items WHERE id = ?
-	`, strings.TrimSpace(workItemID)).Scan(
-		&wi.ID, &wi.Title, &wi.Objective, &wi.Route, &wi.Blueprint, &statusStr, &isActiveInt,
-		&wi.BaselineReceiptID, &wi.OriginClient, &wi.OriginSessionID, &wi.PlanMDPath,
-		&depsRaw, &wi.ArchivedAt, &wi.CreatedAt, &wi.UpdatedAt,
-	)
+	row := db.QueryRowContext(ctx, `SELECT `+workItemColumns+` FROM work_items WHERE id = ?`, strings.TrimSpace(workItemID))
+	wi, err := scanWorkItem(row)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	wi.Status = WorkItemStatus(statusStr)
-	wi.IsActive = isActiveInt != 0
-	wi.DependsOn = unmarshalDependencies(depsRaw)
-
 	nodes, err := loadNodes(ctx, db, wi.ID)
 	if err != nil {
 		return nil, err
@@ -337,12 +352,7 @@ func (s *SQLiteService) ListWorkItems(ctx context.Context, workspaceRoot string,
 	if limit <= 0 {
 		limit = 30
 	}
-	query := `
-		SELECT id, title, objective, route, blueprint, status, is_active,
-		       baseline_receipt_id, origin_client, origin_session_id, plan_md_path,
-		       depends_on_json, archived_at, created_at, updated_at
-		FROM work_items
-	`
+	query := `SELECT ` + workItemColumns + ` FROM work_items`
 	var args []any
 	if len(statuses) > 0 {
 		holders := make([]string, len(statuses))
@@ -363,22 +373,49 @@ func (s *SQLiteService) ListWorkItems(ctx context.Context, workspaceRoot string,
 
 	var out []WorkItem
 	for rows.Next() {
-		var wi WorkItem
-		var statusStr, depsRaw string
-		var isActiveInt int
-		if err := rows.Scan(
-			&wi.ID, &wi.Title, &wi.Objective, &wi.Route, &wi.Blueprint, &statusStr, &isActiveInt,
-			&wi.BaselineReceiptID, &wi.OriginClient, &wi.OriginSessionID, &wi.PlanMDPath,
-			&depsRaw, &wi.ArchivedAt, &wi.CreatedAt, &wi.UpdatedAt,
-		); err != nil {
+		wi, err := scanWorkItem(rows)
+		if err != nil {
 			return nil, err
 		}
-		wi.Status = WorkItemStatus(statusStr)
-		wi.IsActive = isActiveInt != 0
-		wi.DependsOn = unmarshalDependencies(depsRaw)
 		out = append(out, wi)
 	}
 	return out, rows.Err()
+}
+
+// SetWorkItemPolicy records the execution policy selected when starting Solo.
+func (s *SQLiteService) SetWorkItemPolicy(ctx context.Context, workspaceRoot, workItemID string, isolation IsolationMode, delivery DeliveryMode) error {
+	db, _, err := s.openDB(ctx, workspaceRoot)
+	if err != nil {
+		return err
+	}
+	_, err = db.ExecContext(ctx, `
+		UPDATE work_items SET isolation_mode = ?, delivery_mode = ?, delivery_state = '', delivery_ref = '', updated_at = ?
+		WHERE id = ? AND (isolation_mode <> ? OR delivery_mode <> ?)
+	`, isolation, delivery, s.nowISO(), workItemID, isolation, delivery)
+	return err
+}
+
+// MarkWorkItemReadyForRelease records the branch containing a completed work item's changes.
+func (s *SQLiteService) MarkWorkItemReadyForRelease(ctx context.Context, workspaceRoot, workItemID, branch string) error {
+	db, _, err := s.openDB(ctx, workspaceRoot)
+	if err != nil {
+		return err
+	}
+	result, err := db.ExecContext(ctx, `
+		UPDATE work_items SET delivery_state = ?, delivery_ref = ?, is_active = 0, updated_at = ?
+		WHERE id = ? AND status = ? AND delivery_mode = ?
+	`, DeliveryReadyForRelease, branch, s.nowISO(), workItemID, WorkDone, DeliveryBranchRelease)
+	if err != nil {
+		return err
+	}
+	updated, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if updated == 0 {
+		return fmt.Errorf("work item %s is not complete for branch release", workItemID)
+	}
+	return nil
 }
 
 // SetWorkItemStatus transitions a WorkItem's status, enforcing EvaluateDoneGate before done.
