@@ -101,7 +101,7 @@ type ScanResponse struct {
 	Workspaces []string `json:"workspaces"`
 }
 
-// ConcurrencyConfigRequest updates execution limits or memory guard settings.
+// ConcurrencyConfigRequest updates run and verification limits or memory guard settings.
 type ConcurrencyConfigRequest = scheduler.ConcurrencyConfigUpdate
 
 // Server serves the embedded WorkItem progress overview UI, SSE stream, and local control APIs.

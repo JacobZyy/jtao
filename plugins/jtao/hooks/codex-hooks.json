@@ -26,6 +26,18 @@
           }
         ]
       }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "(?i)^(functions\\.)?(bash|shell|shell_command|exec_command|terminal)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${PLUGIN_ROOT}/bin/jtao-launch.sh\" hook pre-tool-use",
+            "timeout": 3
+          }
+        ]
+      }
     ]
   }
 }

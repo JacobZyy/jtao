@@ -4,14 +4,17 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 
 	"github.com/JacobZyy/jtao/internal/configfile"
 	"github.com/JacobZyy/jtao/internal/runner"
@@ -22,6 +25,8 @@ const (
 	DefaultMaxConcurrentRuns = 3
 	// DefaultMaxConcurrentPerWorkspace is the per-repository limit on those hosts.
 	DefaultMaxConcurrentPerWorkspace = 2
+	// DefaultMaxConcurrentVerifies is the host-wide limit for verification commands.
+	DefaultMaxConcurrentVerifies = 1
 	// DefaultMinAvailableMemoryPct is the available memory threshold for admitting additional runs.
 	DefaultMinAvailableMemoryPct = 25
 
@@ -36,6 +41,7 @@ var probeHostMemory = runner.ProbeHostMemory
 type ConcurrencyConfig struct {
 	MaxConcurrentRuns         int   `json:"maxConcurrentRuns"`
 	MaxConcurrentPerWorkspace int   `json:"maxConcurrentPerWorkspace"`
+	MaxConcurrentVerifies     int   `json:"maxConcurrentVerifies"`
 	MemoryGuardEnabled        *bool `json:"memoryGuardEnabled,omitempty"`
 	MinAvailableMemoryPct     *int  `json:"minAvailableMemoryPct,omitempty"`
 }
@@ -44,27 +50,34 @@ type ConcurrencyConfig struct {
 type ConcurrencyStatus struct {
 	MaxConcurrentRuns         int               `json:"maxConcurrentRuns"`
 	MaxConcurrentPerWorkspace int               `json:"maxConcurrentPerWorkspace"`
+	MaxConcurrentVerifies     int               `json:"maxConcurrentVerifies"`
 	MemoryGuardEnabled        bool              `json:"memoryGuardEnabled"`
 	MinAvailableMemoryPct     int               `json:"minAvailableMemoryPct"`
 	HostMemory                runner.HostMemory `json:"hostMemory"`
 	MemoryGuardTriggered      bool              `json:"memoryGuardTriggered"`
 	ActiveRuns                int               `json:"activeRuns"`
 	QueuedRuns                int               `json:"queuedRuns"`
+	ActiveVerifies            int               `json:"activeVerifies"`
+	QueuedVerifies            int               `json:"queuedVerifies"`
 	ActiveByWorkspace         map[string]int    `json:"activeByWorkspace,omitempty"`
 	ConfigPath                string            `json:"configPath,omitempty"`
 }
 
-// ExecutionSlot represents a live execution slot held by a Solo or Team run in ~/.jtao/scheduler.db.
+// ExecutionSlot represents a live run or verification slot in ~/.jtao/scheduler.db.
 type ExecutionSlot struct {
-	dbPath string
-	runID  string
-	stopCh chan struct{}
+	dbPath      string
+	id          string
+	slots       schedulerSlotTable
+	queue       schedulerSlotTable
+	stopCh      chan struct{}
+	releaseOnce sync.Once
 }
 
 // ConcurrencyConfigUpdate changes only fields that are present.
 type ConcurrencyConfigUpdate struct {
 	MaxConcurrentRuns         *int  `json:"maxConcurrentRuns,omitempty"`
 	MaxConcurrentPerWorkspace *int  `json:"maxConcurrentPerWorkspace,omitempty"`
+	MaxConcurrentVerifies     *int  `json:"maxConcurrentVerifies,omitempty"`
 	MemoryGuardEnabled        *bool `json:"memoryGuardEnabled,omitempty"`
 	MinAvailableMemoryPct     *int  `json:"minAvailableMemoryPct,omitempty"`
 }
@@ -96,6 +109,28 @@ CREATE TABLE IF NOT EXISTS execution_queue (
 
 CREATE INDEX IF NOT EXISTS idx_execution_slots_ws ON execution_slots(workspace_key);
 CREATE INDEX IF NOT EXISTS idx_execution_queue_order ON execution_queue(enqueued_at, run_id);
+
+CREATE TABLE IF NOT EXISTS verify_slots (
+  verify_id      TEXT PRIMARY KEY,
+  run_id         TEXT NOT NULL,
+  owner_pid      INTEGER NOT NULL,
+  owner_identity TEXT NOT NULL DEFAULT '',
+  hostname       TEXT NOT NULL,
+  acquired_at    TEXT NOT NULL,
+  heartbeat_at   TEXT NOT NULL,
+  expires_at     TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS verify_queue (
+  position       INTEGER PRIMARY KEY,
+  verify_id      TEXT NOT NULL UNIQUE,
+  run_id         TEXT NOT NULL,
+  owner_pid      INTEGER NOT NULL,
+  owner_identity TEXT NOT NULL DEFAULT '',
+  hostname       TEXT NOT NULL,
+  heartbeat_at   TEXT NOT NULL,
+  expires_at     TEXT NOT NULL
+);
 `
 
 // DefaultConcurrencyConfig returns the default limits and memory guard policy for the host.
@@ -111,6 +146,7 @@ func defaultConcurrencyConfig(totalMB uint64) ConcurrencyConfig {
 	return ConcurrencyConfig{
 		MaxConcurrentRuns:         maxRuns,
 		MaxConcurrentPerWorkspace: maxPerWorkspace,
+		MaxConcurrentVerifies:     DefaultMaxConcurrentVerifies,
 		MemoryGuardEnabled:        new(true),
 		MinAvailableMemoryPct:     new(DefaultMinAvailableMemoryPct),
 	}
@@ -182,6 +218,9 @@ func loadConcurrencyConfig(totalMB uint64) ConcurrencyConfig {
 	if parsed.MaxConcurrentPerWorkspace != nil && *parsed.MaxConcurrentPerWorkspace >= 0 {
 		cfg.MaxConcurrentPerWorkspace = *parsed.MaxConcurrentPerWorkspace
 	}
+	if parsed.MaxConcurrentVerifies != nil && *parsed.MaxConcurrentVerifies >= 0 {
+		cfg.MaxConcurrentVerifies = *parsed.MaxConcurrentVerifies
+	}
 	if parsed.MemoryGuardEnabled != nil {
 		cfg.MemoryGuardEnabled = parsed.MemoryGuardEnabled
 	}
@@ -191,11 +230,12 @@ func loadConcurrencyConfig(totalMB uint64) ConcurrencyConfig {
 	return cfg
 }
 
-// SaveConcurrencyConfig saves both execution slot limits and any provided memory guard settings.
+// SaveConcurrencyConfig saves the slot limits and any provided memory guard settings.
 func SaveConcurrencyConfig(cfg ConcurrencyConfig) (ConcurrencyConfig, error) {
 	if err := UpdateConcurrencyConfig(ConcurrencyConfigUpdate{
 		MaxConcurrentRuns:         &cfg.MaxConcurrentRuns,
 		MaxConcurrentPerWorkspace: &cfg.MaxConcurrentPerWorkspace,
+		MaxConcurrentVerifies:     &cfg.MaxConcurrentVerifies,
 		MemoryGuardEnabled:        cfg.MemoryGuardEnabled,
 		MinAvailableMemoryPct:     cfg.MinAvailableMemoryPct,
 	}); err != nil {
@@ -215,6 +255,9 @@ func UpdateConcurrencyConfig(update ConcurrencyConfigUpdate) error {
 	}
 	if update.MaxConcurrentPerWorkspace != nil && *update.MaxConcurrentPerWorkspace < 0 {
 		return fmt.Errorf("maxConcurrentPerWorkspace must be >= 0 (0 = unlimited)")
+	}
+	if update.MaxConcurrentVerifies != nil && *update.MaxConcurrentVerifies < 0 {
+		return fmt.Errorf("maxConcurrentVerifies must be >= 0 (0 = unlimited)")
 	}
 	if update.MinAvailableMemoryPct != nil && !validMemoryPct(*update.MinAvailableMemoryPct) {
 		return fmt.Errorf("minAvailableMemoryPct must be between 0 and 100")
@@ -249,6 +292,7 @@ func InspectConcurrencyStatus(ctx context.Context) ConcurrencyStatus {
 	status := ConcurrencyStatus{
 		MaxConcurrentRuns:         cfg.MaxConcurrentRuns,
 		MaxConcurrentPerWorkspace: cfg.MaxConcurrentPerWorkspace,
+		MaxConcurrentVerifies:     cfg.MaxConcurrentVerifies,
 		MemoryGuardEnabled:        *cfg.MemoryGuardEnabled,
 		MinAvailableMemoryPct:     *cfg.MinAvailableMemoryPct,
 		HostMemory:                memory,
@@ -277,7 +321,7 @@ func InspectConcurrencyStatus(ctx context.Context) ConcurrencyStatus {
 	host, _ := os.Hostname()
 	activeByWS := make(map[string]int)
 
-	if slots, err := loadSlotOwners(ctx, db, "execution_slots"); err == nil {
+	if slots, err := loadSlotOwners(ctx, db, executionSlots); err == nil {
 		for _, row := range slots {
 			if isSlotOwnerAlive(row, now, host) {
 				status.ActiveRuns++
@@ -285,13 +329,9 @@ func InspectConcurrencyStatus(ctx context.Context) ConcurrencyStatus {
 			}
 		}
 	}
-	if queued, err := loadSlotOwners(ctx, db, "execution_queue"); err == nil {
-		for _, row := range queued {
-			if isSlotOwnerAlive(row, now, host) {
-				status.QueuedRuns++
-			}
-		}
-	}
+	status.QueuedRuns = countLiveSlotOwners(ctx, db, executionQueue, now, host)
+	status.ActiveVerifies = countLiveSlotOwners(ctx, db, verifySlots, now, host)
+	status.QueuedVerifies = countLiveSlotOwners(ctx, db, verifyQueue, now, host)
 	if len(activeByWS) > 0 {
 		status.ActiveByWorkspace = activeByWS
 	}
@@ -339,28 +379,69 @@ func openGlobalSchedulerDB(ctx context.Context, dbPath string) (*sql.DB, error) 
 		return nil, fmt.Errorf("open global scheduler sqlite: %w", err)
 	}
 	db.SetMaxOpenConns(1)
+
+	initCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for {
+		err := initGlobalSchedulerDB(initCtx, db)
+		if err == nil {
+			return db, nil
+		}
+		// Concurrent first opens can hit SQLITE_BUSY while switching to WAL,
+		// even with busy_timeout set.
+		sqliteErr, ok := errors.AsType[*sqlite.Error](err)
+		if !ok || sqliteErr.Code()&0xff != sqlite3.SQLITE_BUSY {
+			_ = db.Close()
+			return nil, err
+		}
+		select {
+		case <-initCtx.Done():
+			_ = db.Close()
+			return nil, err
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
+func initGlobalSchedulerDB(ctx context.Context, db *sql.DB) error {
 	for _, stmt := range []string{
-		"PRAGMA journal_mode = WAL;",
 		"PRAGMA busy_timeout = 5000;",
+		"PRAGMA journal_mode = WAL;",
 		"PRAGMA synchronous = NORMAL;",
 	} {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("apply global scheduler pragma %q: %w", stmt, err)
+			return fmt.Errorf("apply global scheduler pragma %q: %w", stmt, err)
 		}
 	}
 	if _, err := db.ExecContext(ctx, globalSchedulerSchemaSQL); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("init global scheduler schema: %w", err)
+		return fmt.Errorf("init global scheduler schema: %w", err)
 	}
-	return db, nil
+	return nil
+}
+
+type schedulerSlotTable string
+
+const (
+	executionSlots schedulerSlotTable = "execution_slots"
+	executionQueue schedulerSlotTable = "execution_queue"
+	verifySlots    schedulerSlotTable = "verify_slots"
+	verifyQueue    schedulerSlotTable = "verify_queue"
+)
+
+func (t schedulerSlotTable) keyColumn() string {
+	if t == verifySlots || t == verifyQueue {
+		return "verify_id"
+	}
+	return "run_id"
+}
+
+func (t schedulerSlotTable) deleteSQL() string {
+	return `DELETE FROM ` + string(t) + ` WHERE ` + t.keyColumn() + ` = ?`
 }
 
 type slotOwnerRow struct {
-	runID         string
+	id            string
 	workspaceKey  string
-	workItemID    string
-	enqueuedAt    string
 	ownerPID      int
 	ownerIdentity string
 	hostname      string
@@ -380,12 +461,18 @@ func isSlotOwnerAlive(row slotOwnerRow, now time.Time, localHost string) bool {
 
 func loadSlotOwners(ctx context.Context, q interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
-}, table string) ([]slotOwnerRow, error) {
-	var query string
-	if table == "execution_queue" {
-		query = `SELECT run_id, workspace_key, work_item_id, enqueued_at, owner_pid, owner_identity, hostname, expires_at FROM execution_queue ORDER BY enqueued_at ASC, run_id ASC`
-	} else {
-		query = `SELECT run_id, workspace_key, work_item_id, acquired_at, owner_pid, owner_identity, hostname, expires_at FROM execution_slots`
+}, table schedulerSlotTable) ([]slotOwnerRow, error) {
+	query := `SELECT ` + table.keyColumn() + `, owner_pid, owner_identity, hostname, expires_at`
+	hasWorkspace := table == executionSlots || table == executionQueue
+	if hasWorkspace {
+		query += `, workspace_key`
+	}
+	query += ` FROM ` + string(table)
+	switch table {
+	case executionQueue:
+		query += ` ORDER BY enqueued_at, run_id`
+	case verifyQueue:
+		query += ` ORDER BY position`
 	}
 	rows, err := q.QueryContext(ctx, query)
 	if err != nil {
@@ -396,12 +483,30 @@ func loadSlotOwners(ctx context.Context, q interface {
 	var out []slotOwnerRow
 	for rows.Next() {
 		var r slotOwnerRow
-		if err := rows.Scan(&r.runID, &r.workspaceKey, &r.workItemID, &r.enqueuedAt, &r.ownerPID, &r.ownerIdentity, &r.hostname, &r.expiresAt); err != nil {
+		fields := []any{&r.id, &r.ownerPID, &r.ownerIdentity, &r.hostname, &r.expiresAt}
+		if hasWorkspace {
+			fields = append(fields, &r.workspaceKey)
+		}
+		if err := rows.Scan(fields...); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+func countLiveSlotOwners(ctx context.Context, db *sql.DB, table schedulerSlotTable, now time.Time, host string) int {
+	rows, err := loadSlotOwners(ctx, db, table)
+	if err != nil {
+		return 0
+	}
+	live := 0
+	for _, row := range rows {
+		if isSlotOwnerAlive(row, now, host) {
+			live++
+		}
+	}
+	return live
 }
 
 func withImmediateTx(ctx context.Context, db *sql.DB, fn func(conn *sql.Conn) error) error {
@@ -461,24 +566,17 @@ func tryAcquireExecutionSlot(
 	var attempt slotAcquireAttempt
 	err = withImmediateTx(ctx, db, func(conn *sql.Conn) error {
 		// 1. Prune expired or dead process owners from slots and queue.
-		rawSlots, err := loadSlotOwners(ctx, conn, "execution_slots")
+		liveSlots, err := pruneSlotOwners(ctx, conn, executionSlots, now.UTC(), host)
 		if err != nil {
 			return err
 		}
 		activeByWS := make(map[string]int)
-		globalActive := 0
+		globalActive := len(liveSlots)
 		alreadyHeld := false
-		for _, row := range rawSlots {
-			if !isSlotOwnerAlive(row, now.UTC(), host) {
-				if _, err := conn.ExecContext(ctx, `DELETE FROM execution_slots WHERE run_id = ?`, row.runID); err != nil {
-					return err
-				}
-				continue
-			}
-			if row.runID == runID {
+		for _, row := range liveSlots {
+			if row.id == runID {
 				alreadyHeld = true
 			}
-			globalActive++
 			activeByWS[row.workspaceKey]++
 		}
 
@@ -495,27 +593,16 @@ func tryAcquireExecutionSlot(
 			return nil
 		}
 
-		rawQueue, err := loadSlotOwners(ctx, conn, "execution_queue")
+		liveQueue, err := pruneSlotOwners(ctx, conn, executionQueue, now.UTC(), host)
 		if err != nil {
 			return err
 		}
-		liveQueue := make([]slotOwnerRow, 0, len(rawQueue)+1)
 		selfQueued := false
-		for _, row := range rawQueue {
-			if !isSlotOwnerAlive(row, now.UTC(), host) {
-				if _, err := conn.ExecContext(ctx, `DELETE FROM execution_queue WHERE run_id = ?`, row.runID); err != nil {
-					return err
-				}
-				continue
-			}
-			if row.runID == runID {
+		for _, row := range liveQueue {
+			if row.id == runID {
 				selfQueued = true
-				row.ownerPID = pid
-				row.ownerIdentity = ownerIdentity
-				row.hostname = host
-				row.expiresAt = expiresISO
+				break
 			}
-			liveQueue = append(liveQueue, row)
 		}
 
 		memoryWaitReason := ""
@@ -555,14 +642,8 @@ func tryAcquireExecutionSlot(
 				return err
 			}
 			liveQueue = append(liveQueue, slotOwnerRow{
-				runID:         runID,
-				workspaceKey:  workspaceKey,
-				workItemID:    workItemID,
-				enqueuedAt:    nowISO,
-				ownerPID:      pid,
-				ownerIdentity: ownerIdentity,
-				hostname:      host,
-				expiresAt:     expiresISO,
+				id:           runID,
+				workspaceKey: workspaceKey,
 			})
 		}
 		if memoryWaitReason != "" {
@@ -584,7 +665,7 @@ func tryAcquireExecutionSlot(
 			if q.workspaceKey == workspaceKey {
 				wsQueuePos++
 			}
-			if q.runID == runID {
+			if q.id == runID {
 				break
 			}
 			qGlobalOK := cfg.MaxConcurrentRuns == 0 || simGlobal < cfg.MaxConcurrentRuns
@@ -642,9 +723,15 @@ func removeRunFromGlobalQueue(dbPath, runID string) {
 }
 
 func startExecutionSlot(dbPath, runID string) *ExecutionSlot {
+	return startGlobalSlot(dbPath, runID, executionSlots, executionQueue)
+}
+
+func startGlobalSlot(dbPath, id string, slots, queue schedulerSlotTable) *ExecutionSlot {
 	slot := &ExecutionSlot{
 		dbPath: dbPath,
-		runID:  runID,
+		id:     id,
+		slots:  slots,
+		queue:  queue,
 		stopCh: make(chan struct{}),
 	}
 	go slot.heartbeatLoop()
@@ -673,31 +760,206 @@ func (s *ExecutionSlot) touchHeartbeat() {
 	}
 	defer func() { _ = db.Close() }()
 	now := time.Now().UTC()
-	_, _ = db.ExecContext(ctx, `
-		UPDATE execution_slots SET heartbeat_at = ?, expires_at = ?
-		WHERE run_id = ?
-	`, now.Format(time.RFC3339Nano), now.Add(defaultLeaseTTL).Format(time.RFC3339Nano), s.runID)
+	_, _ = db.ExecContext(ctx, `UPDATE `+string(s.slots)+` SET heartbeat_at = ?, expires_at = ? WHERE `+s.slots.keyColumn()+` = ?`,
+		now.Format(time.RFC3339Nano), now.Add(defaultLeaseTTL).Format(time.RFC3339Nano), s.id)
 }
 
-// Release stops heartbeating and frees the execution slot owned by this run.
+// Release stops heartbeating and frees the slot.
 func (s *ExecutionSlot) Release() {
 	if s == nil || strings.TrimSpace(s.dbPath) == "" {
 		return
 	}
-	select {
-	case <-s.stopCh:
-	default:
+	s.releaseOnce.Do(func() {
 		close(s.stopCh)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		db, err := openGlobalSchedulerDB(ctx, s.dbPath)
+		if err != nil {
+			return
+		}
+		defer db.Close()
+		_, _ = db.ExecContext(ctx, s.slots.deleteSQL(), s.id)
+		_, _ = db.ExecContext(ctx, s.queue.deleteSQL(), s.id)
+	})
+}
+
+// AcquireVerifySlot waits for a host-wide verification slot. onQueue, if provided,
+// receives the current wait note and can interrupt the wait by returning an error.
+func AcquireVerifySlot(ctx context.Context, runID string, ignoreConcurrency bool, onQueue func(string) error) (slot *ExecutionSlot, err error) {
+	if err := ctx.Err(); err != nil || concurrencyControlDisabledInTest() {
+		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	db, err := openGlobalSchedulerDB(ctx, s.dbPath)
+	dbPath, err := resolveGlobalSchedulerDBPath()
 	if err != nil {
-		return
+		return nil, err
 	}
-	defer func() { _ = db.Close() }()
-	_, _ = db.ExecContext(ctx, `DELETE FROM execution_slots WHERE run_id = ?`, s.runID)
-	_, _ = db.ExecContext(ctx, `DELETE FROM execution_queue WHERE run_id = ?`, s.runID)
+	db, err := openGlobalSchedulerDB(ctx, dbPath)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+
+	// Use a different ID for each VerifySpec, including retries in the same run.
+	verifyID := newRunID("verify")
+	defer func() {
+		if slot != nil {
+			return
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_, _ = db.ExecContext(cleanupCtx, verifyQueue.deleteSQL(), verifyID)
+		_, _ = db.ExecContext(cleanupCtx, verifySlots.deleteSQL(), verifyID)
+	}()
+
+	ticker := time.NewTicker(defaultSlotPollInterval)
+	defer ticker.Stop()
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		// The verification limit is independent of the host memory tiers.
+		limit := loadConcurrencyConfig(0).MaxConcurrentVerifies
+		if ignoreConcurrency {
+			limit = 0
+		}
+		attempt, err := tryAcquireVerifySlot(ctx, db, verifyID, runID, limit)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err != nil {
+			return nil, fmt.Errorf("acquire verification slot: %w", err)
+		}
+		if attempt.acquired {
+			return startGlobalSlot(dbPath, verifyID, verifySlots, verifyQueue), nil
+		}
+		if onQueue != nil {
+			if err := onQueue(attempt.waitNote); err != nil {
+				return nil, err
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+func tryAcquireVerifySlot(ctx context.Context, db *sql.DB, verifyID, runID string, limit int) (slotAcquireAttempt, error) {
+	host, _ := os.Hostname()
+	pid := os.Getpid()
+	ownerIdentity, _, _ := runner.ProcessIdentity(pid)
+	var attempt slotAcquireAttempt
+	err := withImmediateTx(ctx, db, func(conn *sql.Conn) error {
+		now := time.Now().UTC()
+		nowISO := now.Format(time.RFC3339Nano)
+		expiresISO := now.Add(defaultLeaseTTL).Format(time.RFC3339Nano)
+		active, err := pruneSlotOwners(ctx, conn, verifySlots, now, host)
+		if err != nil {
+			return err
+		}
+		queued, err := pruneSlotOwners(ctx, conn, verifyQueue, now, host)
+		if err != nil {
+			return err
+		}
+		if limit > 0 {
+			position := len(queued) + 1
+			for i, row := range queued {
+				if row.id == verifyID {
+					position = i + 1
+					break
+				}
+			}
+			if len(active) >= limit || position > 1 {
+				// A queued request refreshes its lease without changing its FIFO position.
+				_, err := conn.ExecContext(ctx, `
+					INSERT INTO verify_queue (verify_id, run_id, owner_pid, owner_identity, hostname, heartbeat_at, expires_at)
+					VALUES (?, ?, ?, ?, ?, ?, ?)
+					ON CONFLICT (verify_id) DO UPDATE SET heartbeat_at = excluded.heartbeat_at, expires_at = excluded.expires_at
+				`, verifyID, runID, pid, ownerIdentity, host, nowISO, expiresISO)
+				attempt.waitNote = fmt.Sprintf("排队等待验收槽位（全局 %d/%d 验收中 · 排第 %d 位）", len(active), limit, position)
+				return err
+			}
+		}
+		if _, err := conn.ExecContext(ctx, `
+			INSERT INTO verify_slots (verify_id, run_id, owner_pid, owner_identity, hostname, acquired_at, heartbeat_at, expires_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		`, verifyID, runID, pid, ownerIdentity, host, nowISO, nowISO, expiresISO); err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, verifyQueue.deleteSQL(), verifyID); err != nil {
+			return err
+		}
+		attempt.acquired = true
+		return nil
+	})
+	return attempt, err
+}
+
+func pruneSlotOwners(ctx context.Context, conn *sql.Conn, table schedulerSlotTable, now time.Time, host string) ([]slotOwnerRow, error) {
+	rows, err := loadSlotOwners(ctx, conn, table)
+	if err != nil {
+		return nil, err
+	}
+	live := rows[:0]
+	for _, row := range rows {
+		if isSlotOwnerAlive(row, now, host) {
+			live = append(live, row)
+			continue
+		}
+		if _, err := conn.ExecContext(ctx, table.deleteSQL(), row.id); err != nil {
+			return nil, err
+		}
+	}
+	return live, nil
+}
+
+func waitForVerifySlot(ctx context.Context, wfDB *sql.DB, run *RunRecord, ignoreConcurrency bool, now func() time.Time) (*ExecutionSlot, error) {
+	checkStop := func() error {
+		fresh, err := loadRun(ctx, wfDB, run.ID)
+		if err != nil {
+			return err
+		}
+		if fresh != nil && fresh.StopRequested {
+			run.StopRequested = true
+			run.StopReason = fresh.StopReason
+			return context.Canceled
+		}
+		return nil
+	}
+	updateProgress := func(status, note string) error {
+		if run.Status == status && run.SummaryText == note {
+			return nil
+		}
+		updatedAt := now().UTC().Format(time.RFC3339Nano)
+		if _, err := wfDB.ExecContext(ctx, `UPDATE runs SET status = ?, summary_text = ?, updated_at = ? WHERE id = ?`, status, note, updatedAt, run.ID); err != nil {
+			return fmt.Errorf("persist verification progress: %w", err)
+		}
+		run.Status, run.SummaryText, run.UpdatedAt = status, note, updatedAt
+		return nil
+	}
+	queued := false
+	slot, err := AcquireVerifySlot(ctx, run.ID, ignoreConcurrency, func(note string) error {
+		if err := checkStop(); err != nil {
+			return err
+		}
+		queued = true
+		return updateProgress("waiting", note)
+	})
+	if err != nil || slot == nil {
+		return slot, err
+	}
+	if err := checkStop(); err != nil {
+		slot.Release()
+		return nil, err
+	}
+	if queued {
+		if err := updateProgress("running", "已获取验收槽位，开始验收"); err != nil {
+			slot.Release()
+			return nil, err
+		}
+	}
+	return slot, nil
 }
 
 // waitForExecutionSlot acquires a global/per-workspace execution slot before worktree creation

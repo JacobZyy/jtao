@@ -2,9 +2,11 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -28,8 +30,8 @@ func TestConcurrencyConfigLoadSaveAndPreservesUnknownKeys(t *testing.T) {
 
 	// Missing config falls back to defaults: global=3, perWorkspace=2.
 	def := LoadConcurrencyConfig()
-	if def.MaxConcurrentRuns != DefaultMaxConcurrentRuns || def.MaxConcurrentPerWorkspace != DefaultMaxConcurrentPerWorkspace {
-		t.Fatalf("expected defaults 3/2, got %+v", def)
+	if def.MaxConcurrentRuns != DefaultMaxConcurrentRuns || def.MaxConcurrentPerWorkspace != DefaultMaxConcurrentPerWorkspace || def.MaxConcurrentVerifies != 1 {
+		t.Fatalf("expected defaults 3/2/1, got %+v", def)
 	}
 
 	// Pre-seed unrelated top-level key to verify SaveConcurrencyConfig preserves it.
@@ -41,17 +43,18 @@ func TestConcurrencyConfigLoadSaveAndPreservesUnknownKeys(t *testing.T) {
 	saved, err := SaveConcurrencyConfig(ConcurrencyConfig{
 		MaxConcurrentRuns:         4,
 		MaxConcurrentPerWorkspace: 1,
+		MaxConcurrentVerifies:     2,
 	})
 	if err != nil {
 		t.Fatalf("SaveConcurrencyConfig failed: %v", err)
 	}
-	if saved.MaxConcurrentRuns != 4 || saved.MaxConcurrentPerWorkspace != 1 {
+	if saved.MaxConcurrentRuns != 4 || saved.MaxConcurrentPerWorkspace != 1 || saved.MaxConcurrentVerifies != 2 {
 		t.Fatalf("unexpected saved config: %+v", saved)
 	}
 
 	reloaded := LoadConcurrencyConfig()
-	if reloaded.MaxConcurrentRuns != 4 || reloaded.MaxConcurrentPerWorkspace != 1 {
-		t.Fatalf("expected reloaded 4/1, got %+v", reloaded)
+	if reloaded.MaxConcurrentRuns != 4 || reloaded.MaxConcurrentPerWorkspace != 1 || reloaded.MaxConcurrentVerifies != 2 {
+		t.Fatalf("expected reloaded 4/1/2, got %+v", reloaded)
 	}
 
 	raw, err := os.ReadFile(cfgPath)
@@ -67,8 +70,8 @@ func TestConcurrencyConfigLoadSaveAndPreservesUnknownKeys(t *testing.T) {
 		t.Fatalf("SaveConcurrencyConfig 0/0 failed: %v", err)
 	}
 	unlimited := LoadConcurrencyConfig()
-	if unlimited.MaxConcurrentRuns != 0 || unlimited.MaxConcurrentPerWorkspace != 0 {
-		t.Fatalf("expected explicit 0/0 unlimited, got %+v", unlimited)
+	if unlimited.MaxConcurrentRuns != 0 || unlimited.MaxConcurrentPerWorkspace != 0 || unlimited.MaxConcurrentVerifies != 0 {
+		t.Fatalf("expected explicit 0/0/0 unlimited, got %+v", unlimited)
 	}
 
 	if _, err := SaveConcurrencyConfig(ConcurrencyConfig{MaxConcurrentRuns: -1, MaxConcurrentPerWorkspace: 1}); err == nil {
@@ -96,8 +99,8 @@ func TestConcurrencyConfigAdaptiveDefaultsAndPartialUpdates(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg = LoadConcurrencyConfig()
-	if cfg.MaxConcurrentRuns != 0 || cfg.MaxConcurrentPerWorkspace != 1 || !*cfg.MemoryGuardEnabled || *cfg.MinAvailableMemoryPct != 25 {
-		t.Fatalf("expected 0/1 slots and default memory policy in old config, got %+v", cfg)
+	if cfg.MaxConcurrentRuns != 0 || cfg.MaxConcurrentPerWorkspace != 1 || cfg.MaxConcurrentVerifies != 1 || !*cfg.MemoryGuardEnabled || *cfg.MinAvailableMemoryPct != 25 {
+		t.Fatalf("expected 0/1/1 slots and default memory policy in old config, got %+v", cfg)
 	}
 	if err := UpdateConcurrencyConfig(ConcurrencyConfigUpdate{
 		MemoryGuardEnabled:    new(false),
@@ -432,5 +435,305 @@ func TestSoloRunQueuesUntilExecutionSlotReleased(t *testing.T) {
 	}
 	if st := InspectConcurrencyStatus(ctx); st.ActiveRuns != 0 || st.QueuedRuns != 0 {
 		t.Fatalf("expected all slots and queue entries released after completion, got %+v", st)
+	}
+}
+
+func TestVerifySlotsGrantOnlyOneConcurrentAcquire(t *testing.T) {
+	t.Setenv("JTAO_STATE_DIR", t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	queued := errors.New("verify queued")
+	type result struct {
+		slot *ExecutionSlot
+		err  error
+	}
+	start := make(chan struct{})
+	finished := make(chan result, 2)
+	for _, id := range []string{"run:a", "run:b"} {
+		go func() {
+			<-start
+			slot, err := AcquireVerifySlot(ctx, id, false, func(string) error { return queued })
+			finished <- result{slot, err}
+		}()
+	}
+	close(start)
+	granted, waiting := 0, 0
+	for range 2 {
+		r := <-finished
+		switch {
+		case r.err == nil && r.slot != nil:
+			granted++
+			defer r.slot.Release()
+		case r.slot == nil && errors.Is(r.err, queued):
+			waiting++
+		default:
+			r.slot.Release()
+			t.Errorf("unexpected verification acquire result: %v", r.err)
+		}
+	}
+	if granted != 1 || waiting != 1 {
+		t.Fatalf("expected one concurrent acquire and one waiter, got %d and %d", granted, waiting)
+	}
+}
+
+func TestVerifySlotsUseFIFOAndTrackBypass(t *testing.T) {
+	t.Setenv("JTAO_STATE_DIR", t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	holder, err := AcquireVerifySlot(ctx, "run:holder", false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Release()
+	dbPath, err := resolveGlobalSchedulerDBPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := openGlobalSchedulerDB(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	try := func(id string, waitNote string) {
+		t.Helper()
+		attempt, err := tryAcquireVerifySlot(ctx, db, id, "run:"+id, 1)
+		if err != nil || attempt.acquired != (waitNote == "") || !strings.Contains(attempt.waitNote, waitNote) {
+			t.Fatalf("acquire %s with expected wait note %q: got %+v, %v", id, waitNote, attempt, err)
+		}
+	}
+	try("first", "排第 1 位")
+	try("second", "排第 2 位")
+	try("first", "排第 1 位")
+	if status := InspectConcurrencyStatus(ctx); status.ActiveVerifies != 1 || status.QueuedVerifies != 2 || status.ActiveRuns != 0 {
+		t.Fatalf("expected independent verify occupancy 1 active and 2 queued, got %+v", status)
+	}
+
+	bypass, err := AcquireVerifySlot(ctx, "run:urgent", true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bypass.Release()
+	if status := InspectConcurrencyStatus(ctx); status.ActiveVerifies != 2 || status.QueuedVerifies != 2 {
+		t.Fatalf("expected tracked bypass without consuming the queue, got %+v", status)
+	}
+	bypass.Release()
+	holder.Release()
+
+	try("second", "排第 2 位")
+	try("first", "")
+	first := startGlobalSlot(dbPath, "first", verifySlots, verifyQueue)
+	defer first.Release()
+	try("second", "排第 1 位")
+	first.Release()
+	try("second", "")
+	startGlobalSlot(dbPath, "second", verifySlots, verifyQueue).Release()
+	if status := InspectConcurrencyStatus(ctx); status.ActiveVerifies != 0 || status.QueuedVerifies != 0 {
+		t.Fatalf("expected empty verify slots and queue, got %+v", status)
+	}
+}
+
+func TestVerifySlotCancellationAndUnlimited(t *testing.T) {
+	t.Setenv("JTAO_STATE_DIR", t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	holder, err := AcquireVerifySlot(ctx, "run:verify", false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Release()
+
+	waitCtx, cancelWait := context.WithCancel(ctx)
+	defer cancelWait()
+	slot, err := AcquireVerifySlot(waitCtx, "run:verify", false, func(note string) error {
+		if !strings.Contains(note, "排队等待验收槽位") {
+			t.Fatalf("expected verify wait note, got %q", note)
+		}
+		if status := InspectConcurrencyStatus(ctx); status.ActiveVerifies != 1 || status.QueuedVerifies != 1 {
+			t.Fatalf("expected a separate queued request for the same run, got %+v", status)
+		}
+		cancelWait()
+		return nil
+	})
+	if slot != nil || !errors.Is(err, context.Canceled) {
+		slot.Release()
+		t.Fatalf("expected cancellation while queued, got slot=%v err=%v", slot, err)
+	}
+	if status := InspectConcurrencyStatus(ctx); status.ActiveVerifies != 1 || status.QueuedVerifies != 0 {
+		t.Fatalf("expected cancellation to remove only its own queue entry, got %+v", status)
+	}
+
+	if err := UpdateConcurrencyConfig(ConcurrencyConfigUpdate{MaxConcurrentVerifies: new(0)}); err != nil {
+		t.Fatal(err)
+	}
+	unlimited, err := AcquireVerifySlot(ctx, "run:verify", false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlimited.Release()
+	if status := InspectConcurrencyStatus(ctx); status.MaxConcurrentVerifies != 0 || status.ActiveVerifies != 2 || status.QueuedVerifies != 0 {
+		t.Fatalf("expected unlimited mode to admit and count both verifies, got %+v", status)
+	}
+}
+
+func TestVerifySlotReclaimsStaleOwnersAndRefreshesLease(t *testing.T) {
+	t.Setenv("JTAO_STATE_DIR", t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	dbPath, err := resolveGlobalSchedulerDBPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := openGlobalSchedulerDB(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	now := time.Now().UTC()
+	nowISO := now.Format(time.RFC3339Nano)
+	host, _ := os.Hostname()
+	// A recycled PID can still have a future expiry, and a live queue owner can have an expired lease.
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO verify_slots (verify_id, run_id, owner_pid, owner_identity, hostname, acquired_at, heartbeat_at, expires_at)
+		VALUES ('stale', 'run:old', ?, '0:0', ?, ?, ?, ?)
+	`, os.Getpid(), host, nowISO, nowISO, now.Add(time.Minute).Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO verify_queue (verify_id, run_id, owner_pid, hostname, heartbeat_at, expires_at)
+		VALUES ('expired', 'run:old', ?, ?, ?, ?)
+	`, os.Getpid(), host, nowISO, now.Add(-time.Second).Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	if status := InspectConcurrencyStatus(ctx); status.ActiveVerifies != 0 || status.QueuedVerifies != 0 {
+		t.Fatalf("expected stale owners excluded from status, got %+v", status)
+	}
+	slot, err := AcquireVerifySlot(ctx, "run:replacement", false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slot.Release()
+	var stale int
+	if err := db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM verify_slots WHERE verify_id = 'stale') + (SELECT COUNT(*) FROM verify_queue)`).Scan(&stale); err != nil || stale != 0 {
+		t.Fatalf("expected stale rows to be removed, got %d rows, err=%v", stale, err)
+	}
+	shortExpiry := now.Add(time.Second)
+	if _, err := db.ExecContext(ctx, `UPDATE verify_slots SET expires_at = ? WHERE verify_id = ?`, shortExpiry.Format(time.RFC3339Nano), slot.id); err != nil {
+		t.Fatal(err)
+	}
+	slot.touchHeartbeat()
+	var expiry string
+	if err := db.QueryRowContext(ctx, `SELECT expires_at FROM verify_slots WHERE verify_id = ?`, slot.id).Scan(&expiry); err != nil {
+		t.Fatal(err)
+	}
+	if renewed, err := time.Parse(time.RFC3339Nano, expiry); err != nil || !renewed.After(shortExpiry) {
+		t.Fatalf("expected the verify slot's expiry to be renewed, got %q, err=%v", expiry, err)
+	}
+}
+
+func TestSoloHostVerificationSerializesAcrossWorkspaces(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("JTAO_STATE_DIR", "")
+	t.Setenv("JTAO_CONFIG_PATH", filepath.Join(stateDir, "config.json"))
+	t.Setenv("JTAO_SCHEDULER_DB", filepath.Join(stateDir, "scheduler.db"))
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	wf := workflow.NewService()
+	defer wf.Close()
+	var workers sync.WaitGroup
+	defer func() {
+		cancel()
+		workers.Wait()
+	}()
+	if err := UpdateConcurrencyConfig(ConcurrencyConfigUpdate{MaxConcurrentRuns: new(2), MemoryGuardEnabled: new(false)}); err != nil {
+		t.Fatal(err)
+	}
+
+	shared := t.TempDir()
+	guard := filepath.Join(shared, "verify-running")
+	proceed := filepath.Join(shared, "verify-proceed")
+	svc := &SoloService{Workflow: wf}
+	startSolo := func(ws, ready string) <-chan SoloRunResult {
+		t.Helper()
+		if _, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+			WorkspaceRoot: ws,
+			ID:            "verify-item",
+			Title:         "Verify from the host",
+			Nodes: []workflow.TaskNode{{
+				ID: "check", Title: "Host check", NodeKind: workflow.NodeKindVerify,
+				VerifySpec: &workflow.VerifyCommandSpec{
+					Command: "sh",
+					Args: []string{"-ec", `
+						mkdir "$1"
+						trap 'rmdir "$1"' EXIT
+						touch "$2"
+						while [ ! -f "$3" ]; do sleep 0.02; done
+					`, "sh", guard, ready, proceed},
+				},
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan SoloRunResult, 1)
+		workers.Go(func() {
+			result, err := svc.Run(ctx, SoloRunInput{
+				WorkspaceRoot: ws, WorkItemID: "verify-item", DisableWorktree: true,
+				RunnerOverride: stubAgentRunner{fn: func(context.Context, runner.RunTurnInput) (runner.RunTurnResult, error) {
+					t.Error("expected the host VerifySpec to pass without an agent turn")
+					return runner.RunTurnResult{}, errors.New("unexpected agent turn")
+				}},
+			})
+			if err != nil {
+				t.Errorf("run %s: %v", ws, err)
+			}
+			done <- result
+		})
+		return done
+	}
+	waitUntil := func(description string, check func() bool) {
+		t.Helper()
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for !check() {
+			select {
+			case <-ctx.Done():
+				t.Fatalf("timed out waiting for %s: %v", description, ctx.Err())
+			case <-ticker.C:
+			}
+		}
+	}
+
+	firstReady := filepath.Join(shared, "first-ready")
+	firstDone := startSolo(t.TempDir(), firstReady)
+	waitUntil("first VerifySpec to start", func() bool {
+		_, err := os.Stat(firstReady)
+		return err == nil
+	})
+	secondWorkspace := t.TempDir()
+	secondReady := filepath.Join(shared, "second-ready")
+	secondDone := startSolo(secondWorkspace, secondReady)
+	waitUntil("second Solo to report verification queueing", func() bool {
+		run, err := svc.Status(ctx, secondWorkspace, "", "verify-item")
+		return err == nil && run != nil && run.Status == "waiting" && strings.Contains(run.SummaryText, "排队等待验收槽位")
+	})
+	if status := InspectConcurrencyStatus(ctx); status.MaxConcurrentVerifies != 1 || status.ActiveVerifies != 1 || status.QueuedVerifies != 1 || status.ActiveRuns != 2 {
+		t.Fatalf("expected both Solo runs admitted but only one verify active, got %+v", status)
+	}
+	if _, err := os.Stat(secondReady); !os.IsNotExist(err) {
+		t.Fatalf("second VerifySpec started before the first finished: %v", err)
+	}
+	if err := os.WriteFile(proceed, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, done := range []<-chan SoloRunResult{firstDone, secondDone} {
+		select {
+		case result := <-done:
+			if result.Run.Status != "done" || result.Turns != 0 {
+				t.Fatalf("expected host verification to complete the Solo run, got %+v", result)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	if status := InspectConcurrencyStatus(ctx); status.ActiveVerifies != 0 || status.QueuedVerifies != 0 {
+		t.Fatalf("expected all verify slots and queue entries released, got %+v", status)
 	}
 }

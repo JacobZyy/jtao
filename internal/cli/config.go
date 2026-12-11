@@ -16,11 +16,11 @@ func newConfigCmd(app *App) *cobra.Command {
 		Short: "Inspect or update global jtao configuration (~/.jtao/config.json)",
 	}
 
-	var maxGlobal, maxPerWorkspace, minFreePct int
+	var maxGlobal, maxPerWorkspace, maxVerifies, minFreePct int
 	var memoryGuard bool
 	concCmd := &cobra.Command{
 		Use:   "concurrency",
-		Short: "Inspect or update execution concurrency limits and the memory guard",
+		Short: "Inspect or update run and verification concurrency limits and the memory guard",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			var update scheduler.ConcurrencyConfigUpdate
@@ -29,6 +29,9 @@ func newConfigCmd(app *App) *cobra.Command {
 			}
 			if cmd.Flags().Changed("per-workspace") {
 				update.MaxConcurrentPerWorkspace = &maxPerWorkspace
+			}
+			if cmd.Flags().Changed("verifies") {
+				update.MaxConcurrentVerifies = &maxVerifies
 			}
 			if cmd.Flags().Changed("memory-guard") {
 				update.MemoryGuardEnabled = &memoryGuard
@@ -45,12 +48,16 @@ func newConfigCmd(app *App) *cobra.Command {
 			return app.printResult(cmd, status, func() string {
 				summary := fmt.Sprintf(
 					"concurrency: global=%d perWorkspace=%d (active=%d queued=%d, config=%s)\n"+
+						"verify slots: max=%d active=%d queued=%d\n"+
 						"memory guard: enabled=%t minAvailable=%d%% triggered=%t",
 					status.MaxConcurrentRuns,
 					status.MaxConcurrentPerWorkspace,
 					status.ActiveRuns,
 					status.QueuedRuns,
 					status.ConfigPath,
+					status.MaxConcurrentVerifies,
+					status.ActiveVerifies,
+					status.QueuedVerifies,
 					status.MemoryGuardEnabled,
 					status.MinAvailableMemoryPct,
 					status.MemoryGuardTriggered,
@@ -65,6 +72,7 @@ func newConfigCmd(app *App) *cobra.Command {
 	}
 	concCmd.Flags().IntVar(&maxGlobal, "global", 0, "Max concurrent runs globally (0 = unlimited, default 2 or 3 based on host memory)")
 	concCmd.Flags().IntVar(&maxPerWorkspace, "per-workspace", 0, "Max concurrent runs per repository (0 = unlimited, default 1 or 2 based on host memory)")
+	concCmd.Flags().IntVar(&maxVerifies, "verifies", scheduler.DefaultMaxConcurrentVerifies, "Max concurrent host verification commands globally (0 = unlimited)")
 	concCmd.Flags().BoolVar(&memoryGuard, "memory-guard", true, "Pause admission of additional runs under high memory pressure")
 	concCmd.Flags().IntVar(&minFreePct, "min-free-pct", scheduler.DefaultMinAvailableMemoryPct, "Minimum available host memory percentage (0 = disable the percentage check)")
 

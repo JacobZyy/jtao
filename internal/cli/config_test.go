@@ -46,6 +46,47 @@ func TestConcurrencyConfigMemoryGuard(t *testing.T) {
 	}
 }
 
+func TestConcurrencyConfigVerifies(t *testing.T) {
+	t.Setenv("JTAO_STATE_DIR", t.TempDir())
+	run := func(args ...string) (string, error) {
+		var output bytes.Buffer
+		cmd := NewRootCmd()
+		cmd.SetOut(&output)
+		cmd.SetArgs(append([]string{"config", "concurrency"}, args...))
+		err := cmd.Execute()
+		return output.String(), err
+	}
+	assertLimit := func(want int, args ...string) {
+		t.Helper()
+		output, err := run(append([]string{"--json"}, args...)...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var status scheduler.ConcurrencyStatus
+		if err := json.Unmarshal([]byte(output), &status); err != nil {
+			t.Fatal(err)
+		}
+		if status.MaxConcurrentVerifies != want || status.ActiveVerifies != 0 || status.QueuedVerifies != 0 {
+			t.Fatalf("expected verify limit %d with empty slots, got %+v", want, status)
+		}
+	}
+	assertLimit(1)
+	assertLimit(3, "--verifies", "3")
+	assertLimit(3)
+	assertLimit(0, "--verifies", "0")
+	assertLimit(0, "--global", "4")
+	if _, err := run("--verifies", "-1"); err == nil || !strings.Contains(err.Error(), "maxConcurrentVerifies") {
+		t.Fatalf("expected validation error for negative verify limit, got %v", err)
+	}
+	output, err := run()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output, "verify slots: max=0 active=0 queued=0") {
+		t.Fatalf("expected verify occupancy and persisted 0 limit in text output, got %q", output)
+	}
+}
+
 func TestWorkspacePolicyConfig(t *testing.T) {
 	stateDir := t.TempDir()
 	t.Setenv("JTAO_STATE_DIR", stateDir)

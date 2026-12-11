@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -241,6 +242,54 @@ func HandleStop(ctx context.Context, mem *memory.SQLiteService, defaultWorkspace
 		return nil, err
 	}
 	raw, err := json.Marshal(map[string]any{"checkpointId": cp.ID, "sessionId": sess.ID})
+	return append(raw, '\n'), err
+}
+
+// HandlePreToolUse defers full test runs during Solo coding turns.
+func HandlePreToolUse(stdin io.Reader) ([]byte, error) {
+	if os.Getenv("JTAO_SOLO_TASK_NODE") != "1" || os.Getenv("JTAO_DISABLE_VERIFY_FUSE") == "1" {
+		return []byte("{}\n"), nil
+	}
+	switch workflow.NodeKind(os.Getenv("JTAO_SOLO_NODE_KIND")) {
+	case workflow.NodeKindVerify, workflow.NodeKindMergeGate:
+		return []byte("{}\n"), nil
+	}
+
+	var input struct {
+		ToolName  string `json:"tool_name"`
+		ToolInput struct {
+			Command string `json:"command"`
+			Cmd     string `json:"cmd"`
+		} `json:"tool_input"`
+		Command string `json:"command"`
+	}
+	if err := json.NewDecoder(stdin).Decode(&input); err != nil {
+		return []byte("{}\n"), nil
+	}
+	switch strings.TrimPrefix(strings.ToLower(strings.TrimSpace(input.ToolName)), "functions.") {
+	case "bash", "shell", "shell_command", "exec_command", "terminal":
+	default:
+		return []byte("{}\n"), nil
+	}
+	command := strings.TrimSpace(input.ToolInput.Command)
+	if command == "" {
+		command = strings.TrimSpace(input.ToolInput.Cmd)
+	}
+	if command == "" {
+		command = strings.TrimSpace(input.Command)
+	}
+	if !containsFullTestCommand(command) {
+		return []byte("{}\n"), nil
+	}
+
+	out := map[string]any{
+		"hookSpecificOutput": map[string]string{
+			"hookEventName":            "PreToolUse",
+			"permissionDecision":       "deny",
+			"permissionDecisionReason": "Solo coding turns defer full test runs. Run a specific test file or use -t/--testNamePattern, or end this turn so the native Stop Hook or final verify node can validate the work.",
+		},
+	}
+	raw, err := json.Marshal(out)
 	return append(raw, '\n'), err
 }
 

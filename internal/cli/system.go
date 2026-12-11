@@ -90,6 +90,18 @@ func newHookCmd(app *App) *cobra.Command {
 			},
 		},
 		&cobra.Command{
+			Use:   "pre-tool-use",
+			Short: "Handle PreToolUse hook (defer full tests during Solo coding turns)",
+			RunE: func(cmd *cobra.Command, _ []string) error {
+				out, err := hook.HandlePreToolUse(cmd.InOrStdin())
+				if err != nil {
+					return err
+				}
+				_, err = cmd.OutOrStdout().Write(out)
+				return err
+			},
+		},
+		&cobra.Command{
 			Use:   "post-tool-use",
 			Short: "Handle PostToolUse hook (offload large tool outputs)",
 			RunE: func(cmd *cobra.Command, _ []string) error {

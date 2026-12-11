@@ -30,7 +30,7 @@ type SoloRunInput struct {
 	UseWorktree        bool // Legacy worktree opt-in when IsolationMode is omitted
 	DisableWorktree    bool // Legacy worktree opt-out when IsolationMode is omitted
 	IgnoreDependencies bool // Bypass upstream WorkItem dependency waiting
-	IgnoreConcurrency  bool // Bypass global/per-workspace execution concurrency limits
+	IgnoreConcurrency  bool // Bypass run and host verification concurrency limits
 	BaseRef            string
 	MaxIterations      int
 	TurnTimeout        time.Duration
@@ -618,10 +618,16 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 		Offload: s.offloadHook(),
 	}
 	execCwd := runner.ResolveExecutionCwd(workspaceRoot, run.Worktree)
-	verify := soloVerification{executor: receiptExec, input: runner.ReceiptExecInput{
-		WorkspaceRoot: workspaceRoot, ExecutionCwd: execCwd, ReadOnly: readOnly,
-		WorkItemID: run.WorkItemID, RunID: run.ID, SessionID: sessionID,
-	}}
+	verify := soloVerification{
+		executor: receiptExec,
+		input: runner.ReceiptExecInput{
+			WorkspaceRoot: workspaceRoot, ExecutionCwd: execCwd, ReadOnly: readOnly,
+			WorkItemID: run.WorkItemID, RunID: run.ID, SessionID: sessionID,
+		},
+		acquireSlot: func(ctx context.Context) (*ExecutionSlot, error) {
+			return waitForVerifySlot(ctx, db, &run, opts.IgnoreConcurrency, s.now)
+		},
+	}
 
 	turnsExecuted := 0
 	finalNote := ""
@@ -631,19 +637,27 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 	lastFailureClass := ""
 	bypassUsed := run.Pacing.SafeBypassUsed
 	bypassTurnActive := false
+	stopRequested := func() bool {
+		if !run.StopRequested && ctx.Err() == nil {
+			return false
+		}
+		run.StopRequested = true
+		if run.StopReason == "" {
+			run.StopReason = "context-cancelled"
+		}
+		finalNote = "stopped by control request: " + run.StopReason
+		return true
+	}
 
 	for {
 		// 1. Check stop control or context cancellation before starting a new turn.
 		latest, _ := loadRun(ctx, db, run.ID)
-		if (latest != nil && latest.StopRequested) || ctx.Err() != nil {
-			run.Status = "stopped"
+		if latest != nil && latest.StopRequested {
 			run.StopRequested = true
-			if latest != nil && latest.StopReason != "" {
-				run.StopReason = latest.StopReason
-			} else {
-				run.StopReason = "context-cancelled"
-			}
-			finalNote = "stopped by control request: " + run.StopReason
+			run.StopReason = latest.StopReason
+		}
+		if stopRequested() {
+			run.Status = "stopped"
 			break
 		}
 
@@ -698,6 +712,10 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 				integrationFeedback = gitState.Reason
 			}
 		}
+		if hostResult.status == "rejected" && stopRequested() {
+			run.Status = "stopped"
+			break
+		}
 		if !bypassTurnActive && integrationNodeID == "" && claimed.Node.NodeKind == workflow.NodeKindMergeGate &&
 			(claimed.Node.Role == workflow.IntegratorRole || (isolated && claimed.Node.ID == run.Worktree.IntegrationNodeID)) {
 			hostResult = soloIntegrationResult{status: "skipped", reason: "primary integration is disabled by the Solo policy"}
@@ -735,6 +753,10 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 		verifyPrecheckFeedback := ""
 		if !bypassTurnActive && !integrating && isHostPrecheckVerifyNode(claimed.Node) {
 			recOut, recErr := verify.run(ctx, claimed.Node)
+			if stopRequested() {
+				run.Status = "stopped"
+				break
+			}
 			if recErr != nil {
 				verifyPrecheckFeedback = fmt.Sprintf("Host pre-verification command failed to launch: %v", recErr)
 			} else {
@@ -877,7 +899,19 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 				executionInstructions = verifyPrecheckFeedback
 			}
 		}
-		prompt := buildSoloTurnPrompt(claimed.Node, run.CurrentIteration, recalled, bypassWasActive, readOnly, executionInstructions)
+		var turnEnv []string
+		var projectHooks runner.ProjectHookSummary
+		if !integrating && !readOnly && !bypassWasActive {
+			turnEnv = append(os.Environ(), "JTAO_SOLO_NODE_KIND="+string(claimed.Node.NodeKind))
+			if claimed.Node.NodeKind != workflow.NodeKindVerify {
+				turnEnv = append(turnEnv, "JTAO_SOLO_TASK_NODE=1")
+			}
+			projectHooks = runner.DetectProjectStopHooks(execCwd, run.Provider)
+			if projectHooks.HasStopHook {
+				turnEnv = append(turnEnv, "JTAO_PROJECT_STOP_HOOK=1")
+			}
+		}
+		prompt := buildSoloTurnPrompt(claimed.Node, run.CurrentIteration, recalled, bypassWasActive, readOnly, executionInstructions, projectHooks)
 
 		sandboxMode := ""
 		switch {
@@ -897,6 +931,7 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 			OutputSchema:  soloTurnOutputSchema,
 			SandboxMode:   sandboxMode,
 			Timeout:       turnTimeout,
+			Env:           turnEnv,
 			Offload:       s.offloadHook(),
 		})
 
@@ -918,7 +953,8 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 
 		var verifyExecErr string
 		var integrationResult soloIntegrationResult
-		if outcome == OutcomeSuccess && integrating {
+		verifying := outcome == OutcomeSuccess && (integrating || claimed.Node.VerifySpec != nil)
+		if verifying && integrating {
 			upstream := runner.FetchPrimaryUpstream(ctx, workspaceRoot)
 			state, err := runner.InspectWorktreeForIntegrationWithUpstream(*run.Worktree, upstream)
 			switch {
@@ -943,7 +979,7 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 				failureClass = "integration-gate"
 				summary = integrationResult.reason
 			}
-		} else if outcome == OutcomeSuccess && claimed.Node.VerifySpec != nil {
+		} else if verifying {
 			recOut, recErr := verify.run(ctx, claimed.Node)
 			if recErr != nil {
 				outcome = OutcomeBlocked
@@ -954,6 +990,13 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 				receiptIDs = append(receiptIDs, recOut.ReceiptID)
 				verifyExecErr = recOut.Record.ExecError
 			}
+		}
+		if verifying && stopRequested() {
+			outcome = OutcomeStopped
+			failureClass = "stop-requested"
+			summary = finalNote
+			shouldStop = true
+			integrationResult = soloIntegrationResult{}
 		}
 
 		// 5. Submit node result into Workflow DAG using sealed executionToken + real receipt.
@@ -1269,7 +1312,7 @@ func resolveAgentRunner(in SoloRunInput) (runner.AgentRunner, string, error) {
 	return ag, provider, err
 }
 
-func buildSoloTurnPrompt(node workflow.TaskNode, iteration int, recalled string, safeBypass, readOnly bool, executionInstructions string) string {
+func buildSoloTurnPrompt(node workflow.TaskNode, iteration int, recalled string, safeBypass, readOnly bool, executionInstructions string, projectHooks runner.ProjectHookSummary) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "## jtao Solo Turn %d — Node `%s`\n\n", iteration, node.ID)
 	if safeBypass {
@@ -1299,6 +1342,9 @@ func buildSoloTurnPrompt(node workflow.TaskNode, iteration int, recalled string,
 	}
 	if executionInstructions != "" {
 		b.WriteString("\n" + executionInstructions + "\n")
+	}
+	if projectHooks.HasStopHook && node.NodeKind != workflow.NodeKindVerify {
+		fmt.Fprintf(&b, "\nThis project has a native Stop Hook configured (%q). It runs incremental validation automatically at the end of the turn. For debugging, run only targeted unit tests and avoid rerunning the full suite.\n", strings.Join(projectHooks.Entries, ", "))
 	}
 	b.WriteString("\nReturn a single JSON object matching the required turn schema with `outcome`, `summary`, and `selfReport.progressMade`.\n")
 	b.WriteString("If blocked by sandbox/permission boundaries, missing external environment/dependencies, or a decision requiring the user, set `selfReport.blockerKind` to `permission`, `environment`, or `needs-input` and put the exact root cause in `selfReport.blockedReason` so the scheduler pauses cleanly instead of blindly retrying.\n")

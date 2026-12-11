@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -25,6 +26,143 @@ func (s stubAgentRunner) CheckReadiness() runner.ReadinessCheck {
 
 func (s stubAgentRunner) RunTurn(ctx context.Context, in runner.RunTurnInput) (runner.RunTurnResult, error) {
 	return s.fn(ctx, in)
+}
+
+func TestSoloProjectStopHookContext(t *testing.T) {
+	t.Setenv("JTAO_TEST_SOLO_PARENT_ENV", "preserved")
+	for _, tt := range []struct {
+		name      string
+		kind      workflow.NodeKind
+		isolation workflow.IsolationMode
+		hasHook   bool
+		wantEnv   []string
+		wantHint  bool
+	}{
+		{
+			name:     "Task with Stop Hook",
+			hasHook:  true,
+			wantEnv:  []string{"JTAO_SOLO_NODE_KIND=task", "JTAO_SOLO_TASK_NODE=1", "JTAO_PROJECT_STOP_HOOK=1"},
+			wantHint: true,
+		},
+		{
+			name:    "Task without Stop Hook",
+			wantEnv: []string{"JTAO_SOLO_NODE_KIND=task", "JTAO_SOLO_TASK_NODE=1"},
+		},
+		{
+			name:    "Verify with Stop Hook",
+			kind:    workflow.NodeKindVerify,
+			hasHook: true,
+			wantEnv: []string{"JTAO_SOLO_NODE_KIND=verify", "JTAO_PROJECT_STOP_HOOK=1"},
+		},
+		{
+			name:      "Read-only with Stop Hook",
+			isolation: workflow.IsolationReadOnly,
+			hasHook:   true,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			ws := t.TempDir()
+			wf := workflow.NewService()
+			defer wf.Close()
+
+			if tt.hasHook {
+				if err := os.Mkdir(filepath.Join(ws, ".codex"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				writeSoloFile(t, ws, ".codex/hooks.json", `{"hooks":{"Stop":[{"hooks":[
+					{"type":"command","command":"check-diff","statusMessage":"Checking changed packages"}
+				]}]}}`)
+			}
+
+			item, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+				WorkspaceRoot: ws,
+				Title:         "Test project Stop Hook context",
+				IsolationMode: tt.isolation,
+				Nodes:         []workflow.TaskNode{{ID: "n1", NodeKind: tt.kind, CanEditFiles: true}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			svc := &SoloService{Workflow: wf}
+			res, err := svc.Run(ctx, SoloRunInput{
+				WorkspaceRoot: ws,
+				WorkItemID:    item.ID,
+				RunnerOverride: stubAgentRunner{fn: func(_ context.Context, in runner.RunTurnInput) (runner.RunTurnResult, error) {
+					wantEnv := tt.wantEnv
+					if len(tt.wantEnv) > 0 {
+						wantEnv = append(os.Environ(), tt.wantEnv...)
+					}
+					if !slices.Equal(in.Env, wantEnv) {
+						t.Errorf("unexpected runner environment for Solo flags %v", tt.wantEnv)
+					}
+					for _, phrase := range []string{"native Stop Hook", "Checking changed packages", "incremental validation", "end of the turn", "targeted unit tests", "full suite"} {
+						if strings.Contains(in.UserPrompt, phrase) != tt.wantHint {
+							t.Errorf("prompt should contain %q = %v, got:\n%s", phrase, tt.wantHint, in.UserPrompt)
+						}
+					}
+					return soloSuccess("completed")
+				}},
+			})
+			if err != nil || res.Turns != 1 || res.Run.Status != "done" {
+				t.Fatalf("expected one completed Solo turn, got %+v, %v", res, err)
+			}
+		})
+	}
+}
+
+func TestSoloProjectStopHookContextUsesIsolatedCheckout(t *testing.T) {
+	ctx := t.Context()
+	repo := initSoloGitRepo(t)
+	wf := workflow.NewService()
+	defer wf.Close()
+
+	item, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+		WorkspaceRoot: repo,
+		Title:         "Read project hooks in the isolated checkout",
+		Nodes: []workflow.TaskNode{
+			{ID: "configure-hook", CanEditFiles: true},
+			{ID: "use-hook", CanEditFiles: true},
+		},
+		Edges: []workflow.TaskEdge{{FromNodeID: "configure-hook", ToNodeID: "use-hook"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	svc := &SoloService{Workflow: wf}
+	res, err := svc.Run(ctx, SoloRunInput{
+		WorkspaceRoot: repo,
+		WorkItemID:    item.ID,
+		RunnerOverride: stubAgentRunner{fn: func(_ context.Context, in runner.RunTurnInput) (runner.RunTurnResult, error) {
+			switch {
+			case strings.Contains(in.UserPrompt, "Node `configure-hook`"):
+				if in.ExecutionCwd == repo || slices.Contains(in.Env, "JTAO_PROJECT_STOP_HOOK=1") {
+					t.Fatal("expected an isolated checkout without a Stop Hook")
+				}
+				writeSoloFile(t, in.ExecutionCwd, ".codex/hooks.json", `{"hooks":{"Stop":[{"hooks":[
+					{"type":"command","command":"check-worktree","statusMessage":"Checking worktree changes"}
+				]}]}}`)
+				return soloSuccess("configured worktree hook", "file:.codex/hooks.json")
+			case strings.Contains(in.UserPrompt, "Node `use-hook`"):
+				if !slices.Contains(in.Env, "JTAO_PROJECT_STOP_HOOK=1") || !strings.Contains(in.UserPrompt, "Checking worktree changes") {
+					t.Fatal("expected the Stop Hook added in the isolated checkout to be detected")
+				}
+				return soloSuccess("detected the new hook")
+			case strings.Contains(in.UserPrompt, "Node `integrate`"):
+				if len(in.Env) != 0 || strings.Contains(in.UserPrompt, "native Stop Hook") {
+					t.Fatal("integration turn received business node Stop Hook context")
+				}
+				return runner.RunTurnResult{ParsedJSON: map[string]any{"outcome": "human-gate", "summary": "integration context checked"}}, nil
+			default:
+				t.Fatalf("unexpected Solo prompt:\n%s", in.UserPrompt)
+				return runner.RunTurnResult{}, nil
+			}
+		}},
+	})
+	if err != nil || res.Turns != 3 || res.Run.Status != "human-gate" {
+		t.Fatalf("expected two business turns followed by an integration turn, got %+v, %v", res, err)
+	}
 }
 
 func TestSoloPermissionBlockerStopsWithoutBlindRetryAndPersistsBlocker(t *testing.T) {

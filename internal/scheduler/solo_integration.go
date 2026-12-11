@@ -17,8 +17,9 @@ const (
 )
 
 type soloVerification struct {
-	executor runner.ReceiptExecutor
-	input    runner.ReceiptExecInput
+	executor    runner.ReceiptExecutor
+	input       runner.ReceiptExecInput
+	acquireSlot func(context.Context) (*ExecutionSlot, error)
 }
 
 func (v soloVerification) run(ctx context.Context, node workflow.TaskNode) (runner.ReceiptExecOutput, error) {
@@ -29,6 +30,11 @@ func (v soloVerification) run(ctx context.Context, node workflow.TaskNode) (runn
 	if rel := strings.TrimSpace(node.VerifySpec.CwdRel); rel != "" {
 		in.ExecutionCwd = filepath.Join(in.ExecutionCwd, rel)
 	}
+	slot, err := v.acquireSlot(ctx)
+	if err != nil {
+		return runner.ReceiptExecOutput{}, err
+	}
+	defer slot.Release()
 	return v.executor.RunAndRecord(ctx, in)
 }
 

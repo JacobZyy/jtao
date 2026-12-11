@@ -402,7 +402,7 @@ func newSoloCmd(app *App) *cobra.Command {
 	runCmd.Flags().BoolVar(&useWorktree, "worktree", false, "Legacy option to select worktree isolation")
 	runCmd.Flags().BoolVar(&disableWorktree, "no-worktree", false, "Legacy option to select direct isolation")
 	runCmd.Flags().BoolVar(&ignoreDeps, "ignore-dependencies", false, "Bypass upstream WorkItem dependency wait and start immediately")
-	runCmd.Flags().BoolVar(&ignoreConcurrency, "ignore-concurrency", false, "Bypass global/per-workspace execution concurrency limits")
+	runCmd.Flags().BoolVar(&ignoreConcurrency, "ignore-concurrency", false, "Bypass run and host verification concurrency limits")
 	runCmd.Flags().StringVar(&baseRef, "base-ref", "HEAD", "Base git ref for worktree isolation")
 	runCmd.Flags().IntVar(&maxIter, "max-iterations", 20, "Maximum loop iterations")
 	runCmd.Flags().IntVar(&timeoutSec, "timeout-sec", 1800, "Per-turn timeout in seconds")
@@ -445,7 +445,7 @@ func newSoloCmd(app *App) *cobra.Command {
 	resumeCmd.Flags().IntVar(&resumeMax, "max-iterations", 0, "Optional updated max iterations")
 	resumeCmd.Flags().BoolVar(&resumeUnattended, "unattended", false, "Resume with unattended pacing gate enabled")
 	resumeCmd.Flags().BoolVar(&resumeIgnoreDeps, "ignore-dependencies", false, "Bypass upstream WorkItem dependency wait and start immediately")
-	resumeCmd.Flags().BoolVar(&resumeIgnoreConc, "ignore-concurrency", false, "Bypass global/per-workspace execution concurrency limits")
+	resumeCmd.Flags().BoolVar(&resumeIgnoreConc, "ignore-concurrency", false, "Bypass run and host verification concurrency limits")
 	_ = resumeCmd.MarkFlagRequired("run")
 
 	var stopRunID, stopReason string

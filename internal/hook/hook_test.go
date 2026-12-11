@@ -102,6 +102,185 @@ func TestSessionStartPinInjectionAndPostToolOffload(t *testing.T) {
 	}
 }
 
+func TestPreToolUseBypassesInputOutsideSoloCoding(t *testing.T) {
+	for _, tt := range []struct {
+		name, taskNode, nodeKind, disabled string
+	}{
+		{name: "manual session"},
+		{name: "task marker must be 1", taskNode: "true", nodeKind: "task"},
+		{name: "disabled explicitly", taskNode: "1", nodeKind: "task", disabled: "1"},
+		{name: "verify", nodeKind: "verify"},
+		{name: "verify with inherited task marker", taskNode: "1", nodeKind: "verify"},
+		{name: "merge gate", nodeKind: "merge_gate"},
+		{name: "merge gate with inherited task marker", taskNode: "1", nodeKind: "merge_gate"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("JTAO_SOLO_TASK_NODE", tt.taskNode)
+			t.Setenv("JTAO_SOLO_NODE_KIND", tt.nodeKind)
+			t.Setenv("JTAO_DISABLE_VERIFY_FUSE", tt.disabled)
+			input := strings.NewReader(`{"tool_name":"Bash","tool_input":{"command":"pnpm test"}}`)
+			originalLen := input.Len()
+			assertPreToolUse(t, input, false)
+			if input.Len() != originalLen {
+				t.Fatal("inactive hook read stdin")
+			}
+		})
+	}
+}
+
+func TestPreToolUsePayloads(t *testing.T) {
+	t.Setenv("JTAO_SOLO_TASK_NODE", "1")
+	t.Setenv("JTAO_SOLO_NODE_KIND", "task")
+	t.Setenv("JTAO_DISABLE_VERIFY_FUSE", "true") // Only the literal 1 disables the fuse.
+	for _, tt := range []struct {
+		name, input string
+		deny        bool
+	}{
+		{"Claude Bash", `{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"pnpm test","description":"test"}}`, true},
+		{"Codex Bash", `{"hook_event_name":"PreToolUse","turn_id":"turn-1","tool_name":"Bash","tool_input":{"command":"npm test"}}`, true},
+		{"exec_command cmd", `{"tool_name":"exec_command","tool_input":{"cmd":"yarn test"}}`, true},
+		{"namespaced shell command", `{"tool_name":"functions.exec_command","tool_input":{"cmd":"vitest run"}}`, true},
+		{"shell top-level command", `{"tool_name":"shell","command":"vitest run"}`, true},
+		{"terminal top-level fallback", `{"tool_name":"terminal","tool_input":{"cmd":" "},"command":"jest --coverage"}`, true},
+		{"shell_command blank command fallback", `{"tool_name":"shell_command","tool_input":{"command":" ","cmd":"pnpm test"}}`, true},
+		{"prefer nested command", `{"tool_name":"Bash","tool_input":{"command":"pnpm typecheck","cmd":"pnpm test"},"command":"pnpm test"}`, false},
+		{"prefer nested cmd", `{"tool_name":"exec_command","tool_input":{"cmd":"pnpm typecheck"},"command":"pnpm test"}`, false},
+		{"non-shell tool", `{"tool_name":"Write","tool_input":{"command":"pnpm test"},"command":"vitest run"}`, false},
+		{"MCP tool with shell in name", `{"tool_name":"mcp__filesystem__read_shell_notes","command":"pnpm test"}`, false},
+		{"missing tool name", `{"command":"pnpm test"}`, false},
+		{"missing command", `{"tool_name":"Bash","tool_input":{}}`, false},
+		{"command is not a string", `{"tool_name":"Bash","tool_input":{"command":["pnpm","test"]}}`, false},
+		{"malformed JSON", `{"tool_name":"Bash","command":"pnpm test"`, false},
+		{"empty input", "", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			assertPreToolUse(t, strings.NewReader(tt.input), tt.deny)
+		})
+	}
+}
+
+func TestPreToolUseTestCommands(t *testing.T) {
+	t.Setenv("JTAO_SOLO_TASK_NODE", "1")
+	t.Setenv("JTAO_SOLO_NODE_KIND", "task")
+	t.Setenv("JTAO_DISABLE_VERIFY_FUSE", "")
+	for _, tt := range []struct {
+		command string
+		deny    bool
+	}{
+		{`pnpm test`, true},
+		{`pnpm run test`, true},
+		{`pnpm test:coverage`, true},
+		{`pnpm run test:coverage`, true},
+		{`npm test`, true},
+		{`npm run test`, true},
+		{`yarn test`, true},
+		{`yarn run test`, true},
+		{`pnpm --silent test -- --reporter=dot`, true},
+		{`vitest run`, true},
+		{`vitest --run`, true},
+		{`vitest run --coverage=false`, true},
+		{`vitest --coverage`, true},
+		{`vitest --coverage.enabled`, true},
+		{`pnpm exec vitest --coverage=true`, true},
+		{`pnpm vitest run`, true},
+		{`jest --coverage`, true},
+		{`npx --no-install jest --coverage`, true},
+		{`npm exec -- vitest run`, true},
+		{`yarn dlx vitest run`, true},
+		{`./node_modules/.bin/vitest run`, true},
+		{`CI=1 vitest run`, true},
+		{`env CI=1 pnpm test`, true},
+		{`cd web && pnpm test`, true},
+		{"cd web\n  pnpm \\\n  'test'", true},
+		{`pnpm test tests/unit/foo.ts && npm test`, true},
+		{`pnpm test | tee tests/output.log`, true},
+		{`pnpm test > tests/output.log 2>&1`, true},
+		{`pnpm test # tests/unit/foo.ts`, true},
+		{`vitest run --config tests/vitest.config.ts --exclude tests/exclude.test.ts`, true},
+		{`vitest run tests/`, true},
+		{`vitest run '**/*.test.ts'`, true},
+		{`vitest run -t`, true},
+		{`jest --coverage --testNamePattern=`, true},
+		{`pnpm test -- -t ''`, true},
+		{`pnpm test -t --run`, true},
+		{`pnpm test -- tests/unit/foo.ts`, false},
+		{`pnpm run test src/foo.test.ts`, false},
+		{`pnpm test:coverage src/foo.spec.ts`, false},
+		{`pnpm run test:coverage -- -t "adds a row"`, false},
+		{`npm test -- "/repo with spaces/tests/foo.ts"`, false},
+		{`npm test -- --testNamePattern="adds a row"`, false},
+		{`yarn test --testNamePattern "matches | delimiter"`, false},
+		{`yarn run test -t=foo`, false},
+		{`vitest run -t login`, false},
+		{`vitest run ./tests/unit/foo.ts:19`, false},
+		{`vitest --run src/foo.spec.ts`, false},
+		{`vitest run src/my\ test.spec.ts`, false},
+		{`pnpm exec vitest --coverage 'src/foo.test.ts'`, false},
+		{`jest --coverage --runInBand src/__tests__/foo.ts`, false},
+		{`npx jest --coverage -t regex`, false},
+		{`jest --coverage=false`, false},
+		{`jest --coverage false`, false},
+		{`jest`, false},
+		{`vitest`, false},
+		{`vitest run --help`, false},
+		{`cd web && pnpm test src/foo.test.ts && pnpm exec tsc --noEmit`, false},
+		{`pnpm test "$TEST_FILE"`, false},
+		{`pnpm typecheck`, false},
+		{`yarn tsc --noEmit`, false},
+		{`pnpm exec eslint src/foo.ts`, false},
+		{`npm run build`, false},
+		{`pnpm run test:e2e`, false},
+		{`echo "pnpm test; vitest run"`, false},
+		{`rg 'jest --coverage' docs`, false},
+		{`printf '%s\n' "$(echo pnpm test)"`, false},
+		{"cat <<'EOF'\npnpm test\nEOF", false},
+		{"# pnpm test\npnpm typecheck", false},
+	} {
+		t.Run(tt.command, func(t *testing.T) {
+			input, err := json.Marshal(map[string]any{
+				"tool_name":  "Bash",
+				"tool_input": map[string]string{"command": tt.command},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertPreToolUse(t, strings.NewReader(string(input)), tt.deny)
+		})
+	}
+}
+
+func assertPreToolUse(t *testing.T, input *strings.Reader, deny bool) {
+	t.Helper()
+	out, err := HandlePreToolUse(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !deny {
+		if string(out) != "{}\n" {
+			t.Fatalf("expected silent allow, got %s", out)
+		}
+		return
+	}
+	var result struct {
+		Output struct {
+			Event    string `json:"hookEventName"`
+			Decision string `json:"permissionDecision"`
+			Reason   string `json:"permissionDecisionReason"`
+		} `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal(out, &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Output.Event != "PreToolUse" || result.Output.Decision != "deny" {
+		t.Fatalf("expected PreToolUse deny, got %s", out)
+	}
+	for _, guidance := range []string{"specific test file", "-t/--testNamePattern", "Stop Hook", "final verify node"} {
+		if !strings.Contains(result.Output.Reason, guidance) {
+			t.Fatalf("deny reason missing %q: %q", guidance, result.Output.Reason)
+		}
+	}
+}
+
 func TestHookSurfacesBackgroundRunStatus(t *testing.T) {
 	ctx := context.Background()
 	ws := t.TempDir()

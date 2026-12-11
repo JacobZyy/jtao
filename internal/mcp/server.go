@@ -450,8 +450,11 @@ func registerWorkflowTools(srv *mcp.Server, cfg Config) {
 	})
 
 	mcp.AddTool(srv, &mcp.Tool{
-		Name:        "workflow_work_create",
-		Description: "Create a WorkItem with either a built-in blueprint or custom dependency-validated Task DAG. Independent same-repo WorkItems can run in parallel via isolated git worktrees; only declare depends_on for genuine code/contract prerequisites.",
+		Name: "workflow_work_create",
+		Description: "Create a WorkItem with either a built-in blueprint or custom dependency-validated Task DAG. " +
+			"Independent same-repo WorkItems can run in parallel via isolated git worktrees. Only declare depends_on for genuine code/contract prerequisites. " +
+			"If the target repository has a project-level Stop Hook, avoid duplicate lint and full unit-test verify_spec commands on task nodes. " +
+			"When a repository-wide gate is required, put it in a single final verify node.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in workCreateArgs) (*mcp.CallToolResult, workflow.WorkItemDetail, error) {
 		ws, err := resolveWS(in.WorkspaceRoot, cfg.DefaultWorkspace)
 		if err != nil {
