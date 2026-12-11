@@ -4,7 +4,6 @@ package runner
 
 import (
 	"errors"
-	"fmt"
 	"os"
 	"strings"
 )
@@ -15,21 +14,12 @@ func ProcessIdentity(pid int) (string, bool, error) {
 	if pid <= 0 {
 		return "", false, nil
 	}
-	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	fields, err := readLinuxProcessStat(pid)
 	if errors.Is(err, os.ErrNotExist) {
 		return "", false, nil
 	}
 	if err != nil {
 		return "", false, err
-	}
-	stat := string(raw)
-	closeIdx := strings.LastIndexByte(stat, ')')
-	if closeIdx < 0 || closeIdx+1 >= len(stat) {
-		return "", false, errors.New("invalid process identity")
-	}
-	fields := strings.Fields(stat[closeIdx+1:])
-	if len(fields) < 20 {
-		return "", false, errors.New("invalid process identity")
 	}
 	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
 	if err != nil {

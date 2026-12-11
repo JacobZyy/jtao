@@ -13,6 +13,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/JacobZyy/jtao/internal/configfile"
 )
 
 const (
@@ -92,7 +94,11 @@ func (e ReceiptExecutor) RunAndRecord(ctx context.Context, in ReceiptExecInput) 
 		timeout = defaultReceiptTimeout
 	}
 
-	env := BuildAugmentedEnv(in.Env, "")
+	cfg, err := configfile.LoadExecutionConfig()
+	if err != nil {
+		return ReceiptExecOutput{}, err
+	}
+	env := buildExecutionEnv(in.Env, cfg)
 	var procRes ProcessResult
 	var startErr error
 

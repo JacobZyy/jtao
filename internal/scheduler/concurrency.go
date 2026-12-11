@@ -13,33 +13,45 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	"github.com/JacobZyy/jtao/internal/configfile"
 	"github.com/JacobZyy/jtao/internal/runner"
 )
 
 const (
-	// DefaultMaxConcurrentRuns bounds total simultaneously executing runs across all repositories.
+	// DefaultMaxConcurrentRuns is the global limit when host memory exceeds 16 GiB or is unknown.
 	DefaultMaxConcurrentRuns = 3
-	// DefaultMaxConcurrentPerWorkspace bounds simultaneously executing runs within the same repository.
+	// DefaultMaxConcurrentPerWorkspace is the per-repository limit on those hosts.
 	DefaultMaxConcurrentPerWorkspace = 2
+	// DefaultMinAvailableMemoryPct is the available memory threshold for admitting additional runs.
+	DefaultMinAvailableMemoryPct = 25
 
+	lowMemoryHostMaxMB      = 16 * 1024
 	defaultSlotPollInterval = 2 * time.Second
 )
 
-// ConcurrencyConfig defines global and per-workspace execution concurrency limits.
-// A limit of 0 disables enforcement for that dimension (unlimited).
+var probeHostMemory = runner.ProbeHostMemory
+
+// ConcurrencyConfig defines execution slot limits and the memory guard policy.
+// A slot limit of 0 is unlimited. A memory threshold of 0 disables the percentage check.
 type ConcurrencyConfig struct {
-	MaxConcurrentRuns         int `json:"maxConcurrentRuns"`
-	MaxConcurrentPerWorkspace int `json:"maxConcurrentPerWorkspace"`
+	MaxConcurrentRuns         int   `json:"maxConcurrentRuns"`
+	MaxConcurrentPerWorkspace int   `json:"maxConcurrentPerWorkspace"`
+	MemoryGuardEnabled        *bool `json:"memoryGuardEnabled,omitempty"`
+	MinAvailableMemoryPct     *int  `json:"minAvailableMemoryPct,omitempty"`
 }
 
-// ConcurrencyStatus reports the active concurrency limits and live global slot/queue counts.
+// ConcurrencyStatus reports the effective limits, live slot and queue counts, and host memory.
 type ConcurrencyStatus struct {
-	MaxConcurrentRuns         int            `json:"maxConcurrentRuns"`
-	MaxConcurrentPerWorkspace int            `json:"maxConcurrentPerWorkspace"`
-	ActiveRuns                int            `json:"activeRuns"`
-	QueuedRuns                int            `json:"queuedRuns"`
-	ActiveByWorkspace         map[string]int `json:"activeByWorkspace,omitempty"`
-	ConfigPath                string         `json:"configPath,omitempty"`
+	MaxConcurrentRuns         int               `json:"maxConcurrentRuns"`
+	MaxConcurrentPerWorkspace int               `json:"maxConcurrentPerWorkspace"`
+	MemoryGuardEnabled        bool              `json:"memoryGuardEnabled"`
+	MinAvailableMemoryPct     int               `json:"minAvailableMemoryPct"`
+	HostMemory                runner.HostMemory `json:"hostMemory"`
+	MemoryGuardTriggered      bool              `json:"memoryGuardTriggered"`
+	ActiveRuns                int               `json:"activeRuns"`
+	QueuedRuns                int               `json:"queuedRuns"`
+	ActiveByWorkspace         map[string]int    `json:"activeByWorkspace,omitempty"`
+	ConfigPath                string            `json:"configPath,omitempty"`
 }
 
 // ExecutionSlot represents a live execution slot held by a Solo or Team run in ~/.jtao/scheduler.db.
@@ -49,9 +61,12 @@ type ExecutionSlot struct {
 	stopCh chan struct{}
 }
 
-type rawConcurrencyConfig struct {
-	MaxConcurrentRuns         *int `json:"maxConcurrentRuns,omitempty"`
-	MaxConcurrentPerWorkspace *int `json:"maxConcurrentPerWorkspace,omitempty"`
+// ConcurrencyConfigUpdate changes only fields that are present.
+type ConcurrencyConfigUpdate struct {
+	MaxConcurrentRuns         *int  `json:"maxConcurrentRuns,omitempty"`
+	MaxConcurrentPerWorkspace *int  `json:"maxConcurrentPerWorkspace,omitempty"`
+	MemoryGuardEnabled        *bool `json:"memoryGuardEnabled,omitempty"`
+	MinAvailableMemoryPct     *int  `json:"minAvailableMemoryPct,omitempty"`
 }
 
 const globalSchedulerSchemaSQL = `
@@ -83,11 +98,21 @@ CREATE INDEX IF NOT EXISTS idx_execution_slots_ws ON execution_slots(workspace_k
 CREATE INDEX IF NOT EXISTS idx_execution_queue_order ON execution_queue(enqueued_at, run_id);
 `
 
-// DefaultConcurrencyConfig returns the default global (3) and per-workspace (2) limits.
+// DefaultConcurrencyConfig returns the default limits and memory guard policy for the host.
 func DefaultConcurrencyConfig() ConcurrencyConfig {
+	return defaultConcurrencyConfig(probeHostMemory().TotalMB)
+}
+
+func defaultConcurrencyConfig(totalMB uint64) ConcurrencyConfig {
+	maxRuns, maxPerWorkspace := DefaultMaxConcurrentRuns, DefaultMaxConcurrentPerWorkspace
+	if totalMB > 0 && totalMB <= lowMemoryHostMaxMB {
+		maxRuns, maxPerWorkspace = 2, 1
+	}
 	return ConcurrencyConfig{
-		MaxConcurrentRuns:         DefaultMaxConcurrentRuns,
-		MaxConcurrentPerWorkspace: DefaultMaxConcurrentPerWorkspace,
+		MaxConcurrentRuns:         maxRuns,
+		MaxConcurrentPerWorkspace: maxPerWorkspace,
+		MemoryGuardEnabled:        new(true),
+		MinAvailableMemoryPct:     new(DefaultMinAvailableMemoryPct),
 	}
 }
 
@@ -103,21 +128,7 @@ func concurrencyControlDisabledInTest() bool {
 // ResolveConcurrencyConfigPath returns the shared config path (~/.jtao/config.json),
 // honoring JTAO_CONFIG_PATH or JTAO_STATE_DIR when set.
 func ResolveConcurrencyConfigPath() (string, error) {
-	if explicit := strings.TrimSpace(os.Getenv("JTAO_CONFIG_PATH")); explicit != "" {
-		return filepath.Abs(explicit)
-	}
-	if stateDir := strings.TrimSpace(os.Getenv("JTAO_STATE_DIR")); stateDir != "" {
-		abs, err := filepath.Abs(stateDir)
-		if err != nil {
-			return "", fmt.Errorf("resolve JTAO_STATE_DIR: %w", err)
-		}
-		return filepath.Join(abs, "config.json"), nil
-	}
-	home, err := os.UserHomeDir()
-	if err != nil || strings.TrimSpace(home) == "" {
-		return "", fmt.Errorf("resolve home directory for config: %w", err)
-	}
-	return filepath.Join(home, ".jtao", "config.json"), nil
+	return configfile.ResolvePath()
 }
 
 func resolveGlobalSchedulerDBPath() (string, error) {
@@ -138,10 +149,14 @@ func resolveGlobalSchedulerDBPath() (string, error) {
 	return filepath.Join(home, ".jtao", "scheduler.db"), nil
 }
 
-// LoadConcurrencyConfig reads concurrency limits from ~/.jtao/config.json,
+// LoadConcurrencyConfig reads the concurrency policy from ~/.jtao/config.json,
 // falling back to DefaultConcurrencyConfig when missing or partially configured.
 func LoadConcurrencyConfig() ConcurrencyConfig {
-	cfg := DefaultConcurrencyConfig()
+	return loadConcurrencyConfig(probeHostMemory().TotalMB)
+}
+
+func loadConcurrencyConfig(totalMB uint64) ConcurrencyConfig {
+	cfg := defaultConcurrencyConfig(totalMB)
 	if concurrencyControlDisabledInTest() {
 		return cfg
 	}
@@ -149,19 +164,15 @@ func LoadConcurrencyConfig() ConcurrencyConfig {
 	if err != nil {
 		return cfg
 	}
-	raw, err := os.ReadFile(cfgPath)
-	if err != nil || len(raw) == 0 {
-		return cfg
-	}
-	var root map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &root); err != nil {
+	root, err := configfile.Read(cfgPath)
+	if err != nil {
 		return cfg
 	}
 	concRaw, ok := root["concurrency"]
 	if !ok || len(concRaw) == 0 {
 		return cfg
 	}
-	var parsed rawConcurrencyConfig
+	var parsed ConcurrencyConfigUpdate
 	if err := json.Unmarshal(concRaw, &parsed); err != nil {
 		return cfg
 	}
@@ -171,62 +182,76 @@ func LoadConcurrencyConfig() ConcurrencyConfig {
 	if parsed.MaxConcurrentPerWorkspace != nil && *parsed.MaxConcurrentPerWorkspace >= 0 {
 		cfg.MaxConcurrentPerWorkspace = *parsed.MaxConcurrentPerWorkspace
 	}
+	if parsed.MemoryGuardEnabled != nil {
+		cfg.MemoryGuardEnabled = parsed.MemoryGuardEnabled
+	}
+	if parsed.MinAvailableMemoryPct != nil && validMemoryPct(*parsed.MinAvailableMemoryPct) {
+		cfg.MinAvailableMemoryPct = parsed.MinAvailableMemoryPct
+	}
 	return cfg
 }
 
-// SaveConcurrencyConfig validates and atomically persists concurrency limits to ~/.jtao/config.json,
-// preserving any unrelated top-level keys already present in the file.
+// SaveConcurrencyConfig saves both execution slot limits and any provided memory guard settings.
 func SaveConcurrencyConfig(cfg ConcurrencyConfig) (ConcurrencyConfig, error) {
-	if cfg.MaxConcurrentRuns < 0 {
-		return ConcurrencyConfig{}, fmt.Errorf("maxConcurrentRuns must be >= 0 (0 = unlimited)")
+	if err := UpdateConcurrencyConfig(ConcurrencyConfigUpdate{
+		MaxConcurrentRuns:         &cfg.MaxConcurrentRuns,
+		MaxConcurrentPerWorkspace: &cfg.MaxConcurrentPerWorkspace,
+		MemoryGuardEnabled:        cfg.MemoryGuardEnabled,
+		MinAvailableMemoryPct:     cfg.MinAvailableMemoryPct,
+	}); err != nil {
+		return ConcurrencyConfig{}, err
 	}
-	if cfg.MaxConcurrentPerWorkspace < 0 {
-		return ConcurrencyConfig{}, fmt.Errorf("maxConcurrentPerWorkspace must be >= 0 (0 = unlimited)")
+	return cfg, nil
+}
+
+func validMemoryPct(pct int) bool {
+	return pct >= 0 && pct <= 100
+}
+
+// UpdateConcurrencyConfig validates and atomically writes the provided settings to ~/.jtao/config.json.
+func UpdateConcurrencyConfig(update ConcurrencyConfigUpdate) error {
+	if update.MaxConcurrentRuns != nil && *update.MaxConcurrentRuns < 0 {
+		return fmt.Errorf("maxConcurrentRuns must be >= 0 (0 = unlimited)")
+	}
+	if update.MaxConcurrentPerWorkspace != nil && *update.MaxConcurrentPerWorkspace < 0 {
+		return fmt.Errorf("maxConcurrentPerWorkspace must be >= 0 (0 = unlimited)")
+	}
+	if update.MinAvailableMemoryPct != nil && !validMemoryPct(*update.MinAvailableMemoryPct) {
+		return fmt.Errorf("minAvailableMemoryPct must be between 0 and 100")
 	}
 	cfgPath, err := ResolveConcurrencyConfigPath()
 	if err != nil {
-		return ConcurrencyConfig{}, err
+		return err
 	}
 	lock, err := lockConfigFile(cfgPath)
 	if err != nil {
-		return ConcurrencyConfig{}, err
+		return err
 	}
 	defer lock.Close()
 
-	root := make(map[string]json.RawMessage)
-	if existing, err := os.ReadFile(cfgPath); err == nil && len(existing) > 0 {
-		_ = json.Unmarshal(existing, &root)
-	}
-	encodedConc, err := json.Marshal(cfg)
+	root, err := configfile.Read(cfgPath)
 	if err != nil {
-		return ConcurrencyConfig{}, err
+		return err
 	}
-	root["concurrency"] = encodedConc
-
-	out, err := json.MarshalIndent(root, "", "  ")
+	root["concurrency"], err = updateConfigFields(root["concurrency"], update)
 	if err != nil {
-		return ConcurrencyConfig{}, err
+		return fmt.Errorf("update concurrency in %s: %w", cfgPath, err)
 	}
-	out = append(out, '\n')
 
-	tmpPath := fmt.Sprintf("%s.tmp.%d.%d", cfgPath, os.Getpid(), time.Now().UnixNano())
-	if err := os.WriteFile(tmpPath, out, 0o600); err != nil {
-		return ConcurrencyConfig{}, fmt.Errorf("write temp config: %w", err)
-	}
-	if err := os.Rename(tmpPath, cfgPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return ConcurrencyConfig{}, fmt.Errorf("commit config: %w", err)
-	}
-	return cfg, nil
+	return writeConfigFile(cfgPath, root)
 }
 
 // InspectConcurrencyStatus returns active limits plus live slot and queue occupancy
 // without creating ~/.jtao/scheduler.db when it does not exist yet.
 func InspectConcurrencyStatus(ctx context.Context) ConcurrencyStatus {
-	cfg := LoadConcurrencyConfig()
+	memory := probeHostMemory()
+	cfg := loadConcurrencyConfig(memory.TotalMB)
 	status := ConcurrencyStatus{
 		MaxConcurrentRuns:         cfg.MaxConcurrentRuns,
 		MaxConcurrentPerWorkspace: cfg.MaxConcurrentPerWorkspace,
+		MemoryGuardEnabled:        *cfg.MemoryGuardEnabled,
+		MinAvailableMemoryPct:     *cfg.MinAvailableMemoryPct,
+		HostMemory:                memory,
 	}
 	if concurrencyControlDisabledInTest() {
 		return status
@@ -270,7 +295,22 @@ func InspectConcurrencyStatus(ctx context.Context) ConcurrencyStatus {
 	if len(activeByWS) > 0 {
 		status.ActiveByWorkspace = activeByWS
 	}
+	status.MemoryGuardTriggered = memoryGuardWaitReason(cfg, memory, status.ActiveRuns) != ""
 	return status
+}
+
+func memoryGuardWaitReason(cfg ConcurrencyConfig, memory runner.HostMemory, globalActive int) string {
+	if globalActive == 0 || !*cfg.MemoryGuardEnabled || !memory.Supported {
+		return ""
+	}
+	switch memory.PressureLevel {
+	case runner.MemoryPressureWarn, runner.MemoryPressureCritical:
+		return fmt.Sprintf("本机内存压力 %s", memory.PressureLevel)
+	}
+	if threshold := *cfg.MinAvailableMemoryPct; threshold > 0 && memory.AvailablePct < threshold {
+		return fmt.Sprintf("本机可用内存 %d%% 低于阈值 %d%%", memory.AvailablePct, threshold)
+	}
+	return ""
 }
 
 func resolveWorkspaceConcurrencyKey(workspaceRoot string) string {
@@ -410,7 +450,8 @@ func tryAcquireExecutionSlot(
 	}
 	defer func() { _ = db.Close() }()
 
-	cfg := LoadConcurrencyConfig()
+	memory := probeHostMemory()
+	cfg := loadConcurrencyConfig(memory.TotalMB)
 	host, _ := os.Hostname()
 	pid := os.Getpid()
 	ownerIdentity, _, _ := runner.ProcessIdentity(pid)
@@ -477,8 +518,13 @@ func tryAcquireExecutionSlot(
 			liveQueue = append(liveQueue, row)
 		}
 
-		// 2. Bypass check for explicit ignoreConcurrency or unlimited config.
-		if ignoreConcurrency || (cfg.MaxConcurrentRuns == 0 && cfg.MaxConcurrentPerWorkspace == 0) {
+		memoryWaitReason := ""
+		if !ignoreConcurrency {
+			memoryWaitReason = memoryGuardWaitReason(cfg, memory, globalActive)
+		}
+		unlimitedSlots := cfg.MaxConcurrentRuns == 0 && cfg.MaxConcurrentPerWorkspace == 0
+		// 2. Unlimited slots bypass FIFO when the memory guard permits admission.
+		if ignoreConcurrency || (unlimitedSlots && memoryWaitReason == "") {
 			if _, err := conn.ExecContext(ctx, `DELETE FROM execution_queue WHERE run_id = ?`, runID); err != nil {
 				return err
 			}
@@ -518,6 +564,10 @@ func tryAcquireExecutionSlot(
 				hostname:      host,
 				expiresAt:     expiresISO,
 			})
+		}
+		if memoryWaitReason != "" {
+			attempt.waitNote = fmt.Sprintf("排队等待执行槽位（%s）", memoryWaitReason)
+			return nil
 		}
 
 		// 4. Fair work-conserving FIFO simulation: earlier eligible waiters reserve

@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/JacobZyy/jtao/internal/configfile"
 )
 
 // ReadinessCheck reports whether a client CLI is installed and runnable.
@@ -253,14 +255,18 @@ func (CodexRunner) RunTurn(ctx context.Context, in RunTurnInput) (RunTurnResult,
 	}
 	prompt := composePrompt(in.SystemPrompt, in.UserPrompt)
 
+	cfg, err := configfile.LoadExecutionConfig()
+	if err != nil {
+		return RunTurnResult{}, err
+	}
+	env := buildExecutionEnv(in.Env, cfg)
+
 	var tempFiles []string
 	defer func() {
 		for _, f := range tempFiles {
 			_ = os.Remove(f)
 		}
 	}()
-
-	env := BuildAugmentedEnv(in.Env, "")
 
 	args := []string{"exec", "--skip-git-repo-check"}
 	if shouldDisableCodexFastMode(in, env) {
@@ -301,6 +307,7 @@ func (CodexRunner) RunTurn(ctx context.Context, in RunTurnInput) (RunTurnResult,
 		args = append(args, "--output-last-message", lastMsgPath)
 	}
 
+	args = append(args, codexMCPDisableArgs(cfg.CodexDisableMcpServers, env, in.ExtraArgs)...)
 	args = append(args, in.ExtraArgs...)
 	args = append(args, prompt)
 
@@ -359,7 +366,11 @@ func (ClaudeRunner) RunTurn(ctx context.Context, in RunTurnInput) (RunTurnResult
 	}
 	args = append(args, in.UserPrompt)
 
-	env := BuildAugmentedEnv(in.Env, "")
+	cfg, err := configfile.LoadExecutionConfig()
+	if err != nil {
+		return RunTurnResult{}, err
+	}
+	env := buildExecutionEnv(in.Env, cfg)
 	binPath, err := ResolveBinaryInEnv("claude", env)
 	if err != nil {
 		return RunTurnResult{

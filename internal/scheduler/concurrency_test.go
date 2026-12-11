@@ -13,9 +13,18 @@ import (
 	"github.com/JacobZyy/jtao/internal/workflow"
 )
 
+func stubHostMemory(t *testing.T, memory runner.HostMemory) *runner.HostMemory {
+	t.Helper()
+	previous := probeHostMemory
+	probeHostMemory = func() runner.HostMemory { return memory }
+	t.Cleanup(func() { probeHostMemory = previous })
+	return &memory
+}
+
 func TestConcurrencyConfigLoadSaveAndPreservesUnknownKeys(t *testing.T) {
 	stateDir := t.TempDir()
 	t.Setenv("JTAO_STATE_DIR", stateDir)
+	stubHostMemory(t, runner.HostMemory{TotalMB: 32 * 1024})
 
 	// Missing config falls back to defaults: global=3, perWorkspace=2.
 	def := LoadConcurrencyConfig()
@@ -67,10 +76,130 @@ func TestConcurrencyConfigLoadSaveAndPreservesUnknownKeys(t *testing.T) {
 	}
 }
 
+func TestConcurrencyConfigAdaptiveDefaultsAndPartialUpdates(t *testing.T) {
+	t.Setenv("JTAO_STATE_DIR", t.TempDir())
+	memory := stubHostMemory(t, runner.HostMemory{TotalMB: 16 * 1024})
+	cfg := LoadConcurrencyConfig()
+	if cfg.MaxConcurrentRuns != 2 || cfg.MaxConcurrentPerWorkspace != 1 {
+		t.Fatalf("expected 2/1 defaults at 16 GiB, got %+v", cfg)
+	}
+	if !*cfg.MemoryGuardEnabled || *cfg.MinAvailableMemoryPct != 25 {
+		t.Fatalf("expected an enabled guard at 25%%, got %t at %d%%", *cfg.MemoryGuardEnabled, *cfg.MinAvailableMemoryPct)
+	}
+
+	// An explicit slot value in an older config overrides the host default for that field.
+	path, err := ResolveConcurrencyConfigPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`{"concurrency":{"maxConcurrentRuns":0}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg = LoadConcurrencyConfig()
+	if cfg.MaxConcurrentRuns != 0 || cfg.MaxConcurrentPerWorkspace != 1 || !*cfg.MemoryGuardEnabled || *cfg.MinAvailableMemoryPct != 25 {
+		t.Fatalf("expected 0/1 slots and default memory policy in old config, got %+v", cfg)
+	}
+	if err := UpdateConcurrencyConfig(ConcurrencyConfigUpdate{
+		MemoryGuardEnabled:    new(false),
+		MinAvailableMemoryPct: new(0),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	memory.TotalMB++
+	cfg = LoadConcurrencyConfig()
+	if cfg.MaxConcurrentRuns != 0 || cfg.MaxConcurrentPerWorkspace != 2 || *cfg.MemoryGuardEnabled || *cfg.MinAvailableMemoryPct != 0 {
+		t.Fatalf("expected 0/2 slots and explicit false/0 memory settings, got %+v", cfg)
+	}
+}
+
+func TestExecutionSlotMemoryGuard(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		pressure   runner.MemoryPressureLevel
+		available  int
+		update     ConcurrencyConfigUpdate
+		ignore     bool
+		waitReason string
+	}{
+		{name: "available at threshold", pressure: runner.MemoryPressureNormal, available: 25},
+		{name: "warning", pressure: runner.MemoryPressureWarn, available: 70, waitReason: "内存压力 warn"},
+		{
+			name: "critical with percentage check disabled", pressure: runner.MemoryPressureCritical, available: 70,
+			update: ConcurrencyConfigUpdate{MinAvailableMemoryPct: new(0)}, waitReason: "内存压力 critical",
+		},
+		{
+			name: "low available with unlimited slots", pressure: runner.MemoryPressureNormal, available: 24,
+			update: ConcurrencyConfigUpdate{MaxConcurrentRuns: new(0), MaxConcurrentPerWorkspace: new(0)}, waitReason: "可用内存 24% 低于阈值 25%",
+		},
+		{
+			name: "low available with percentage check disabled", pressure: runner.MemoryPressureNormal,
+			update: ConcurrencyConfigUpdate{MinAvailableMemoryPct: new(0)},
+		},
+		{
+			name: "guard disabled", pressure: runner.MemoryPressureCritical,
+			update: ConcurrencyConfigUpdate{MemoryGuardEnabled: new(false)},
+		},
+		{name: "ignore concurrency", pressure: runner.MemoryPressureCritical, ignore: true},
+		{name: "unavailable probe"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("JTAO_STATE_DIR", t.TempDir())
+			memory := stubHostMemory(t, runner.HostMemory{
+				TotalMB:       32 * 1024,
+				PressureLevel: tc.pressure,
+				AvailablePct:  tc.available,
+				Supported:     tc.pressure != "",
+			})
+			if tc.update != (ConcurrencyConfigUpdate{}) {
+				if err := UpdateConcurrencyConfig(tc.update); err != nil {
+					t.Fatal(err)
+				}
+			}
+			dbPath, err := resolveGlobalSchedulerDBPath()
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := t.Context()
+			now := time.Now().UTC()
+			first, err := tryAcquireExecutionSlot(ctx, dbPath, "run:first", "/repo", "wi-first", false, now)
+			if err != nil || !first.acquired {
+				t.Fatalf("expected first run to acquire at zero active runs, got %+v err=%v", first, err)
+			}
+			second, err := tryAcquireExecutionSlot(ctx, dbPath, "run:second", "/repo", "wi-second", tc.ignore, now.Add(time.Second))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.waitReason == "" {
+				if !second.acquired {
+					t.Fatalf("expected second run to acquire, got %+v", second)
+				}
+				return
+			}
+			if second.acquired || !strings.Contains(second.waitNote, tc.waitReason) {
+				t.Fatalf("expected second run to queue for %q, got %+v", tc.waitReason, second)
+			}
+			status := InspectConcurrencyStatus(ctx)
+			if !status.MemoryGuardTriggered || status.HostMemory != *memory || status.ActiveRuns != 1 || status.QueuedRuns != 1 {
+				t.Fatalf("expected triggered guard with one active and one queued run, got %+v", status)
+			}
+			startExecutionSlot(dbPath, "run:first").Release()
+			status = InspectConcurrencyStatus(ctx)
+			if status.MemoryGuardTriggered || status.ActiveRuns != 0 || status.QueuedRuns != 1 {
+				t.Fatalf("expected the guard to permit the next run at zero active runs, got %+v", status)
+			}
+			retry, err := tryAcquireExecutionSlot(ctx, dbPath, "run:second", "/repo", "wi-second", false, now.Add(2*time.Second))
+			if err != nil || !retry.acquired {
+				t.Fatalf("expected queued run to acquire after the last active run released, got %+v err=%v", retry, err)
+			}
+		})
+	}
+}
+
 func TestExecutionSlotGlobalPerWorkspaceFIFOAndWorkConserving(t *testing.T) {
 	ctx := context.Background()
 	stateDir := t.TempDir()
 	t.Setenv("JTAO_STATE_DIR", stateDir)
+	stubHostMemory(t, runner.HostMemory{TotalMB: 32 * 1024, AvailablePct: 60, PressureLevel: runner.MemoryPressureNormal, Supported: true})
 
 	if _, err := SaveConcurrencyConfig(ConcurrencyConfig{
 		MaxConcurrentRuns:         3,

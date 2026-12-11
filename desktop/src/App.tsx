@@ -453,10 +453,8 @@ export function App() {
           </button>
           <ConcurrencyControl
             status={snapshot?.concurrency}
-            onUpdated={next => {
-              const g = next.maxConcurrentRuns === 0 ? '不限' : String(next.maxConcurrentRuns)
-              const w = next.maxConcurrentPerWorkspace === 0 ? '不限' : String(next.maxConcurrentPerWorkspace)
-              showToast('success', `并发上限已更新：全局 ${g} / 单仓 ${w}`)
+            onUpdated={() => {
+              showToast('success', '并发设置已保存')
               void refresh()
             }}
             onError={message => showToast('error', message)}

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -15,40 +16,57 @@ func newConfigCmd(app *App) *cobra.Command {
 		Short: "Inspect or update global jtao configuration (~/.jtao/config.json)",
 	}
 
-	var maxGlobal, maxPerWorkspace int
+	var maxGlobal, maxPerWorkspace, minFreePct int
+	var memoryGuard bool
 	concCmd := &cobra.Command{
 		Use:   "concurrency",
-		Short: "Inspect or update global and per-workspace execution concurrency limits",
+		Short: "Inspect or update execution concurrency limits and the memory guard",
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			changedGlobal := cmd.Flags().Changed("global")
-			changedWS := cmd.Flags().Changed("per-workspace")
-			if changedGlobal || changedWS {
-				cfg := scheduler.LoadConcurrencyConfig()
-				if changedGlobal {
-					cfg.MaxConcurrentRuns = maxGlobal
-				}
-				if changedWS {
-					cfg.MaxConcurrentPerWorkspace = maxPerWorkspace
-				}
-				if _, err := scheduler.SaveConcurrencyConfig(cfg); err != nil {
+			var update scheduler.ConcurrencyConfigUpdate
+			if cmd.Flags().Changed("global") {
+				update.MaxConcurrentRuns = &maxGlobal
+			}
+			if cmd.Flags().Changed("per-workspace") {
+				update.MaxConcurrentPerWorkspace = &maxPerWorkspace
+			}
+			if cmd.Flags().Changed("memory-guard") {
+				update.MemoryGuardEnabled = &memoryGuard
+			}
+			if cmd.Flags().Changed("min-free-pct") {
+				update.MinAvailableMemoryPct = &minFreePct
+			}
+			if update != (scheduler.ConcurrencyConfigUpdate{}) {
+				if err := scheduler.UpdateConcurrencyConfig(update); err != nil {
 					return err
 				}
 			}
 			status := scheduler.InspectConcurrencyStatus(cmd.Context())
 			return app.printResult(cmd, status, func() string {
-				return fmt.Sprintf(
-					"concurrency: global=%d perWorkspace=%d (active=%d queued=%d, config=%s)",
+				summary := fmt.Sprintf(
+					"concurrency: global=%d perWorkspace=%d (active=%d queued=%d, config=%s)\n"+
+						"memory guard: enabled=%t minAvailable=%d%% triggered=%t",
 					status.MaxConcurrentRuns,
 					status.MaxConcurrentPerWorkspace,
 					status.ActiveRuns,
 					status.QueuedRuns,
 					status.ConfigPath,
+					status.MemoryGuardEnabled,
+					status.MinAvailableMemoryPct,
+					status.MemoryGuardTriggered,
 				)
+				if !status.HostMemory.Supported {
+					return summary + "\nhost memory: unavailable"
+				}
+				return fmt.Sprintf("%s\nhost memory: total=%d MiB available=%d%% pressure=%s",
+					summary, status.HostMemory.TotalMB, status.HostMemory.AvailablePct, status.HostMemory.PressureLevel)
 			})
 		},
 	}
-	concCmd.Flags().IntVar(&maxGlobal, "global", scheduler.DefaultMaxConcurrentRuns, "Max concurrent executing runs globally (0 = unlimited)")
-	concCmd.Flags().IntVar(&maxPerWorkspace, "per-workspace", scheduler.DefaultMaxConcurrentPerWorkspace, "Max concurrent executing runs per repository (0 = unlimited)")
+	concCmd.Flags().IntVar(&maxGlobal, "global", 0, "Max concurrent runs globally (0 = unlimited, default 2 or 3 based on host memory)")
+	concCmd.Flags().IntVar(&maxPerWorkspace, "per-workspace", 0, "Max concurrent runs per repository (0 = unlimited, default 1 or 2 based on host memory)")
+	concCmd.Flags().BoolVar(&memoryGuard, "memory-guard", true, "Pause admission of additional runs under high memory pressure")
+	concCmd.Flags().IntVar(&minFreePct, "min-free-pct", scheduler.DefaultMinAvailableMemoryPct, "Minimum available host memory percentage (0 = disable the percentage check)")
 
 	printPolicy := func(cmd *cobra.Command, policy scheduler.WorkspacePolicy) error {
 		return app.printResult(cmd, policy, func() string {
@@ -86,6 +104,57 @@ func newConfigCmd(app *App) *cobra.Command {
 	setCmd.Flags().StringVar(&isolationMode, "isolation-mode", "", "worktree, direct, or readonly")
 	setCmd.Flags().StringVar(&deliveryMode, "delivery-mode", "", "merge_and_push, branch_release, local_only, or report_only")
 
-	cfgCmd.AddCommand(concCmd, getCmd, setCmd)
+	cfgCmd.AddCommand(concCmd, newExecutionConfigCmd(app), getCmd, setCmd)
 	return cfgCmd
+}
+
+func newExecutionConfigCmd(app *App) *cobra.Command {
+	var nodeMaxOldSpaceMB int
+	var disableMCP, childEnv []string
+	execution := &cobra.Command{
+		Use:   "execution",
+		Short: "Inspect or update runner subprocess defaults",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			var update scheduler.ExecutionConfigUpdate
+			if cmd.Flags().Changed("node-max-old-space-mb") {
+				update.NodeMaxOldSpaceMB = &nodeMaxOldSpaceMB
+			}
+			if cmd.Flags().Changed("disable-mcp") {
+				update.CodexDisableMcpServers = &disableMCP
+			}
+			if cmd.Flags().Changed("child-env") {
+				defaults := make(map[string]string, len(childEnv))
+				if len(childEnv) != 1 || childEnv[0] != "" {
+					for _, entry := range childEnv {
+						key, value, ok := strings.Cut(entry, "=")
+						if !ok || key == "" {
+							return fmt.Errorf("--child-env requires KEY=VALUE or an empty flag to clear all defaults")
+						}
+						defaults[key] = value
+					}
+				}
+				update.ChildEnv = &defaults
+			}
+
+			var cfg scheduler.ExecutionConfig
+			var err error
+			if update == (scheduler.ExecutionConfigUpdate{}) {
+				cfg, err = scheduler.LoadExecutionConfig()
+			} else {
+				cfg, err = scheduler.UpdateExecutionConfig(update)
+			}
+			if err != nil {
+				return err
+			}
+			return app.printResult(cmd, cfg, func() string {
+				return fmt.Sprintf("nodeMaxOldSpaceMB=%d\ncodexDisableMcpServers=%q\nchildEnv=%q",
+					cfg.NodeMaxOldSpaceMB, cfg.CodexDisableMcpServers, cfg.ChildEnv)
+			})
+		},
+	}
+	execution.Flags().IntVar(&nodeMaxOldSpaceMB, "node-max-old-space-mb", 0, "Default Node.js old-space limit in MB (0 clears the limit)")
+	execution.Flags().StringSliceVar(&disableMCP, "disable-mcp", nil, "Replace configured Codex MCP servers to disable (repeatable or comma-separated, empty clears)")
+	execution.Flags().StringArrayVar(&childEnv, "child-env", nil, "Replace child environment defaults (repeatable KEY=VALUE, empty clears)")
+	return execution
 }

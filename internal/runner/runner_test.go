@@ -10,7 +10,96 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/JacobZyy/jtao/internal/configfile"
 )
+
+func TestExecutionEnvNodeOldSpaceLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		options  string
+		override string
+		want     string
+	}{
+		{name: "configured limit", want: "--max-old-space-size=1024"},
+		{name: "append", options: "--trace-warnings  ", want: "--trace-warnings   --max-old-space-size=1024"},
+		{name: "environment priority", override: " 768 ", want: "--max-old-space-size=768"},
+		{name: "environment disables limit", options: "--no-warnings", override: "0", want: "--no-warnings"},
+		{name: "invalid environment falls back", override: "invalid", want: "--max-old-space-size=1024"},
+		{
+			name:     "existing equals form wins",
+			options:  "--max-old-space-size=2048 --no-warnings",
+			override: "768",
+			want:     "--max-old-space-size=2048 --no-warnings",
+		},
+		{name: "existing separate value", options: "--max-old-space-size 2048", want: "--max-old-space-size 2048"},
+		{name: "existing quoted option", options: `"--max_old_space_size=2048"`, want: `"--max_old_space_size=2048"`},
+		{
+			name:    "flag name inside a quoted value",
+			options: `--require "dir \"a\" --max-old-space-size=2048.cjs"`,
+			want:    `--require "dir \"a\" --max-old-space-size=2048.cjs" --max-old-space-size=1024`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := []string{"PATH=/usr/bin:/bin", "NODE_OPTIONS=" + tc.options, "JTAO_NODE_MAX_OLD_SPACE_MB=" + tc.override}
+			env := buildExecutionEnv(base, configfile.ExecutionConfig{NodeMaxOldSpaceMB: 1024})
+			if got := envLookup(env, "NODE_OPTIONS"); got != tc.want {
+				t.Fatalf("NODE_OPTIONS = %q, want %q", got, tc.want)
+			}
+			if envLookup(base, "NODE_OPTIONS") != tc.options {
+				t.Fatal("changed the caller's environment")
+			}
+		})
+	}
+}
+
+func TestExecutionGuardrailsReachAgentAndReceiptProcesses(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	t.Setenv("JTAO_CONFIG_PATH", path)
+	t.Setenv("JTAO_NODE_MAX_OLD_SPACE_MB", "")
+	t.Setenv("JTAO_CODEX_DISABLE_MCPS", "")
+	t.Setenv("NODE_OPTIONS", "--trace-warnings")
+	t.Setenv("JTAO_TEST_EXPLICIT_ENV", "from-process")
+	t.Setenv("JTAO_TEST_EMPTY_ENV", "")
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	config := `{"execution":{"nodeMaxOldSpaceMB":640,"childEnv":{
+		"NODE_OPTIONS":"--no-warnings",
+		"JTAO_TEST_DEFAULT_ENV":"fallback",
+		"JTAO_TEST_EXPLICIT_ENV":"should-not-replace",
+		"JTAO_TEST_EMPTY_ENV":"should-not-replace"
+	}}}`
+	if err := os.WriteFile(path, []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	script := `#!/bin/sh
+printf '%s|%s|%s|%s\n' "$NODE_OPTIONS" "${JTAO_TEST_DEFAULT_ENV-unset}" "${JTAO_TEST_EXPLICIT_ENV-unset}" "${JTAO_TEST_EMPTY_ENV-unset}"
+`
+	const want = "--trace-warnings --max-old-space-size=640|fallback|from-process|"
+	for _, agent := range []AgentRunner{CodexRunner{}, ClaudeRunner{}} {
+		if err := os.WriteFile(filepath.Join(dir, agent.ID()), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		res, err := agent.RunTurn(t.Context(), RunTurnInput{WorkspaceRoot: dir, UserPrompt: "hello"})
+		if err != nil || res.ExitCode != 0 || res.RawOutput != want {
+			t.Fatalf("%s output = %q, exit = %d, err = %v, want %q", agent.ID(), res.RawOutput, res.ExitCode, err, want)
+		}
+	}
+
+	out, err := (ReceiptExecutor{}).RunAndRecord(t.Context(), ReceiptExecInput{
+		WorkspaceRoot: dir,
+		Command:       "sh",
+		Args:          []string{"-c", script},
+		Env:           append(os.Environ(), "JTAO_TEST_EXPLICIT_ENV=from-caller", "JTAO_NODE_MAX_OLD_SPACE_MB=768"),
+	})
+	const wantReceipt = "--trace-warnings --max-old-space-size=768|fallback|from-caller|"
+	if err != nil || out.Record.ExitCode != 0 || strings.TrimSpace(out.Result.Stdout) != wantReceipt {
+		t.Fatalf("receipt output = %q, exit = %d, err = %v, want %q", out.Result.Stdout, out.Record.ExitCode, err, wantReceipt)
+	}
+	if got := os.Getenv("NODE_OPTIONS"); got != "--trace-warnings" {
+		t.Fatalf("runner mutated the process NODE_OPTIONS to %q", got)
+	}
+}
 
 func TestExecProcessGroupTimeoutKillsSubtreeCleanly(t *testing.T) {
 	ctx := context.Background()
@@ -478,6 +567,77 @@ printf '{"outcome":"success","summary":"ok","selfReport":{"progressMade":true}}'
 		if hasDisableFastMode(resExtra.Args) {
 			t.Fatalf("did not expect --disable fast_mode when ExtraArgs=%v: %v", extraArgs, resExtra.Args)
 		}
+	}
+}
+
+func TestCodexRunnerDisablesConfiguredMCPServers(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "jtao.json")
+	if err := os.WriteFile(path, []byte(`{"execution":{"codexDisableMcpServers":["from_config","keep","service.with.dot"]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "codex"), []byte("#!/bin/sh\nprintf '%s\\n' \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	codexConfigPath := filepath.Join(dir, "config.toml")
+	originalConfig := "[mcp_servers.from_config]\ncommand = \"demo\"\n"
+	if err := os.WriteFile(codexConfigPath, []byte(originalConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("JTAO_CONFIG_PATH", path)
+	t.Setenv("JTAO_CODEX_DISABLE_MCPS", " ,  from_env , keep , from_config, from_env,")
+	t.Setenv("CODEX_HOME", dir)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	extra := "--config=mcp_servers.keep.enabled=true"
+	res, err := (CodexRunner{}).RunTurn(t.Context(), RunTurnInput{
+		WorkspaceRoot: dir,
+		UserPrompt:    "hello",
+		ExtraArgs:     []string{extra},
+	})
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("Codex failed: %+v, %v", res, err)
+	}
+	args := strings.Split(res.RawOutput, "\n")
+	want := []string{
+		"-c", `mcp_servers={"service.with.dot"={enabled=false}}`,
+		"-c", "mcp_servers.from_config.enabled=false",
+		"-c", "mcp_servers.from_env.enabled=false",
+		extra, "hello",
+	}
+	if start := slices.Index(args, "-c"); start == -1 || !slices.Equal(args[start:], want) {
+		t.Fatalf("Codex argv = %q, want suffix %q", args, want)
+	}
+	config, err := os.ReadFile(codexConfigPath)
+	if err != nil || string(config) != originalConfig {
+		t.Fatalf("Codex config changed: %q, %v", config, err)
+	}
+}
+
+func TestCodexMCPDisableArgsRespectExplicitConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{name: "short flag", args: []string{"-c", "mcp_servers.demo.enabled=true"}, want: []string{"-c", "mcp_servers.demo-extra.enabled=false"}},
+		{name: "long flag", args: []string{"--config", "mcp_servers.demo.command=custom"}, want: []string{"-c", "mcp_servers.demo-extra.enabled=false"}},
+		{name: "attached short flag", args: []string{"-cmcp_servers.demo.enabled=false"}, want: []string{"-c", "mcp_servers.demo-extra.enabled=false"}},
+		{name: "short with equals", args: []string{`-c=mcp_servers."demo".enabled=true`}, want: []string{"-c", "mcp_servers.demo-extra.enabled=false"}},
+		{name: "long with equals", args: []string{`--config=mcp_servers.'demo'.enabled=true`}, want: []string{"-c", "mcp_servers.demo-extra.enabled=false"}},
+		{name: "shared prefix", args: []string{"-c", "mcp_servers.demo-extra.enabled=true"}, want: []string{"-c", "mcp_servers.demo.enabled=false"}},
+		{name: "whole table", args: []string{"-c", "mcp_servers={}"}},
+		{
+			name: "end of options",
+			args: []string{"--", "-c", "mcp_servers.demo.enabled=true"},
+			want: []string{"-c", "mcp_servers.demo.enabled=false", "-c", "mcp_servers.demo-extra.enabled=false"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := codexMCPDisableArgs([]string{"demo", "demo-extra"}, nil, tc.args)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("MCP flags for %q = %q, want %q", tc.args, got, tc.want)
+			}
+		})
 	}
 }
 

@@ -1,7 +1,6 @@
 package scheduler
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,10 +10,66 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/JacobZyy/jtao/internal/configfile"
 	"github.com/JacobZyy/jtao/internal/workflow"
 )
 
 const workspacePoliciesKey = "workspacePolicies"
+
+// ExecutionConfig defines optional defaults for runner subprocesses.
+type ExecutionConfig = configfile.ExecutionConfig
+
+// ExecutionConfigUpdate replaces only the fields provided by the caller.
+type ExecutionConfigUpdate struct {
+	NodeMaxOldSpaceMB      *int               `json:"nodeMaxOldSpaceMB,omitempty"`
+	ChildEnv               *map[string]string `json:"childEnv,omitempty"`
+	CodexDisableMcpServers *[]string          `json:"codexDisableMcpServers,omitempty"`
+}
+
+// LoadExecutionConfig reads runner defaults from the shared config file.
+func LoadExecutionConfig() (ExecutionConfig, error) {
+	return configfile.LoadExecutionConfig()
+}
+
+// SaveExecutionConfig replaces the configured execution defaults.
+func SaveExecutionConfig(cfg ExecutionConfig) (ExecutionConfig, error) {
+	return UpdateExecutionConfig(ExecutionConfigUpdate{
+		NodeMaxOldSpaceMB:      &cfg.NodeMaxOldSpaceMB,
+		ChildEnv:               &cfg.ChildEnv,
+		CodexDisableMcpServers: &cfg.CodexDisableMcpServers,
+	})
+}
+
+// UpdateExecutionConfig validates and atomically saves selected execution settings.
+func UpdateExecutionConfig(update ExecutionConfigUpdate) (ExecutionConfig, error) {
+	path, err := configfile.ResolvePath()
+	if err != nil {
+		return ExecutionConfig{}, err
+	}
+	lock, err := lockConfigFile(path)
+	if err != nil {
+		return ExecutionConfig{}, err
+	}
+	defer lock.Close()
+
+	document, err := configfile.Read(path)
+	if err != nil {
+		return ExecutionConfig{}, err
+	}
+	section, err := updateConfigFields(document[configfile.ExecutionKey], update)
+	if err != nil {
+		return ExecutionConfig{}, fmt.Errorf("update execution in %s: %w", path, err)
+	}
+	cfg, err := configfile.DecodeExecutionConfig(section)
+	if err != nil {
+		return ExecutionConfig{}, fmt.Errorf("update execution in %s: %w", path, err)
+	}
+	document[configfile.ExecutionKey] = section
+	if err := writeConfigFile(path, document); err != nil {
+		return ExecutionConfig{}, err
+	}
+	return cfg, nil
+}
 
 // WorkspacePolicy stores the default isolation and delivery modes for a workspace.
 type WorkspacePolicy struct {
@@ -115,32 +170,30 @@ type policyConfig struct {
 }
 
 func readPolicyConfig(path string) (policyConfig, error) {
-	data, err := os.ReadFile(path)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return policyConfig{}, fmt.Errorf("read config: %w", err)
-	}
-	document, err := decodeConfigObject(data)
+	document, err := configfile.Read(path)
 	if err != nil {
-		return policyConfig{}, fmt.Errorf("parse config %s: %w", path, err)
+		return policyConfig{}, err
 	}
-	workspaces, err := decodeConfigObject(document[workspacePoliciesKey])
+	workspaces, err := configfile.DecodeObject(document[workspacePoliciesKey])
 	if err != nil {
 		return policyConfig{}, fmt.Errorf("parse %s in %s: %w", workspacePoliciesKey, path, err)
 	}
 	return policyConfig{document: document, workspaces: workspaces}, nil
 }
 
-func decodeConfigObject(data []byte) (map[string]json.RawMessage, error) {
-	var fields map[string]json.RawMessage
-	if len(bytes.TrimSpace(data)) != 0 {
-		if err := json.Unmarshal(data, &fields); err != nil {
-			return nil, err
-		}
+func updateConfigFields(data json.RawMessage, update any) (json.RawMessage, error) {
+	fields, err := configfile.DecodeObject(data)
+	if err != nil {
+		return nil, err
 	}
-	if fields == nil {
-		fields = make(map[string]json.RawMessage)
+	changed, err := json.Marshal(update)
+	if err != nil {
+		return nil, err
 	}
-	return fields, nil
+	if err := json.Unmarshal(changed, &fields); err != nil {
+		return nil, err
+	}
+	return json.Marshal(fields)
 }
 
 func (config policyConfig) resolvePolicy(workspace string, update WorkspacePolicy) (WorkspacePolicy, error) {
@@ -172,7 +225,7 @@ func (policy WorkspacePolicy) normalized() (WorkspacePolicy, error) {
 }
 
 func (config policyConfig) writePolicy(path, workspace string, policy WorkspacePolicy) error {
-	fields, err := decodeConfigObject(config.workspaces[workspace])
+	fields, err := configfile.DecodeObject(config.workspaces[workspace])
 	if err != nil {
 		return err
 	}
@@ -186,7 +239,11 @@ func (config policyConfig) writePolicy(path, workspace string, policy WorkspaceP
 	if err != nil {
 		return err
 	}
-	data, err := json.MarshalIndent(config.document, "", "  ")
+	return writeConfigFile(path, config.document)
+}
+
+func writeConfigFile(path string, document map[string]json.RawMessage) error {
+	data, err := json.MarshalIndent(document, "", "  ")
 	if err != nil {
 		return err
 	}

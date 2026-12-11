@@ -147,9 +147,19 @@ export interface WorkItemProgress {
   edges?: WorkItemEdge[]
 }
 
+export interface HostMemory {
+  totalMB: number
+  availablePct: number
+  pressureLevel: 'normal' | 'warn' | 'critical' | ''
+  supported: boolean
+}
+
 export interface ConcurrencyStatus {
   maxConcurrentRuns: number
   maxConcurrentPerWorkspace: number
+  memoryGuardEnabled?: boolean
+  minAvailableMemoryPct?: number
+  hostMemory?: HostMemory
   activeRuns: number
   queuedRuns: number
   activeByWorkspace?: Record<string, number>

@@ -101,11 +101,8 @@ type ScanResponse struct {
 	Workspaces []string `json:"workspaces"`
 }
 
-// ConcurrencyConfigRequest updates global and per-workspace execution concurrency limits.
-type ConcurrencyConfigRequest struct {
-	MaxConcurrentRuns         *int `json:"maxConcurrentRuns,omitempty"`
-	MaxConcurrentPerWorkspace *int `json:"maxConcurrentPerWorkspace,omitempty"`
-}
+// ConcurrencyConfigRequest updates execution limits or memory guard settings.
+type ConcurrencyConfigRequest = scheduler.ConcurrencyConfigUpdate
 
 // Server serves the embedded WorkItem progress overview UI, SSE stream, and local control APIs.
 type Server struct {
@@ -559,14 +556,7 @@ func (s *Server) handleConcurrencyConfig(w http.ResponseWriter, r *http.Request)
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		cfg := scheduler.LoadConcurrencyConfig()
-		if req.MaxConcurrentRuns != nil {
-			cfg.MaxConcurrentRuns = *req.MaxConcurrentRuns
-		}
-		if req.MaxConcurrentPerWorkspace != nil {
-			cfg.MaxConcurrentPerWorkspace = *req.MaxConcurrentPerWorkspace
-		}
-		if _, err := scheduler.SaveConcurrencyConfig(cfg); err != nil {
+		if err := scheduler.UpdateConcurrencyConfig(req); err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}

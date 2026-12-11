@@ -223,8 +223,10 @@ export function scanWorkspaces(rootDir: string): Promise<ScanResponse> {
 }
 
 export function updateConcurrencyConfig(input: {
-  maxConcurrentRuns: number
-  maxConcurrentPerWorkspace: number
+  maxConcurrentRuns?: number
+  maxConcurrentPerWorkspace?: number
+  memoryGuardEnabled?: boolean
+  minAvailableMemoryPct?: number
 }): Promise<ConcurrencyStatus> {
   return requestJson<ConcurrencyStatus>('/api/config/concurrency', {
     method: 'POST',

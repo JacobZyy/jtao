@@ -5,7 +5,10 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
+	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -122,6 +125,185 @@ func TestExecProcessGroupEscalatesStubbornOrphanIgnoringSigterm(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 3*time.Second {
 		t.Fatalf("expected escalation well before 30s sleep, took %v", elapsed)
+	}
+}
+
+func TestExecProcessGroupCleansDetachedDescendants(t *testing.T) {
+	if !processTreeSupported {
+		t.Skip("process tree inspection requires darwin or linux")
+	}
+	for _, mode := range []string{"exit", "timeout", "cancel", "shared-group"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ready := filepath.Join(t.TempDir(), "ready")
+			group := "0"
+			var peer *exec.Cmd
+			if mode == "shared-group" {
+				peer = exec.Command("sleep", "30")
+				peer.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+				if err := peer.Start(); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					_ = peer.Process.Kill()
+					_ = peer.Wait()
+				})
+				group = strconv.Itoa(peer.Process.Pid)
+			}
+
+			cmd := processTreeFixture(mode, ready, group)
+			timeout := 10 * time.Second
+			if mode == "timeout" {
+				timeout = 2 * time.Second
+			}
+			done := make(chan ProcessResult, 1)
+			go func() {
+				done <- ExecProcessGroup(ctx, cmd.Path, cmd.Args[1:], filepath.Dir(ready), cmd.Env, timeout)
+			}()
+
+			pids, err := readFixturePIDs(ready)
+			if err == nil {
+				for _, pid := range pids {
+					identity, alive, err := ProcessIdentity(pid)
+					if err == nil && alive && identity != "" {
+						t.Cleanup(func() {
+							current, alive, err := ProcessIdentity(pid)
+							if err == nil && alive && current == identity {
+								_ = syscall.Kill(pid, syscall.SIGKILL)
+							}
+						})
+					}
+				}
+			}
+			if mode == "cancel" || mode == "shared-group" || err != nil {
+				cancel()
+			}
+			result := <-done
+			if err != nil {
+				t.Fatalf("fixture did not start: %v, result: %+v", err, result)
+			}
+			for _, pid := range pids {
+				_, alive, err := ProcessIdentity(pid)
+				if err != nil || alive {
+					t.Errorf("descendant %d still alive or unknown: alive=%t err=%v", pid, alive, err)
+				}
+			}
+			if result.TimedOut != (mode == "timeout") || result.Aborted != (mode == "cancel" || mode == "shared-group") {
+				t.Errorf("unexpected termination path: %+v", result)
+			}
+			if mode == "exit" && (result.Err != nil || result.ExitCode != 0 || result.Stdout != "root exited\n") {
+				t.Errorf("expected a clean root exit and captured output: %+v", result)
+			}
+			if !result.KillEscalated || result.TreeAlive {
+				t.Errorf("expected SIGKILL to clear the tree: %+v", result)
+			}
+			if peer != nil && !IsProcessOwnerAlive(peer.Process.Pid, "") {
+				t.Errorf("unrelated process in a shared group was terminated: %d", peer.Process.Pid)
+			}
+		})
+	}
+}
+
+func TestExecProcessGroupAssignsDistinctTokens(t *testing.T) {
+	const supplied = processTokenPrefix + "caller"
+	env := []string{supplied}
+	seen := map[string]bool{"": true, "caller": true}
+	for range 2 {
+		result := ExecProcessGroup(t.Context(), "sh", []string{"-c", `printf '%s' "$JTAO_PROC_TOKEN"`}, t.TempDir(), env, time.Second)
+		if result.Err != nil || seen[result.Stdout] {
+			t.Fatalf("expected a fresh process token: %+v", result)
+		}
+		seen[result.Stdout] = true
+	}
+	if env[0] != supplied {
+		t.Fatalf("caller environment changed: %q", env)
+	}
+}
+
+func processTreeFixture(role, ready, group string) *exec.Cmd {
+	cmd := exec.Command(os.Args[0], "-test.run=^TestProcessTreeFixture$", "--", role, ready, group)
+	cmd.Env = append(os.Environ(), "GORACE=atexit_sleep_ms=0")
+	return cmd
+}
+
+func readFixturePIDs(ready string) ([2]int, error) {
+	var pids [2]int
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		raw, err := os.ReadFile(ready)
+		if err == nil {
+			_, err := fmt.Sscan(string(raw), &pids[0], &pids[1])
+			return pids, err
+		}
+		if !os.IsNotExist(err) || time.Now().After(deadline) {
+			return pids, err
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestProcessTreeFixture is executed as a subprocess so setsid does not affect
+// the test runner or depend on a platform-specific setsid command.
+func TestProcessTreeFixture(t *testing.T) {
+	args := os.Args[1:]
+	if len(args) != 5 || args[1] != "--" {
+		return
+	}
+	role, ready, group := args[2], args[3], args[4]
+	if role == "leaf" {
+		signal.Ignore(syscall.SIGTERM)
+		raw := fmt.Appendf(nil, "%d %d\n", os.Getppid(), os.Getpid())
+		if err := os.WriteFile(ready+".tmp", raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(ready+".tmp", ready); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(15 * time.Second)
+		return
+	}
+
+	var child *exec.Cmd
+	switch role {
+	case "exit":
+		child = processTreeFixture("orphan-session", ready, group)
+		child.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	case "timeout", "cancel":
+		child = processTreeFixture("session", ready, group)
+		child.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		// Exercise ancestry-based cleanup with the run token removed.
+		child.Env = []string{"GORACE=atexit_sleep_ms=0"}
+	case "shared-group", "session", "orphan-session":
+		pgid, err := strconv.Atoi(group)
+		if err != nil {
+			t.Fatal(err)
+		}
+		child = processTreeFixture("leaf", ready, group)
+		child.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pgid: pgid}
+	default:
+		t.Fatalf("unknown fixture role %q", role)
+	}
+	if role != "timeout" {
+		child.Stdout, child.Stderr = os.Stdout, os.Stderr
+	}
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if role == "orphan-session" {
+		// The leaf is reparented before the root exits and keeps its stdout open.
+		if _, err := readFixturePIDs(ready); err != nil {
+			t.Fatal(err)
+		}
+		_ = child.Process.Release()
+		os.Exit(0)
+	}
+	if err := child.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if role == "exit" {
+		fmt.Println("root exited")
+		os.Exit(0)
 	}
 }
 

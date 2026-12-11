@@ -1326,7 +1326,7 @@ func TestServerConcurrencyConfigAPI(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	// GET returns default 3 / 2 limits.
+	// GET returns host-specific slot defaults and the default memory guard.
 	getRes, err := http.Get(ts.URL + "/api/config/concurrency")
 	if err != nil {
 		t.Fatal(err)
@@ -1339,8 +1339,10 @@ func TestServerConcurrencyConfigAPI(t *testing.T) {
 	if err := json.NewDecoder(getRes.Body).Decode(&initial); err != nil {
 		t.Fatal(err)
 	}
-	if initial.MaxConcurrentRuns != 3 || initial.MaxConcurrentPerWorkspace != 2 {
-		t.Fatalf("expected default 3/2, got %+v", initial)
+	defaults := scheduler.DefaultConcurrencyConfig()
+	if initial.MaxConcurrentRuns != defaults.MaxConcurrentRuns || initial.MaxConcurrentPerWorkspace != defaults.MaxConcurrentPerWorkspace ||
+		!initial.MemoryGuardEnabled || initial.MinAvailableMemoryPct != 25 || initial.MemoryGuardTriggered {
+		t.Fatalf("expected default concurrency settings, got %+v", initial)
 	}
 
 	// POST updates limits and persists to config.json.
@@ -1359,6 +1361,24 @@ func TestServerConcurrencyConfigAPI(t *testing.T) {
 	if updated.MaxConcurrentRuns != 5 || updated.MaxConcurrentPerWorkspace != 1 {
 		t.Fatalf("expected updated 5/1, got %+v", updated)
 	}
+	if !updated.MemoryGuardEnabled || updated.MinAvailableMemoryPct != 25 {
+		t.Fatalf("expected slot update to preserve the default memory guard, got %+v", updated)
+	}
+
+	guardRes, err := http.Post(ts.URL+"/api/config/concurrency", "application/json", strings.NewReader(`{"memoryGuardEnabled":false,"minAvailableMemoryPct":0}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guardRes.Body.Close()
+	if guardRes.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on memory guard update, got %d", guardRes.StatusCode)
+	}
+	if err := json.NewDecoder(guardRes.Body).Decode(&updated); err != nil {
+		t.Fatal(err)
+	}
+	if updated.MemoryGuardEnabled || updated.MinAvailableMemoryPct != 0 || updated.MaxConcurrentRuns != 5 || updated.MaxConcurrentPerWorkspace != 1 {
+		t.Fatalf("expected memory guard change to preserve 5/1 slots, got %+v", updated)
+	}
 
 	// Overview snapshot carries the updated concurrency config.
 	ovRes, err := http.Get(ts.URL + "/api/overview")
@@ -1370,17 +1390,19 @@ func TestServerConcurrencyConfigAPI(t *testing.T) {
 	if err := json.NewDecoder(ovRes.Body).Decode(&snap); err != nil {
 		t.Fatal(err)
 	}
-	if snap.Concurrency == nil || snap.Concurrency.MaxConcurrentRuns != 5 || snap.Concurrency.MaxConcurrentPerWorkspace != 1 {
-		t.Fatalf("expected overview concurrency 5/1, got %+v", snap.Concurrency)
+	if snap.Concurrency == nil || snap.Concurrency.MaxConcurrentRuns != 5 || snap.Concurrency.MaxConcurrentPerWorkspace != 1 ||
+		snap.Concurrency.MemoryGuardEnabled || snap.Concurrency.MinAvailableMemoryPct != 0 {
+		t.Fatalf("expected overview concurrency 5/1 with the guard disabled, got %+v", snap.Concurrency)
 	}
 
-	// Negative limits are rejected with 400.
-	badRes, err := http.Post(ts.URL+"/api/config/concurrency", "application/json", strings.NewReader(`{"maxConcurrentRuns":-2}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	badRes.Body.Close()
-	if badRes.StatusCode != http.StatusBadRequest {
-		t.Fatalf("expected 400 on negative concurrency limit, got %d", badRes.StatusCode)
+	for _, body := range []string{`{"maxConcurrentRuns":-2}`, `{"minAvailableMemoryPct":101}`} {
+		badRes, err := http.Post(ts.URL+"/api/config/concurrency", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		badRes.Body.Close()
+		if badRes.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %s, got %d", body, badRes.StatusCode)
+		}
 	}
 }
