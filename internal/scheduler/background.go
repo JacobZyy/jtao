@@ -28,6 +28,7 @@ type BackgroundSoloInput struct {
 	UseWorktree        bool
 	DisableWorktree    bool
 	IgnoreDependencies bool
+	IgnoreConcurrency  bool
 	BaseRef            string
 	MaxIterations      int
 	TimeoutSec     int
@@ -46,8 +47,9 @@ type BackgroundTeamInput struct {
 	WorkspaceRoot string
 	WorkItemID    string
 	Provider      string
-	Concurrency   int
-	UseWorktree   bool
+	Concurrency       int
+	IgnoreConcurrency bool
+	UseWorktree       bool
 	BaseRef       string
 	Snapshot      bool
 	TimeoutSec    int
@@ -65,6 +67,7 @@ type BackgroundResumeInput struct {
 	Concurrency        int
 	UseWorktree        bool
 	IgnoreDependencies bool
+	IgnoreConcurrency  bool
 	Force              bool
 	BinaryPath         string
 }
@@ -123,6 +126,9 @@ func StartBackgroundSolo(ctx context.Context, wf *workflow.SQLiteService, in Bac
 	}
 	if in.IgnoreDependencies {
 		args = append(args, "--ignore-dependencies")
+	}
+	if in.IgnoreConcurrency {
+		args = append(args, "--ignore-concurrency")
 	}
 	if strings.TrimSpace(in.BaseRef) != "" {
 		args = append(args, "--base-ref", strings.TrimSpace(in.BaseRef))
@@ -197,6 +203,9 @@ func StartBackgroundTeam(ctx context.Context, wf *workflow.SQLiteService, in Bac
 	if in.Concurrency > 0 {
 		args = append(args, "--concurrency", strconv.Itoa(in.Concurrency))
 	}
+	if in.IgnoreConcurrency {
+		args = append(args, "--ignore-concurrency")
+	}
 	if in.UseWorktree {
 		args = append(args, "--worktree")
 		if strings.TrimSpace(in.BaseRef) != "" {
@@ -231,8 +240,12 @@ func ResumeBackgroundRun(ctx context.Context, wf *workflow.SQLiteService, in Bac
 	} else if wi != nil && wi.Status == workflow.WorkCancelled {
 		return BackgroundStartResult{}, fmt.Errorf("work item %s is cancelled and cannot be resumed", prior.WorkItemID)
 	}
-	if in.IgnoreDependencies && prior.Status == "waiting" {
-		_, _ = RequestStop(ctx, wf, ws, prior.ID, "", "ignore-dependencies-override", true)
+	if (in.IgnoreDependencies || in.IgnoreConcurrency) && prior.Status == "waiting" {
+		reason := "ignore-dependencies-override"
+		if in.IgnoreConcurrency && !in.IgnoreDependencies {
+			reason = "ignore-concurrency-override"
+		}
+		_, _ = RequestStop(ctx, wf, ws, prior.ID, "", reason, true)
 		// Wait briefly for the stopped waiting process to release its lease.
 		deadline := time.Now().Add(2 * time.Second)
 		for time.Now().Before(deadline) {
@@ -291,6 +304,9 @@ func ResumeBackgroundRun(ctx context.Context, wf *workflow.SQLiteService, in Bac
 		if in.Force {
 			args = append(args, "--force")
 		}
+		if in.IgnoreConcurrency {
+			args = append(args, "--ignore-concurrency")
+		}
 		return spawnDetachedRun(ctx, wf, ws, in.BinaryPath, nextRunID, prior.WorkItemID, "team", provider, args, false)
 	}
 
@@ -309,6 +325,9 @@ func ResumeBackgroundRun(ctx context.Context, wf *workflow.SQLiteService, in Bac
 	}
 	if in.IgnoreDependencies {
 		args = append(args, "--ignore-dependencies")
+	}
+	if in.IgnoreConcurrency {
+		args = append(args, "--ignore-concurrency")
 	}
 	return spawnDetachedRun(ctx, wf, ws, in.BinaryPath, prior.ID, prior.WorkItemID, "solo", provider, args, true)
 }

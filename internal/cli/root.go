@@ -68,6 +68,7 @@ func NewRootCmd() *cobra.Command {
 		newSoloCmd(app),
 		newTeamCmd(app),
 		newUICmd(app),
+		newConfigCmd(app),
 		newMCPCmd(app),
 		newHookCmd(app),
 		newInitCmd(app),

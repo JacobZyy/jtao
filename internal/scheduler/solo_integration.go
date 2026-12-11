@@ -11,7 +11,10 @@ import (
 	"github.com/JacobZyy/jtao/internal/workflow"
 )
 
-const integrationIterationBudget = 2
+const (
+	integrationIterationBudget = 2
+	maxHostRebaseRounds        = 5
+)
 
 type soloVerification struct {
 	executor runner.ReceiptExecutor
@@ -38,71 +41,156 @@ type soloIntegrationResult struct {
 
 // fastForwardSoloIntegration seals the exact SHA that passed the gates before
 // touching the primary worktree. A retry can reuse verification only for that SHA.
+// When the primary branch or its remote upstream moved ahead without conflicts,
+// it linearly rebases the worktree on the host and re-verifies in zero AI turns.
 func (s *SoloService) fastForwardSoloIntegration(
 	ctx context.Context, db *sql.DB, run *RunRecord, verify soloVerification,
-	node workflow.TaskNode, state runner.WorktreeCommitState, agentRefs []string,
+	node workflow.TaskNode, state runner.WorktreeCommitState, upstream runner.PrimaryUpstreamState, agentRefs []string,
 ) soloIntegrationResult {
 	wt := run.Worktree
-	receiptIDs := wt.IntegrationReceiptIDs
-	if wt.IntegrationVerifiedHead != state.SourceHead {
-		var err error
-		receiptIDs, err = s.verifySoloIntegration(ctx, verify, node, state.Rebased)
-		if err != nil {
-			return soloIntegrationResult{status: "rejected", reason: err.Error(), receiptIDs: receiptIDs}
+	for round := 0; round < maxHostRebaseRounds; round++ {
+		if runner.WorktreeNeedsRebase(wt.Path, state, upstream) {
+			rebaseRes := runner.RebaseWorktreeOntoTarget(wt.Path, state, upstream)
+			switch rebaseRes.Status {
+			case "rebased":
+				refreshed, err := runner.InspectWorktreeForIntegrationWithUpstream(*wt, upstream)
+				if err != nil {
+					return soloIntegrationResult{status: "rejected", reason: err.Error(), primaryHead: state.PrimaryHead, receiptIDs: wt.IntegrationReceiptIDs}
+				}
+				if refreshed.Status == "noop" {
+					return soloIntegrationResult{
+						status:      "skipped",
+						reason:      fmt.Sprintf("task changes already present in %s", rebaseRes.TargetRef),
+						primaryHead: state.PrimaryHead,
+						receiptIDs:  wt.IntegrationReceiptIDs,
+					}
+				}
+				if refreshed.Status != "ready" {
+					return soloIntegrationResult{status: "rejected", reason: refreshed.Reason, primaryHead: state.PrimaryHead, receiptIDs: wt.IntegrationReceiptIDs}
+				}
+				state = refreshed
+				state.Rebased = true
+			case "conflict":
+				return soloIntegrationResult{
+					status:      "rebase-conflict",
+					reason:      formatRebaseConflictFeedback(rebaseRes, state, upstream),
+					primaryHead: state.PrimaryHead,
+					receiptIDs:  wt.IntegrationReceiptIDs,
+				}
+			case "failed":
+				return soloIntegrationResult{
+					status:      "rejected",
+					reason:      rebaseRes.Detail,
+					primaryHead: state.PrimaryHead,
+					receiptIDs:  wt.IntegrationReceiptIDs,
+				}
+			}
 		}
-	}
-	for _, ref := range sanitizeEvidenceRefsForSubmit(agentRefs, receiptIDs).Refs {
-		if err := workflow.ValidateEvidenceRef(ref); err != nil {
-			return soloIntegrationResult{status: "rejected", reason: err.Error(), receiptIDs: receiptIDs}
-		}
-	}
-	if len(receiptIDs) > 0 && wt.IntegrationVerifiedHead != state.SourceHead {
-		checked, err := runner.InspectWorktreeForIntegration(*wt)
-		if err != nil {
-			return soloIntegrationResult{status: "rejected", reason: err.Error(), receiptIDs: receiptIDs}
-		}
-		if checked.SourceHead != state.SourceHead {
-			return soloIntegrationResult{status: "rejected", reason: "source HEAD changed during integration verification", receiptIDs: receiptIDs}
-		}
-		if checked.Status != "ready" && checked.Status != "noop" {
-			return soloIntegrationResult{status: "rejected", reason: checked.Reason, receiptIDs: receiptIDs}
-		}
-	}
-	wt.IntegrationVerifiedHead = state.SourceHead
-	wt.IntegrationReceiptIDs = receiptIDs
-	if err := updateRun(ctx, db, *run); err != nil {
-		return soloIntegrationResult{status: "rejected", reason: fmt.Sprintf("persist integration verification: %v", err), receiptIDs: receiptIDs}
-	}
 
-	result, err := runner.FastForwardPrimaryFromWorktree(ctx, wt.Path, state.SourceHead, run.WorkItemID)
-	wt.IntegratedCommit = state.SourceHead
-	wt.IntegratedMessage = result.CommitMessage
-	wt.IntegratedBranch = result.PrimaryBranch
-	wt.IntegrationError = result.Reason
+		receiptIDs := wt.IntegrationReceiptIDs
+		if wt.IntegrationVerifiedHead != state.SourceHead {
+			var err error
+			receiptIDs, err = s.verifySoloIntegration(ctx, verify, node, state.Rebased)
+			if err != nil {
+				return soloIntegrationResult{status: "rejected", reason: err.Error(), primaryHead: state.PrimaryHead, receiptIDs: receiptIDs}
+			}
+		}
+		for _, ref := range sanitizeEvidenceRefsForSubmit(agentRefs, receiptIDs).Refs {
+			if err := workflow.ValidateEvidenceRef(ref); err != nil {
+				return soloIntegrationResult{status: "rejected", reason: err.Error(), primaryHead: state.PrimaryHead, receiptIDs: receiptIDs}
+			}
+		}
+		if len(receiptIDs) > 0 && wt.IntegrationVerifiedHead != state.SourceHead {
+			checked, err := runner.InspectWorktreeForIntegrationWithUpstream(*wt, upstream)
+			if err != nil {
+				return soloIntegrationResult{status: "rejected", reason: err.Error(), primaryHead: state.PrimaryHead, receiptIDs: receiptIDs}
+			}
+			if checked.SourceHead != state.SourceHead {
+				return soloIntegrationResult{status: "rejected", reason: "source HEAD changed during integration verification", primaryHead: state.PrimaryHead, receiptIDs: receiptIDs}
+			}
+			if checked.Status != "ready" && checked.Status != "noop" {
+				return soloIntegrationResult{status: "rejected", reason: checked.Reason, primaryHead: state.PrimaryHead, receiptIDs: receiptIDs}
+			}
+		}
+		wt.IntegrationVerifiedHead = state.SourceHead
+		wt.IntegrationReceiptIDs = receiptIDs
+		if err := updateRun(ctx, db, *run); err != nil {
+			return soloIntegrationResult{status: "rejected", reason: fmt.Sprintf("persist integration verification: %v", err), primaryHead: state.PrimaryHead, receiptIDs: receiptIDs}
+		}
 
-	out := soloIntegrationResult{status: string(workflow.WorkMergePending), reason: result.Reason, primaryHead: result.PrimaryHeadBefore, receiptIDs: receiptIDs}
-	if err != nil {
-		out.reason = fmt.Sprintf("primary worktree fast-forward blocked: %v", err)
-		wt.IntegrationError = out.reason
-		return out
-	}
-	switch result.Status {
-	case "stale-base":
-		out.status = result.Status
-		out.reason = fmt.Sprintf("%s. Rebase onto primary HEAD %s", result.Reason, result.PrimaryHeadBefore)
-		wt.IntegrationError = out.reason
-	case "integrated", "noop":
-		wt.Integrated = true
-		wt.IntegrationError = ""
-		if err := updateRun(context.WithoutCancel(ctx), db, *run); err != nil {
-			out.reason = fmt.Sprintf("persist fast-forward result: %v", err)
-			wt.Integrated = false
+		expectedPrimary := ""
+		upstreamHead := ""
+		if upstream.BehindCount > 0 && upstream.Diverged && upstream.UpstreamHead != "" {
+			expectedPrimary = state.PrimaryHead
+			upstreamHead = upstream.UpstreamHead
+		}
+		result, err := runner.AdvancePrimaryFromWorktree(ctx, wt.Path, state.SourceHead, run.WorkItemID, expectedPrimary, upstreamHead)
+		wt.IntegratedCommit = state.SourceHead
+		wt.IntegratedMessage = result.CommitMessage
+		wt.IntegratedBranch = result.PrimaryBranch
+		wt.IntegrationError = result.Reason
+
+		out := soloIntegrationResult{status: string(workflow.WorkMergePending), reason: result.Reason, primaryHead: result.PrimaryHeadBefore, receiptIDs: receiptIDs}
+		if err != nil {
+			out.reason = fmt.Sprintf("primary worktree fast-forward blocked: %v", err)
 			wt.IntegrationError = out.reason
 			return out
 		}
-		out.status = "pass"
+		switch result.Status {
+		case "stale-base":
+			if round+1 < maxHostRebaseRounds {
+				upstream = runner.FetchPrimaryUpstream(ctx, verify.input.WorkspaceRoot)
+				refreshed, inspectErr := runner.InspectWorktreeForIntegrationWithUpstream(*wt, upstream)
+				if inspectErr == nil && refreshed.Status == "ready" {
+					state = refreshed
+					continue
+				}
+			}
+			out.status = result.Status
+			out.reason = fmt.Sprintf("%s. Rebase onto primary HEAD %s", result.Reason, result.PrimaryHeadBefore)
+			wt.IntegrationError = out.reason
+			return out
+		case "integrated", "noop":
+			wt.Integrated = true
+			wt.IntegrationError = ""
+			if err := updateRun(context.WithoutCancel(ctx), db, *run); err != nil {
+				out.reason = fmt.Sprintf("persist fast-forward result: %v", err)
+				wt.Integrated = false
+				wt.IntegrationError = out.reason
+				return out
+			}
+			out.status = "pass"
+			return out
+		default:
+			return out
+		}
 	}
-	return out
+	return soloIntegrationResult{
+		status:      string(workflow.WorkMergePending),
+		reason:      fmt.Sprintf("primary HEAD kept advancing across %d host rebase rounds", maxHostRebaseRounds),
+		primaryHead: state.PrimaryHead,
+		receiptIDs:  wt.IntegrationReceiptIDs,
+	}
+}
+
+func formatRebaseConflictFeedback(rebaseRes runner.WorktreeRebaseResult, state runner.WorktreeCommitState, upstream runner.PrimaryUpstreamState) string {
+	var b strings.Builder
+	if upstream.BehindCount > 0 && upstream.UpstreamHead != "" {
+		fmt.Fprintf(&b, "Host auto-rebase hit a conflict. Rebase onto upstream %s (%s)", upstream.UpstreamRef, upstream.UpstreamHead)
+		if upstream.Diverged && state.PrimaryHead != "" {
+			fmt.Fprintf(&b, " (preserving unpushed primary HEAD %s)", state.PrimaryHead)
+		}
+		b.WriteByte('.')
+	} else {
+		fmt.Fprintf(&b, "Host auto-rebase hit a conflict. Rebase onto primary HEAD %s.", state.PrimaryHead)
+	}
+	for _, f := range rebaseRes.ConflictFiles {
+		fmt.Fprintf(&b, "\nMerge conflict in %s", f)
+	}
+	if detail := strings.TrimSpace(rebaseRes.Detail); detail != "" {
+		fmt.Fprintf(&b, "\n%s", detail)
+	}
+	return b.String()
 }
 
 func (s *SoloService) verifySoloIntegration(ctx context.Context, verify soloVerification, gate workflow.TaskNode, rebased bool) ([]string, error) {
@@ -170,9 +258,28 @@ func soloIntegrationPrompt(node workflow.TaskNode, state runner.WorktreeCommitSt
 Work only in this isolated worktree. Review the changes from the completed business nodes, and stage their files while excluding .jtao/ (including any .jtao/ files already staged).
 Run native git commit directly with the project hooks enabled. Never use --no-verify or disable hooks. Start with git commit without pre-reading hook or commit configuration or guessing rules. If Git or a hook rejects the commit, use its actual error to fix the issue and retry within this turn. If earlier work already left a clean commit, use it without creating an empty commit.
 Check the primary branch's latest HEAD using read-only Git commands. If its HEAD has advanced, rebase only the task commits onto it from this worktree. Preserve both sides when resolving conflicts, finish the rebase, and rerun the affected verification commands. Leave a clean, linear commit history. Never run git push or git merge, and never modify the primary worktree. The host verifies and fast-forwards it after your success.
+
+Autonomously resolve ALL technical integration issues within this worktree:
+- Git/commitlint/lint/format hook rejections: fix the commit message or code/formatting issue and retry.
+- Branch divergence (local primary or remote upstream ahead): rebase linearly onto the target HEAD, preserving any unpushed primary commits.
+- Non-conflicting or mechanical merge conflicts: unrelated files, adjacent lines, imports/exports, routes/registries, lockfiles, formatting, test additions, or upstream signature/type changes — inspect both sides (` + "`git log`" + `/` + "`git show`" + `), preserve both sides' behavior, run ` + "`git rebase --continue`" + `, and re-run verification commands.
+
+ONLY stop with outcome "blocked" and ` + "`selfReport.blockerKind: \"needs-input\"`" + ` when you encounter a genuine, mutually exclusive business-logic contradiction where both sides intentionally alter the exact same business rule in incompatible ways (for example, side A changed a condition to ` + "`A == B`" + ` while side B changed the exact same condition to ` + "`A != B`" + `) and preserving both is impossible. Before returning "needs-input", run ` + "`git rebase --abort`" + ` so the worktree stays clean, and put both sides' conflicting business rules, commit SHAs, and file paths in ` + "`selfReport.blockedReason`" + `.
+
 Return outcome "success" once the worktree is ready for the host.
 `)
 	fmt.Fprintf(&b, "\nSource HEAD: %s\nTask base: %s\nPrimary HEAD at host inspection: %s\n", state.SourceHead, state.Base, state.PrimaryHead)
+	if state.UpstreamBehind > 0 && state.UpstreamHead != "" {
+		fmt.Fprintf(&b, "Remote upstream ref: %s (%s, %d commit(s) ahead of primary HEAD; diverged=%v)\n",
+			state.UpstreamRef, state.UpstreamHead, state.UpstreamBehind, state.UpstreamDiverged)
+		if state.UpstreamDiverged {
+			fmt.Fprintf(&b, "Note: primary HEAD and %s have diverged. Rebase both any unpushed primary commits (%s..%s) and the task commits linearly onto %s so the host can advance the primary branch cleanly.\n",
+				state.UpstreamRef, state.Base, state.PrimaryHead, state.UpstreamHead)
+		} else {
+			fmt.Fprintf(&b, "Note: remote upstream %s is ahead of primary HEAD. Rebase the task commits onto %s.\n",
+				state.UpstreamRef, state.UpstreamHead)
+		}
+	}
 	if feedback != "" {
 		fmt.Fprintf(&b, "\nHost integration feedback: %s\n", feedback)
 	} else if node.Handoff != nil && node.Handoff.Summary != "" {

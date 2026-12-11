@@ -326,7 +326,7 @@ func newSoloCmd(app *App) *cobra.Command {
 	}
 
 	var wiID, runIDFlag, provider, baseRef string
-	var useWorktree, disableWorktree, ignoreDeps, dryRun, unattended, safeBypass bool
+	var useWorktree, disableWorktree, ignoreDeps, ignoreConcurrency, dryRun, unattended, safeBypass bool
 	var maxIter, timeoutSec, quotaMax, quotaWinMin, cadenceBaseSec, cadenceMaxSec, quietThreshold int
 	runCmd := &cobra.Command{
 		Use:   "run",
@@ -370,6 +370,7 @@ func newSoloCmd(app *App) *cobra.Command {
 				UseWorktree:        useWorktree,
 				DisableWorktree:    disableWorktree,
 				IgnoreDependencies: ignoreDeps,
+				IgnoreConcurrency:  ignoreConcurrency,
 				BaseRef:            baseRef,
 				MaxIterations:      maxIter,
 				TurnTimeout:        time.Duration(timeoutSec) * time.Second,
@@ -389,6 +390,7 @@ func newSoloCmd(app *App) *cobra.Command {
 	runCmd.Flags().BoolVar(&useWorktree, "worktree", false, "Explicitly require an isolated git worktree (enabled automatically in git repos unless --no-worktree)")
 	runCmd.Flags().BoolVar(&disableWorktree, "no-worktree", false, "Run directly in the primary workspace without git worktree isolation")
 	runCmd.Flags().BoolVar(&ignoreDeps, "ignore-dependencies", false, "Bypass upstream WorkItem dependency wait and start immediately")
+	runCmd.Flags().BoolVar(&ignoreConcurrency, "ignore-concurrency", false, "Bypass global/per-workspace execution concurrency limits")
 	runCmd.Flags().StringVar(&baseRef, "base-ref", "HEAD", "Base git ref for worktree isolation")
 	runCmd.Flags().IntVar(&maxIter, "max-iterations", 20, "Maximum loop iterations")
 	runCmd.Flags().IntVar(&timeoutSec, "timeout-sec", 1800, "Per-turn timeout in seconds")
@@ -403,7 +405,7 @@ func newSoloCmd(app *App) *cobra.Command {
 
 	var resumeRunID, resumeProvider string
 	var resumeMax int
-	var resumeUnattended, resumeIgnoreDeps bool
+	var resumeUnattended, resumeIgnoreDeps, resumeIgnoreConc bool
 	resumeCmd := &cobra.Command{
 		Use:   "resume",
 		Short: "Resume a stopped or crashed Solo run",
@@ -416,6 +418,7 @@ func newSoloCmd(app *App) *cobra.Command {
 				MaxIterations:      resumeMax,
 				Pacing:             pacing,
 				IgnoreDependencies: resumeIgnoreDeps,
+				IgnoreConcurrency:  resumeIgnoreConc,
 			})
 			if err != nil {
 				return err
@@ -430,6 +433,7 @@ func newSoloCmd(app *App) *cobra.Command {
 	resumeCmd.Flags().IntVar(&resumeMax, "max-iterations", 0, "Optional updated max iterations")
 	resumeCmd.Flags().BoolVar(&resumeUnattended, "unattended", false, "Resume with unattended pacing gate enabled")
 	resumeCmd.Flags().BoolVar(&resumeIgnoreDeps, "ignore-dependencies", false, "Bypass upstream WorkItem dependency wait and start immediately")
+	resumeCmd.Flags().BoolVar(&resumeIgnoreConc, "ignore-concurrency", false, "Bypass global/per-workspace execution concurrency limits")
 	_ = resumeCmd.MarkFlagRequired("run")
 
 	var stopRunID, stopReason string
@@ -517,7 +521,7 @@ func newTeamCmd(app *App) *cobra.Command {
 
 	var runWI, teamRunIDFlag, runProvider, runBaseRef string
 	var runConc, runTimeoutSec int
-	var runWorktree, runSnapshot bool
+	var runWorktree, runSnapshot, runIgnoreConc bool
 	runCmd := &cobra.Command{
 		Use:   "run",
 		Short: "Execute a WorkItem DAG concurrently with ownership checks and Merge Gate",
@@ -536,6 +540,7 @@ func newTeamCmd(app *App) *cobra.Command {
 				RunID:               teamRunIDFlag,
 				Provider:            runProvider,
 				Concurrency:         runConc,
+				IgnoreConcurrency:   runIgnoreConc,
 				UseWorktree:         runWorktree,
 				BaseRef:             runBaseRef,
 				PreMutationSnapshot: runSnapshot,
@@ -553,6 +558,7 @@ func newTeamCmd(app *App) *cobra.Command {
 	runCmd.Flags().StringVar(&teamRunIDFlag, "run-id", "", "Optional pre-allocated Run ID")
 	runCmd.Flags().StringVar(&runProvider, "provider", "codex", "codex|claude")
 	runCmd.Flags().IntVar(&runConc, "concurrency", 3, "Max concurrent agent nodes")
+	runCmd.Flags().BoolVar(&runIgnoreConc, "ignore-concurrency", false, "Bypass global/per-workspace execution concurrency limits")
 	runCmd.Flags().BoolVar(&runWorktree, "worktree", false, "Isolate editable nodes in dedicated git worktrees")
 	runCmd.Flags().StringVar(&runBaseRef, "base-ref", "HEAD", "Base git ref for --worktree")
 	runCmd.Flags().BoolVar(&runSnapshot, "snapshot", false, "Capture pre-mutation git snapshot before editable nodes")
@@ -560,18 +566,19 @@ func newTeamCmd(app *App) *cobra.Command {
 
 	var retryRunID, retryNextRunID, retryProvider string
 	var retryConc int
-	var retryForce, retryDryRun, retryWorktree bool
+	var retryForce, retryDryRun, retryWorktree, retryIgnoreConc bool
 	retryCmd := &cobra.Command{
 		Use:   "retry-blocked",
 		Short: "Re-run only blocked/failed nodes from a prior Team run, seeding completed upstream nodes",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			res, err := app.newTeamService().RetryBlocked(cmd.Context(), scheduler.TeamRetryInput{
-				WorkspaceRoot: app.Workspace,
-				RunID:         retryRunID,
-				NextRunID:     retryNextRunID,
-				Provider:      retryProvider,
-				Concurrency:   retryConc,
-				UseWorktree:   retryWorktree,
+				WorkspaceRoot:     app.Workspace,
+				RunID:             retryRunID,
+				NextRunID:         retryNextRunID,
+				Provider:          retryProvider,
+				Concurrency:       retryConc,
+				IgnoreConcurrency: retryIgnoreConc,
+				UseWorktree:       retryWorktree,
 				Force:         retryForce,
 				DryRun:        retryDryRun,
 			})
@@ -589,6 +596,7 @@ func newTeamCmd(app *App) *cobra.Command {
 	retryCmd.Flags().IntVar(&retryConc, "concurrency", 3, "Max concurrent agent nodes")
 	retryCmd.Flags().BoolVar(&retryWorktree, "worktree", false, "Isolate editable nodes in worktrees")
 	retryCmd.Flags().BoolVar(&retryForce, "force", false, "Override repeated-block instability guard")
+	retryCmd.Flags().BoolVar(&retryIgnoreConc, "ignore-concurrency", false, "Bypass global/per-workspace execution concurrency limits")
 	retryCmd.Flags().BoolVar(&retryDryRun, "dry-run", false, "Preview seeded and retried nodes without invoking models")
 	_ = retryCmd.MarkFlagRequired("run")
 

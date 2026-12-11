@@ -805,3 +805,329 @@ exit 0
 		t.Fatalf("expected blocked preserving eslint error without bypassing hook, got %+v", res3)
 	}
 }
+
+func TestIsCommitPushedAndOnHeadAcrossPullRebase(t *testing.T) {
+	bare := t.TempDir()
+	if _, err := runGit(bare, "init", "--bare"); err != nil {
+		t.Fatalf("git init --bare: %v", err)
+	}
+
+	primary := initTestGitRepo(t)
+	if _, err := runGit(primary, "remote", "add", "origin", bare); err != nil {
+		t.Fatalf("add origin: %v", err)
+	}
+	if _, err := runGit(primary, "push", "-u", "origin", "main"); err != nil {
+		t.Fatalf("initial push: %v", err)
+	}
+
+	peer := t.TempDir()
+	if _, err := runGit(peer, "clone", bare, "."); err != nil {
+		t.Fatalf("clone peer: %v", err)
+	}
+	if _, err := runGit(peer, "config", "user.name", "Peer User"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(peer, "config", "user.email", "peer@example.com"); err != nil {
+		t.Fatal(err)
+	}
+
+	commitFile := func(dir, name, content, msg string) string {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runGit(dir, "add", name); err != nil {
+			t.Fatalf("git add %s: %v", name, err)
+		}
+		if _, err := runGit(dir, "commit", "-m", msg); err != nil {
+			t.Fatalf("git commit %s: %v", msg, err)
+		}
+		sha, err := runGit(dir, "rev-parse", "HEAD")
+		if err != nil {
+			t.Fatalf("rev-parse HEAD: %v", err)
+		}
+		return sha
+	}
+
+	// Primary creates two integrated commits locally.
+	c1 := commitFile(primary, "feat1.txt", "feat 1\n", "feat: first integrated commit")
+	c2 := commitFile(primary, "feat2.txt", "feat 2\n", "feat: second integrated commit")
+
+	if !IsCommitOnHead(primary, c1) || !IsCommitOnHead(primary, c2) {
+		t.Fatalf("expected c1 and c2 on HEAD before rebase")
+	}
+	if IsCommitPushed(primary, c1, "origin/main") || IsCommitPushed(primary, c2, "origin/main") {
+		t.Fatalf("expected c1 and c2 not pushed before push")
+	}
+
+	// Peer pushes an upstream commit so primary must pull --rebase before pushing.
+	commitFile(peer, "upstream1.txt", "peer 1\n", "chore: peer commit 1")
+	if _, err := runGit(peer, "push", "origin", "main"); err != nil {
+		t.Fatalf("peer push 1: %v", err)
+	}
+	if _, err := runGit(primary, "fetch", "origin"); err != nil {
+		t.Fatalf("primary fetch: %v", err)
+	}
+	if IsCommitPushed(primary, c1, "origin/main") || IsCommitPushed(primary, c2, "origin/main") {
+		t.Fatalf("expected c1 and c2 still unpushed after fetch only")
+	}
+
+	// Rebase locally without pushing yet: old SHAs are now dangling, but patch-equivalent commits are on HEAD.
+	if _, err := runGit(primary, "pull", "--rebase", "origin", "main"); err != nil {
+		t.Fatalf("primary pull --rebase 1: %v", err)
+	}
+	if !IsCommitOnHead(primary, c1) || !IsCommitOnHead(primary, c2) {
+		t.Fatalf("expected rebased c1 and c2 to remain detectable on HEAD")
+	}
+	if IsCommitPushed(primary, c1, "origin/main") || IsCommitPushed(primary, c2, "origin/main") {
+		t.Fatalf("expected rebased c1 and c2 to stay unpushed before git push")
+	}
+
+	// Push rebased branch: original pre-rebase SHAs (full and short) should now report pushed.
+	if _, err := runGit(primary, "push", "origin", "main"); err != nil {
+		t.Fatalf("primary push 1: %v", err)
+	}
+	if !IsCommitPushed(primary, c1, "origin/main") || !IsCommitPushed(primary, c2, "origin/main") {
+		t.Fatalf("expected rebased c1 and c2 to report pushed after push")
+	}
+	if !IsCommitPushed(primary, c1[:8], "origin/main") {
+		t.Fatalf("expected short pre-rebase SHA to report pushed")
+	}
+
+	// A dropped commit that never reaches HEAD or origin must stay false.
+	dropped := commitFile(primary, "dropped.txt", "temp\n", "chore: dropped commit")
+	if _, err := runGit(primary, "reset", "--hard", "HEAD~1"); err != nil {
+		t.Fatalf("reset dropped commit: %v", err)
+	}
+	if IsCommitOnHead(primary, dropped) || IsCommitPushed(primary, dropped, "origin/main") {
+		t.Fatalf("expected dropped commit to be neither on HEAD nor pushed")
+	}
+}
+
+func TestFetchPrimaryUpstreamAndRebaseOntoAheadRemote(t *testing.T) {
+	ctx := context.Background()
+	bare := t.TempDir()
+	if _, err := runGit(bare, "init", "--bare"); err != nil {
+		t.Fatalf("git init --bare: %v", err)
+	}
+
+	primary := initTestGitRepo(t)
+	if _, err := runGit(primary, "remote", "add", "origin", bare); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(primary, "push", "-u", "origin", "main"); err != nil {
+		t.Fatal(err)
+	}
+
+	peer := t.TempDir()
+	if _, err := runGit(peer, "clone", bare, "."); err != nil {
+		t.Fatal(err)
+	}
+	integrationTestGit(t, peer, "config", "user.name", "Peer User")
+	integrationTestGit(t, peer, "config", "user.email", "peer@example.com")
+
+	var mgr WorktreeManager
+	wt, err := mgr.PrepareWithOptions(ctx, WorktreePrepareOptions{
+		WorkspaceRoot: primary,
+		RunID:         "run-ahead-remote",
+		SkipSetup:     true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = mgr.Finalize(primary, wt, "done", false, true) }()
+	commitIntegrationTestFile(t, wt.Path, "task.txt", "task change\n")
+
+	// Peer creates a feature branch with a commit and merges --no-ff into main.
+	integrationTestGit(t, peer, "checkout", "-b", "feat/peer")
+	commitIntegrationTestFile(t, peer, "peer1.txt", "peer change\n")
+	integrationTestGit(t, peer, "checkout", "main")
+	integrationTestGit(t, peer, "merge", "--no-ff", "--no-edit", "feat/peer")
+	integrationTestGit(t, peer, "push", "origin", "main")
+
+	upstream := FetchPrimaryUpstream(ctx, primary)
+	if upstream.BehindCount < 2 || upstream.AheadCount != 0 || upstream.Diverged || upstream.UpstreamHead == "" {
+		t.Fatalf("unexpected upstream state: %+v", upstream)
+	}
+	state, err := InspectWorktreeForIntegrationWithUpstream(wt, upstream)
+	if err != nil || state.Status != "ready" || state.UpstreamBehind != upstream.BehindCount {
+		t.Fatalf("expected ready worktree state with upstream behind, got %+v (%v)", state, err)
+	}
+	rebaseRes := RebaseWorktreeOntoTarget(wt.Path, state, upstream)
+	if rebaseRes.Status != "rebased" {
+		t.Fatalf("expected clean rebase onto remote ahead, got %+v", rebaseRes)
+	}
+	stateAfter, err := InspectWorktreeForIntegrationWithUpstream(wt, upstream)
+	if err != nil || stateAfter.Status != "ready" || !stateAfter.Rebased {
+		t.Fatalf("expected ready rebased state (must ignore remote merge commit), got %+v (%v)", stateAfter, err)
+	}
+	advRes, err := AdvancePrimaryFromWorktree(ctx, wt.Path, stateAfter.SourceHead, "wi-remote", "", "")
+	if err != nil || advRes.Status != "integrated" {
+		t.Fatalf("expected fast-forward integration after remote rebase, got %+v (%v)", advRes, err)
+	}
+	pushRes, err := PushPrimaryWorktree(ctx, primary)
+	if err != nil || pushRes.RebasedOntoUpstream {
+		t.Fatalf("expected clean direct push after upstream sync, got %+v (%v)", pushRes, err)
+	}
+	assertIntegrationTestFile(t, primary, "peer1.txt", "peer change\n")
+	assertIntegrationTestFile(t, primary, "task.txt", "task change\n")
+}
+
+func TestAdvancePrimaryFromWorktreeDivergedUpstreamSync(t *testing.T) {
+	ctx := context.Background()
+	bare := t.TempDir()
+	if _, err := runGit(bare, "init", "--bare"); err != nil {
+		t.Fatal(err)
+	}
+
+	primary := initTestGitRepo(t)
+	integrationTestGit(t, primary, "remote", "add", "origin", bare)
+	integrationTestGit(t, primary, "push", "-u", "origin", "main")
+
+	peer := t.TempDir()
+	integrationTestGit(t, peer, "clone", bare, ".")
+	integrationTestGit(t, peer, "config", "user.name", "Peer User")
+	integrationTestGit(t, peer, "config", "user.email", "peer@example.com")
+	commitIntegrationTestFile(t, peer, "remote1.txt", "remote 1\n")
+	commitIntegrationTestFile(t, peer, "remote2.txt", "remote 2\n")
+	integrationTestGit(t, peer, "push", "origin", "main")
+
+	// Primary creates an unpushed local commit L1, then worktree commits W on top of L1.
+	commitIntegrationTestFile(t, primary, "local1.txt", "local 1\n")
+	localL1 := integrationTestGit(t, primary, "rev-parse", "HEAD")
+
+	var mgr WorktreeManager
+	wt, err := mgr.PrepareWithOptions(ctx, WorktreePrepareOptions{
+		WorkspaceRoot: primary,
+		RunID:         "run-diverged",
+		SkipSetup:     true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = mgr.Finalize(primary, wt, "done", false, true) }()
+	commitIntegrationTestFile(t, wt.Path, "task.txt", "task on diverged\n")
+
+	upstream := FetchPrimaryUpstream(ctx, primary)
+	if upstream.BehindCount != 2 || upstream.AheadCount != 1 || !upstream.Diverged {
+		t.Fatalf("expected diverged upstream (behind=2, ahead=1), got %+v", upstream)
+	}
+	state, err := InspectWorktreeForIntegrationWithUpstream(wt, upstream)
+	if err != nil || state.Status != "ready" || !state.UpstreamDiverged {
+		t.Fatalf("expected ready diverged state, got %+v (%v)", state, err)
+	}
+	rebaseRes := RebaseWorktreeOntoTarget(wt.Path, state, upstream)
+	if rebaseRes.Status != "rebased" {
+		t.Fatalf("expected clean diverged rebase, got %+v", rebaseRes)
+	}
+	stateAfter, err := InspectWorktreeForIntegrationWithUpstream(wt, upstream)
+	if err != nil || stateAfter.Status != "ready" || stateAfter.SourceHead != rebaseRes.NewHead {
+		t.Fatalf("expected ready rebased diverged state, got %+v (%v)", stateAfter, err)
+	}
+
+	// Staged changes in primary must pause cleanly as dirty-primary.
+	writeIntegrationTestFile(t, primary, "staged.txt", "wip staged\n")
+	integrationTestGit(t, primary, "add", "staged.txt")
+	dirtyRes, err := AdvancePrimaryFromWorktree(ctx, wt.Path, stateAfter.SourceHead, "wi-div", state.PrimaryHead, upstream.UpstreamHead)
+	if err != nil || dirtyRes.Status != "dirty-primary" {
+		t.Fatalf("expected dirty-primary for staged file, got %+v (%v)", dirtyRes, err)
+	}
+	integrationTestGit(t, primary, "reset", "HEAD", "--", "staged.txt")
+	if err := os.Remove(filepath.Join(primary, "staged.txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Overlapping untracked file must also pause cleanly as dirty-primary.
+	writeIntegrationTestFile(t, primary, "remote1.txt", "untracked overlap\n")
+	overlapRes, err := AdvancePrimaryFromWorktree(ctx, wt.Path, stateAfter.SourceHead, "wi-div", state.PrimaryHead, upstream.UpstreamHead)
+	if err != nil || overlapRes.Status != "dirty-primary" {
+		t.Fatalf("expected dirty-primary for overlapping untracked file, got %+v (%v)", overlapRes, err)
+	}
+	if err := os.Remove(filepath.Join(primary, "remote1.txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unrelated untracked file must be preserved while primary advances cleanly.
+	writeIntegrationTestFile(t, primary, "keep-me.txt", "keep\n")
+	advRes, err := AdvancePrimaryFromWorktree(ctx, wt.Path, stateAfter.SourceHead, "wi-div", state.PrimaryHead, upstream.UpstreamHead)
+	if err != nil || advRes.Status != "integrated" {
+		t.Fatalf("expected integrated on diverged sync, got %+v (%v)", advRes, err)
+	}
+	assertIntegrationTestFile(t, primary, "keep-me.txt", "keep\n")
+	assertIntegrationTestFile(t, primary, "remote1.txt", "remote 1\n")
+	assertIntegrationTestFile(t, primary, "remote2.txt", "remote 2\n")
+	assertIntegrationTestFile(t, primary, "local1.txt", "local 1\n")
+	assertIntegrationTestFile(t, primary, "task.txt", "task on diverged\n")
+	if !IsCommitOnHead(primary, localL1) {
+		t.Fatalf("expected rebased local commit %s to remain detectable on HEAD", localL1)
+	}
+	if _, err := PushPrimaryWorktree(ctx, primary); err != nil {
+		t.Fatalf("expected direct push after diverged sync: %v", err)
+	}
+}
+
+func TestPushPrimaryWorktreeAutoRebasesOnNonFastForwardAndAbortsOnConflict(t *testing.T) {
+	t.Run("auto-rebases clean non-fast-forward push", func(t *testing.T) {
+		ctx := context.Background()
+		bare := t.TempDir()
+		integrationTestGit(t, bare, "init", "--bare")
+
+		primary := initTestGitRepo(t)
+		integrationTestGit(t, primary, "remote", "add", "origin", bare)
+		integrationTestGit(t, primary, "push", "-u", "origin", "main")
+
+		peer := t.TempDir()
+		integrationTestGit(t, peer, "clone", bare, ".")
+		integrationTestGit(t, peer, "config", "user.name", "Peer User")
+		integrationTestGit(t, peer, "config", "user.email", "peer@example.com")
+		commitIntegrationTestFile(t, peer, "peer-only.txt", "from peer\n")
+		integrationTestGit(t, peer, "push", "origin", "main")
+
+		commitIntegrationTestFile(t, primary, "local-only.txt", "from local\n")
+		localSHA := integrationTestGit(t, primary, "rev-parse", "HEAD")
+
+		res, err := PushPrimaryWorktree(ctx, primary)
+		if err != nil {
+			t.Fatalf("PushPrimaryWorktree auto-rebase failed: %v", err)
+		}
+		if !res.RebasedOntoUpstream || res.AlreadyUpToDate {
+			t.Fatalf("expected RebasedOntoUpstream=true, got %+v", res)
+		}
+		if !IsCommitPushed(primary, localSHA, "origin/main") {
+			t.Fatalf("expected original local commit %s to report pushed after auto-rebase push", localSHA)
+		}
+		assertIntegrationTestFile(t, primary, "peer-only.txt", "from peer\n")
+		assertIntegrationTestFile(t, primary, "local-only.txt", "from local\n")
+	})
+
+	t.Run("aborts cleanly when auto-rebase conflicts", func(t *testing.T) {
+		ctx := context.Background()
+		bare := t.TempDir()
+		integrationTestGit(t, bare, "init", "--bare")
+
+		primary := initTestGitRepo(t)
+		integrationTestGit(t, primary, "remote", "add", "origin", bare)
+		integrationTestGit(t, primary, "push", "-u", "origin", "main")
+
+		peer := t.TempDir()
+		integrationTestGit(t, peer, "clone", bare, ".")
+		integrationTestGit(t, peer, "config", "user.name", "Peer User")
+		integrationTestGit(t, peer, "config", "user.email", "peer@example.com")
+		commitIntegrationTestFile(t, peer, "README.md", "peer line\n")
+		integrationTestGit(t, peer, "push", "origin", "main")
+
+		commitIntegrationTestFile(t, primary, "README.md", "primary line\n")
+		origHead := integrationTestGit(t, primary, "rev-parse", "HEAD")
+
+		if _, err := PushPrimaryWorktree(ctx, primary); err == nil || !strings.Contains(err.Error(), "README.md") {
+			t.Fatalf("expected conflict error mentioning README.md, got %v", err)
+		}
+		if IsRebaseInProgress(primary) {
+			t.Fatalf("expected failed push auto-rebase to abort cleanly")
+		}
+		if head := integrationTestGit(t, primary, "rev-parse", "HEAD"); head != origHead {
+			t.Fatalf("expected primary HEAD unchanged at %s, got %s", origHead, head)
+		}
+		assertIntegrationTestFile(t, primary, "README.md", "primary line\n")
+	})
+}

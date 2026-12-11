@@ -30,10 +30,11 @@ const (
 
 // OverviewSnapshot is the read-only global progress view across registered workspaces.
 type OverviewSnapshot struct {
-	GeneratedAt string             `json:"generatedAt"`
-	Workspaces  []WorkspaceSummary `json:"workspaces"`
-	Counts      OverviewCounts     `json:"counts"`
-	Items       []WorkItemProgress `json:"items"`
+	GeneratedAt string                       `json:"generatedAt"`
+	Workspaces  []WorkspaceSummary           `json:"workspaces"`
+	Counts      OverviewCounts               `json:"counts"`
+	Concurrency *scheduler.ConcurrencyStatus `json:"concurrency,omitempty"`
+	Items       []WorkItemProgress           `json:"items"`
 }
 
 // WorkspaceSummary identifies one observed repository and any read error encountered.
@@ -227,9 +228,11 @@ func CollectOverview(ctx context.Context, wf *workflow.SQLiteService, workspaceP
 	labels := buildProjectLabels(projectPaths)
 	summaryByProject := make(map[string]*WorkspaceSummary, len(projectPaths))
 
+	concStatus := scheduler.InspectConcurrencyStatus(ctx)
 	snap := OverviewSnapshot{
 		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
 		Workspaces:  make([]WorkspaceSummary, 0, len(projectPaths)),
+		Concurrency: &concStatus,
 		Items:       make([]WorkItemProgress, 0),
 	}
 
@@ -695,7 +698,7 @@ func deriveStatusLine(
 		if runSnap != nil && strings.TrimSpace(runSnap.Run.SummaryText) != "" {
 			return strings.TrimSpace(runSnap.Run.SummaryText)
 		}
-		return "等待前置依赖工单完成"
+		return "等待调度或前置依赖就绪"
 
 	case StateMergePending:
 		if integration != nil {

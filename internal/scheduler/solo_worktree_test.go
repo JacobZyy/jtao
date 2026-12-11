@@ -353,6 +353,76 @@ func TestSoloIntegrationJoinsBusinessLeavesAndSkipsCleanWorktree(t *testing.T) {
 	}
 }
 
+func TestSoloResumeAutoRebasesCleanStalePendingCommitZeroToken(t *testing.T) {
+	ctx := t.Context()
+	repo := initSoloGitRepo(t)
+	writeSoloFile(t, repo, "feature.txt", "operator edits")
+	wf := workflow.NewService()
+	defer wf.Close()
+	item, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+		WorkspaceRoot: repo,
+		Title:         "Auto-rebase clean stale pending commit",
+		Nodes: []workflow.TaskNode{{
+			ID: "business",
+			VerifySpec: &workflow.VerifyCommandSpec{
+				Command: "sh",
+				Args:    []string{"-c", "test -f feature.txt"},
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	fake := stubAgentRunner{fn: func(_ context.Context, in runner.RunTurnInput) (runner.RunTurnResult, error) {
+		calls++
+		if calls > 1 {
+			t.Fatalf("clean stale-base resume unexpectedly called the model: %s", in.UserPrompt)
+		}
+		wt := in.ExecutionCwd
+		writeSoloFile(t, wt, "feature.txt", "feature")
+		soloGit(t, wt, "add", "feature.txt")
+		soloGit(t, wt, "commit", "-m", "existing task commit")
+		return soloSuccess("already committed", "file:feature.txt")
+	}}
+	svc := &SoloService{Workflow: wf}
+	pending, err := svc.Run(ctx, SoloRunInput{WorkspaceRoot: repo, WorkItemID: item.ID, MaxIterations: 1, RunnerOverride: fake})
+	if err != nil || pending.Run.Status != "merge_pending" || pending.Turns != 1 {
+		t.Fatalf("expected preflight to reach merge_pending without calling integration AI: %+v (%v)", pending, err)
+	}
+	if err := os.Remove(filepath.Join(repo, "feature.txt")); err != nil {
+		t.Fatal(err)
+	}
+	writeSoloFile(t, repo, "other.txt", "concurrent commit")
+	soloGit(t, repo, "add", "other.txt")
+	soloGit(t, repo, "commit", "-m", "advance primary")
+	latestHead := soloGit(t, repo, "rev-parse", "HEAD")
+
+	res, err := svc.Resume(ctx, repo, pending.Run.ID, 0, 0, PacingConfig{}, fake)
+	if err != nil || res.Run.Status != "done" || res.Turns != 0 || calls != 1 || res.Run.Worktree.Path != "" {
+		t.Fatalf("expected zero-token host auto-rebase on clean stale resume: %+v (%v)", res, err)
+	}
+	if parent := soloGit(t, repo, "rev-parse", "HEAD^"); parent != latestHead {
+		t.Fatalf("task commit parent is %s, want %s", parent, latestHead)
+	}
+	snap, err := InspectRun(ctx, wf, repo, res.Run.ID, "")
+	if err != nil || len(snap.Turns) != 1 || len(snap.Turns[0].ReceiptIDs) != 1 {
+		t.Fatalf("expected single business turn with receipt: %+v (%v)", snap, err)
+	}
+	detail, err := wf.GetWorkItem(ctx, repo, item.ID)
+	if err != nil || len(detail.Nodes) != 2 || len(detail.Nodes[1].EvidenceRefs) != 1 {
+		t.Fatalf("expected fresh receipt on integration gate: %+v (%v)", detail, err)
+	}
+	gateRef := detail.Nodes[1].EvidenceRefs[0]
+	if gateRef == snap.Turns[0].ReceiptIDs[0] {
+		t.Fatalf("expected fresh post-rebase receipt, got stale receipt %s", gateRef)
+	}
+	verified, err := wf.VerifyReceipt(ctx, repo, gateRef, *detail.Nodes[0].VerifySpec)
+	if err != nil || !verified.OK {
+		t.Fatalf("expected verified post-rebase receipt, got %+v (%v)", verified, err)
+	}
+}
+
 func TestSoloResumeSendsStalePendingCommitBackToIntegrationAgent(t *testing.T) {
 	ctx := t.Context()
 	repo := initSoloGitRepo(t)
@@ -367,7 +437,7 @@ func TestSoloResumeSendsStalePendingCommitBackToIntegrationAgent(t *testing.T) {
 			ID: "business",
 			VerifySpec: &workflow.VerifyCommandSpec{
 				Command: "sh",
-				Args:    []string{"-c", "test -f feature.txt"},
+				Args:    []string{"-c", "grep -q feature feature.txt"},
 			},
 		}},
 	})
@@ -380,15 +450,25 @@ func TestSoloResumeSendsStalePendingCommitBackToIntegrationAgent(t *testing.T) {
 		calls++
 		wt := in.ExecutionCwd
 		if calls == 1 {
-			writeSoloFile(t, wt, "feature.txt", "feature")
+			writeSoloFile(t, wt, "feature.txt", "feature\n")
 			soloGit(t, wt, "add", "feature.txt")
 			soloGit(t, wt, "commit", "-m", "existing task commit")
 			return soloSuccess("already committed", "file:feature.txt")
 		}
-		if calls != 2 || latestHead == "" || !strings.Contains(in.UserPrompt, "Rebase onto primary HEAD "+latestHead) {
-			t.Fatalf("expected stale-base prompt with current primary on resume: %s", in.UserPrompt)
+		if calls != 2 || latestHead == "" || !strings.Contains(in.UserPrompt, "Rebase onto primary HEAD "+latestHead) || !strings.Contains(in.UserPrompt, "Merge conflict in feature.txt") {
+			t.Fatalf("expected conflicted stale-base prompt with current primary on resume: %s", in.UserPrompt)
 		}
-		soloGit(t, wt, "rebase", "--onto", latestHead, base)
+		if runner.IsRebaseInProgress(wt) {
+			t.Fatalf("expected host to abort failed auto-rebase before invoking agent")
+		}
+		cmd := exec.Command("git", "rebase", "--onto", latestHead, base)
+		cmd.Dir = wt
+		if out, err := cmd.CombinedOutput(); err == nil || !runner.IsRebaseInProgress(wt) {
+			t.Fatalf("expected rebase conflict on feature.txt, got %v\n%s", err, out)
+		}
+		writeSoloFile(t, wt, "feature.txt", "primary feature\nfeature\n")
+		soloGit(t, wt, "add", "feature.txt")
+		soloGit(t, wt, "-c", "core.editor=true", "rebase", "--continue")
 		return soloSuccess("rebased onto the current primary")
 	}}
 	svc := &SoloService{Workflow: wf}
@@ -399,20 +479,20 @@ func TestSoloResumeSendsStalePendingCommitBackToIntegrationAgent(t *testing.T) {
 	if err := os.Remove(filepath.Join(repo, "feature.txt")); err != nil {
 		t.Fatal(err)
 	}
-	writeSoloFile(t, repo, "other.txt", "concurrent commit")
-	soloGit(t, repo, "add", "other.txt")
-	soloGit(t, repo, "commit", "-m", "advance primary")
+	writeSoloFile(t, repo, "feature.txt", "primary feature\n")
+	soloGit(t, repo, "add", "feature.txt")
+	soloGit(t, repo, "commit", "-m", "advance primary with conflicting feature.txt")
 	latestHead = soloGit(t, repo, "rev-parse", "HEAD")
 	res, err := svc.Resume(ctx, repo, pending.Run.ID, 0, 0, PacingConfig{}, fake)
 	if err != nil || res.Run.Status != "done" || res.Turns != 1 || calls != 2 || res.Run.Worktree.Path != "" {
-		t.Fatalf("expected one integration turn on stale resume: %+v (%v)", res, err)
+		t.Fatalf("expected one integration turn on conflicted stale resume: %+v (%v)", res, err)
 	}
 	if parent := soloGit(t, repo, "rev-parse", "HEAD^"); parent != latestHead {
 		t.Fatalf("task commit parent is %s, want %s", parent, latestHead)
 	}
 	snap, err := InspectRun(ctx, wf, repo, res.Run.ID, "")
 	if err != nil || len(snap.Turns) != 2 || len(snap.Turns[0].ReceiptIDs) != 1 || len(snap.Turns[1].ReceiptIDs) != 1 || snap.Turns[1].ReceiptIDs[0] == snap.Turns[0].ReceiptIDs[0] {
-		t.Fatalf("expected a fresh receipt after the clean rebase: %+v (%v)", snap, err)
+		t.Fatalf("expected a fresh receipt after the conflict resolution rebase: %+v (%v)", snap, err)
 	}
 }
 
@@ -545,5 +625,247 @@ func TestSoloIntegrationRejectsMergeCommitEvenAfterAgentPasses(t *testing.T) {
 	}
 	if head := soloGit(t, repo, "rev-parse", "HEAD"); head != primary {
 		t.Fatalf("invalid commit advanced primary to %s", head)
+	}
+}
+
+func TestSoloIntegrationAutoSyncsRemoteAheadWithoutInterruption(t *testing.T) {
+	ctx := t.Context()
+	bare := t.TempDir()
+	soloGit(t, bare, "init", "--bare")
+
+	repo := initSoloGitRepo(t)
+	soloGit(t, repo, "remote", "add", "origin", bare)
+	soloGit(t, repo, "push", "-u", "origin", "main")
+
+	peer := t.TempDir()
+	soloGit(t, peer, "clone", bare, ".")
+	soloGit(t, peer, "config", "user.name", "Peer User")
+	soloGit(t, peer, "config", "user.email", "peer@example.com")
+
+	wf := workflow.NewService()
+	defer wf.Close()
+	item, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+		WorkspaceRoot: repo,
+		Title:         "Auto sync remote ahead",
+		Nodes: []workflow.TaskNode{{
+			ID: "business",
+			VerifySpec: &workflow.VerifyCommandSpec{
+				Command: "sh",
+				Args:    []string{"-c", "test -f pricing.txt"},
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	calls := 0
+	var remoteHead string
+	fake := stubAgentRunner{fn: func(_ context.Context, in runner.RunTurnInput) (runner.RunTurnResult, error) {
+		calls++
+		wt := in.ExecutionCwd
+		if calls == 1 {
+			writeSoloFile(t, wt, "pricing.txt", "fixed pricing\n")
+			return soloSuccess("updated pricing", "file:pricing.txt")
+		}
+		if calls == 2 {
+			soloGit(t, wt, "add", "pricing.txt")
+			soloGit(t, wt, "commit", "-m", "fix: pricing modal")
+			// Peer pushes two unrelated commits to origin/main before host fast-forwards.
+			writeSoloFile(t, peer, "export.txt", "order export\n")
+			soloGit(t, peer, "add", "export.txt")
+			soloGit(t, peer, "commit", "-m", "feat: order export")
+			writeSoloFile(t, peer, "gateway.txt", "file gateway\n")
+			soloGit(t, peer, "add", "gateway.txt")
+			soloGit(t, peer, "commit", "-m", "fix: file gateway")
+			soloGit(t, peer, "push", "origin", "main")
+			remoteHead = soloGit(t, peer, "rev-parse", "HEAD")
+			return soloSuccess("committed pricing fix")
+		}
+		t.Fatalf("unexpected model turn %d after clean remote ahead: %s", calls, in.UserPrompt)
+		return runner.RunTurnResult{}, nil
+	}}
+
+	svc := &SoloService{Workflow: wf}
+	res, err := svc.Run(ctx, SoloRunInput{WorkspaceRoot: repo, WorkItemID: item.ID, RunnerOverride: fake, MaxIterations: 1})
+	if err != nil || res.Run.Status != "done" || res.WorkItem.Status != workflow.WorkDone || calls != 2 || res.Run.Worktree.Path != "" {
+		t.Fatalf("expected clean remote-ahead integration in 2 turns, got %+v (%v)", res, err)
+	}
+	if parent := soloGit(t, repo, "rev-parse", "HEAD^"); parent != remoteHead {
+		t.Fatalf("expected integrated commit parent %s == remoteHead %s", parent, remoteHead)
+	}
+	for _, f := range []string{"export.txt", "gateway.txt", "pricing.txt"} {
+		if _, err := os.Stat(filepath.Join(repo, f)); err != nil {
+			t.Fatalf("expected %s in primary worktree: %v", f, err)
+		}
+	}
+	snap, err := InspectRun(ctx, wf, repo, res.Run.ID, "")
+	if err != nil || len(snap.Turns) != 2 || len(snap.Turns[1].ReceiptIDs) != 1 || snap.Turns[1].ReceiptIDs[0] == snap.Turns[0].ReceiptIDs[0] {
+		t.Fatalf("expected fresh post-rebase verification receipt, got %+v (%v)", snap, err)
+	}
+	pushRes, err := runner.PushPrimaryWorktree(ctx, repo)
+	if err != nil || pushRes.RebasedOntoUpstream {
+		t.Fatalf("expected immediate clean push after integration, got %+v (%v)", pushRes, err)
+	}
+}
+
+func TestSoloIntegrationAutoSyncsDivergedPrimaryAndRemote(t *testing.T) {
+	ctx := t.Context()
+	bare := t.TempDir()
+	soloGit(t, bare, "init", "--bare")
+
+	repo := initSoloGitRepo(t)
+	soloGit(t, repo, "remote", "add", "origin", bare)
+	soloGit(t, repo, "push", "-u", "origin", "main")
+
+	peer := t.TempDir()
+	soloGit(t, peer, "clone", bare, ".")
+	soloGit(t, peer, "config", "user.name", "Peer User")
+	soloGit(t, peer, "config", "user.email", "peer@example.com")
+	writeSoloFile(t, peer, "remote-a.txt", "remote a\n")
+	soloGit(t, peer, "add", "remote-a.txt")
+	soloGit(t, peer, "commit", "-m", "feat: remote a")
+	writeSoloFile(t, peer, "remote-b.txt", "remote b\n")
+	soloGit(t, peer, "add", "remote-b.txt")
+	soloGit(t, peer, "commit", "-m", "feat: remote b")
+	soloGit(t, peer, "push", "origin", "main")
+
+	// Local primary also has an unpushed commit L1 (branch already diverged from origin/main).
+	writeSoloFile(t, repo, "local-l1.txt", "local l1\n")
+	soloGit(t, repo, "add", "local-l1.txt")
+	soloGit(t, repo, "commit", "-m", "feat: local unpushed l1")
+	localL1 := soloGit(t, repo, "rev-parse", "HEAD")
+
+	wf := workflow.NewService()
+	defer wf.Close()
+	item, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+		WorkspaceRoot: repo,
+		Title:         "Auto sync diverged primary and remote",
+		Nodes: []workflow.TaskNode{{
+			ID: "business",
+			VerifySpec: &workflow.VerifyCommandSpec{
+				Command: "sh",
+				Args:    []string{"-c", "test -f task.txt && test -f local-l1.txt"},
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	calls := 0
+	fake := stubAgentRunner{fn: func(_ context.Context, in runner.RunTurnInput) (runner.RunTurnResult, error) {
+		calls++
+		wt := in.ExecutionCwd
+		if calls == 1 {
+			writeSoloFile(t, wt, "task.txt", "task change\n")
+			return soloSuccess("wrote task.txt", "file:task.txt")
+		}
+		if calls == 2 {
+			soloGit(t, wt, "add", "task.txt")
+			soloGit(t, wt, "commit", "-m", "feat: task commit")
+			return soloSuccess("committed task.txt")
+		}
+		t.Fatalf("unexpected extra model turn %d: %s", calls, in.UserPrompt)
+		return runner.RunTurnResult{}, nil
+	}}
+
+	svc := &SoloService{Workflow: wf}
+	res, err := svc.Run(ctx, SoloRunInput{WorkspaceRoot: repo, WorkItemID: item.ID, RunnerOverride: fake, MaxIterations: 1})
+	if err != nil || res.Run.Status != "done" || res.WorkItem.Status != workflow.WorkDone || calls != 2 {
+		t.Fatalf("expected diverged integration to succeed automatically, got %+v (%v)", res, err)
+	}
+	for _, f := range []string{"remote-a.txt", "remote-b.txt", "local-l1.txt", "task.txt"} {
+		if _, err := os.Stat(filepath.Join(repo, f)); err != nil {
+			t.Fatalf("expected %s in primary after diverged sync: %v", f, err)
+		}
+	}
+	if !runner.IsCommitOnHead(repo, localL1) {
+		t.Fatalf("expected local commit %s preserved on primary HEAD", localL1)
+	}
+	if _, err := runner.PushPrimaryWorktree(ctx, repo); err != nil {
+		t.Fatalf("expected direct push after diverged sync: %v", err)
+	}
+}
+
+func TestSoloIntegrationStopsOnlyOnBusinessLogicConflictNeedsInput(t *testing.T) {
+	ctx := t.Context()
+	repo := initSoloGitRepo(t)
+	writeSoloFile(t, repo, "rule.go", "package rule\nfunc Allowed(a, b int) bool { return a > 0 }\n")
+	soloGit(t, repo, "add", "rule.go")
+	soloGit(t, repo, "commit", "-m", "add rule")
+	base := soloGit(t, repo, "rev-parse", "HEAD")
+
+	wf := workflow.NewService()
+	defer wf.Close()
+	item, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+		WorkspaceRoot: repo,
+		Title:         "Stop only on business logic conflict",
+		Nodes:         []workflow.TaskNode{{ID: "business"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	calls := 0
+	fake := stubAgentRunner{fn: func(_ context.Context, in runner.RunTurnInput) (runner.RunTurnResult, error) {
+		calls++
+		wt := in.ExecutionCwd
+		if calls == 1 {
+			writeSoloFile(t, wt, "rule.go", "package rule\nfunc Allowed(a, b int) bool { return a == b }\n")
+			return soloSuccess("changed rule to A == B", "file:rule.go")
+		}
+		if calls == 2 {
+			soloGit(t, wt, "add", "rule.go")
+			soloGit(t, wt, "commit", "-m", "feat: require A == B")
+			// Advance primary with an incompatible business rule on the exact same line.
+			writeSoloFile(t, repo, "rule.go", "package rule\nfunc Allowed(a, b int) bool { return a != b }\n")
+			soloGit(t, repo, "add", "rule.go")
+			soloGit(t, repo, "commit", "-m", "feat: require A != B")
+			return soloSuccess("committed business change")
+		}
+		if calls == 3 {
+			for _, want := range []string{
+				"Autonomously resolve ALL technical integration issues",
+				"mutually exclusive business-logic contradiction",
+				"A == B",
+				"A != B",
+				"Merge conflict in rule.go",
+			} {
+				if !strings.Contains(in.UserPrompt, want) {
+					t.Fatalf("integration prompt missing %q: %s", want, in.UserPrompt)
+				}
+			}
+			return runner.RunTurnResult{
+				ParsedJSON: map[string]any{
+					"outcome":      "blocked",
+					"summary":      "mutually exclusive business logic on rule.go",
+					"evidenceRefs": []string{"file:rule.go"},
+					"selfReport": map[string]any{
+						"progressMade":  false,
+						"blockerKind":   "needs-input",
+						"blockedReason": "Business logic conflict in rule.go: primary requires A != B while worktree requires A == B",
+						"summary":       "cannot preserve both A == B and A != B",
+					},
+				},
+			}, nil
+		}
+		t.Fatalf("unexpected retry %d after needs-input business conflict", calls)
+		return runner.RunTurnResult{}, nil
+	}}
+
+	svc := &SoloService{Workflow: wf}
+	res, err := svc.Run(ctx, SoloRunInput{WorkspaceRoot: repo, WorkItemID: item.ID, RunnerOverride: fake, MaxIterations: 1})
+	if err != nil {
+		t.Fatalf("SoloService.Run: %v", err)
+	}
+	if res.Run.Status != "human-gate" || calls != 3 || !res.Run.Worktree.Preserved || res.Run.Worktree.Integrated {
+		t.Fatalf("expected immediate human-gate halt without blind retries, got %+v", res)
+	}
+	if !strings.Contains(res.FinalNote, "A != B") || !strings.Contains(res.FinalNote, "A == B") {
+		t.Fatalf("expected conflict details in finalNote, got %q", res.FinalNote)
+	}
+	if head := soloGit(t, repo, "rev-parse", "HEAD^"); head != base {
+		t.Fatalf("expected primary to remain at its single commit above base, got parent %s", head)
 	}
 }

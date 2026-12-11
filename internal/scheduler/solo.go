@@ -27,6 +27,7 @@ type SoloRunInput struct {
 	UseWorktree        bool   // Explicitly require an isolated git worktree
 	DisableWorktree    bool   // Explicitly opt out of automatic worktree isolation in git repos
 	IgnoreDependencies bool   // Bypass upstream WorkItem dependency waiting
+	IgnoreConcurrency  bool   // Bypass global/per-workspace execution concurrency limits
 	BaseRef            string
 	MaxIterations      int
 	TurnTimeout        time.Duration
@@ -44,6 +45,7 @@ type SoloResumeInput struct {
 	TurnTimeout        time.Duration
 	Pacing             PacingConfig
 	IgnoreDependencies bool
+	IgnoreConcurrency  bool
 	UseWorktree        bool
 	DisableWorktree    bool
 	RunnerOverride     runner.AgentRunner
@@ -247,6 +249,7 @@ func (s *SoloService) Run(ctx context.Context, in SoloRunInput) (SoloRunResult, 
 	effectiveWorktree := !in.DisableWorktree && (in.UseWorktree || runner.IsGitRepo(in.WorkspaceRoot))
 	return s.executeLoop(ctx, in.WorkspaceRoot, run, ag, in.TurnTimeout, in.Pacing, soloLoopOptions{
 		IgnoreDependencies: in.IgnoreDependencies,
+		IgnoreConcurrency:  in.IgnoreConcurrency,
 		PrepareWorktree:    effectiveWorktree,
 		BaseRef:            in.BaseRef,
 	})
@@ -338,6 +341,7 @@ func (s *SoloService) ResumeWithOptions(ctx context.Context, in SoloResumeInput)
 	prepareWT := !in.DisableWorktree && (run.Worktree == nil || in.UseWorktree) && (in.UseWorktree || runner.IsGitRepo(workspaceRoot))
 	return s.executeLoop(ctx, workspaceRoot, *run, ag, in.TurnTimeout, in.Pacing, soloLoopOptions{
 		IgnoreDependencies: in.IgnoreDependencies,
+		IgnoreConcurrency:  in.IgnoreConcurrency,
 		PrepareWorktree:    prepareWT,
 	})
 }
@@ -381,6 +385,7 @@ func (s *SoloService) Status(ctx context.Context, workspaceRoot, runID, workItem
 
 type soloLoopOptions struct {
 	IgnoreDependencies bool
+	IgnoreConcurrency  bool
 	PrepareWorktree    bool
 	BaseRef            string
 }
@@ -415,6 +420,26 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 			}
 		}
 	}
+
+	// Acquire a global/per-workspace execution slot BEFORE creating any worktree or spawning
+	// agent/test subprocesses so queued runs consume minimal memory.
+	slot, proceed, waitNote := waitForExecutionSlot(ctx, db, &run, workspaceRoot, opts.IgnoreConcurrency, s.SleepFunc, s.now)
+	if !proceed {
+		persistCtx := context.WithoutCancel(ctx)
+		run.SummaryText = waitNote
+		run.UpdatedAt = s.now().UTC().Format(time.RFC3339Nano)
+		_ = updateRun(persistCtx, db, run)
+		var wi workflow.WorkItem
+		if detail, err := s.Workflow.GetWorkItem(persistCtx, workspaceRoot, run.WorkItemID); err == nil && detail != nil {
+			wi = detail.WorkItem
+		}
+		return SoloRunResult{
+			Run:       run,
+			WorkItem:  wi,
+			FinalNote: waitNote,
+		}, nil
+	}
+	defer slot.Release()
 
 	if opts.PrepareWorktree && (run.Worktree == nil || !run.Worktree.Enabled) {
 		wt, wtErr := s.Worktree.PrepareWithOptions(ctx, runner.WorktreePrepareOptions{
@@ -551,7 +576,8 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 		var integrationFeedback string
 		var hostResult soloIntegrationResult
 		if integrating && !bypassTurnActive {
-			gitState, err = runner.InspectWorktreeForIntegration(*run.Worktree)
+			upstream := runner.FetchPrimaryUpstream(ctx, workspaceRoot)
+			gitState, err = runner.InspectWorktreeForIntegrationWithUpstream(*run.Worktree, upstream)
 			if err != nil {
 				run.Status = "blocked"
 				finalNote = fmt.Sprintf("inspect integration worktree: %v", err)
@@ -562,7 +588,7 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 			firstAttempt := claimed.Node.RetryCount == 0 && (handoff == nil || handoff.Status == "pass" || handoff.Status == "skipped")
 			switch {
 			case (gitState.Status == "ready" && (verified || firstAttempt)) || (gitState.Status == "noop" && verified):
-				hostResult = s.fastForwardSoloIntegration(ctx, db, &run, verify, claimed.Node, gitState, nil)
+				hostResult = s.fastForwardSoloIntegration(ctx, db, &run, verify, claimed.Node, gitState, upstream, nil)
 				if hostResult.primaryHead != "" {
 					gitState.PrimaryHead = hostResult.primaryHead
 				}
@@ -775,18 +801,21 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 		var verifyExecErr string
 		var integrationResult soloIntegrationResult
 		if outcome == OutcomeSuccess && integrating {
-			state, err := runner.InspectWorktreeForIntegration(*run.Worktree)
+			upstream := runner.FetchPrimaryUpstream(ctx, workspaceRoot)
+			state, err := runner.InspectWorktreeForIntegrationWithUpstream(*run.Worktree, upstream)
 			switch {
 			case err != nil:
 				integrationResult = soloIntegrationResult{status: "rejected", reason: fmt.Sprintf("inspect integration worktree: %v", err)}
+			case state.Status == "noop":
+				integrationResult = soloIntegrationResult{status: "skipped", reason: state.Reason, receiptIDs: run.Worktree.IntegrationReceiptIDs}
 			case state.Status != "ready":
 				integrationResult = soloIntegrationResult{status: "rejected", reason: state.Reason}
 			default:
-				integrationResult = s.fastForwardSoloIntegration(ctx, db, &run, verify, claimed.Node, state, agentRefs)
+				integrationResult = s.fastForwardSoloIntegration(ctx, db, &run, verify, claimed.Node, state, upstream, agentRefs)
 			}
 			receiptIDs = integrationResult.receiptIDs
 			switch integrationResult.status {
-			case "pass":
+			case "pass", "skipped":
 				summary = integrationResult.reason
 			case string(workflow.WorkMergePending):
 				summary = integrationResult.reason
@@ -858,7 +887,7 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 				NextSteps:    nextSteps,
 				EvidenceRefs: sanitized.Refs,
 			}
-			adv, advErr := s.Workflow.SubmitNodeResult(ctx, workflow.SubmitNodeResultInput{
+			submitIn := workflow.SubmitNodeResultInput{
 				WorkspaceRoot:  workspaceRoot,
 				WorkItemID:     run.WorkItemID,
 				NodeID:         claimed.Node.ID,
@@ -868,7 +897,16 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 				ReceiptID:      receiptID,
 				EvidenceRefs:   sanitized.Refs,
 				Handoff:        turnHandoff,
-			})
+			}
+			var adv workflow.AdvanceNodeResult
+			var advErr error
+			if integrationResult.status == "skipped" {
+				turnHandoff.Status = "skipped"
+				submitIn.Status = "skipped"
+				adv, advErr = s.Workflow.SkipIntegrationNode(ctx, submitIn)
+			} else {
+				adv, advErr = s.Workflow.SubmitNodeResult(ctx, submitIn)
+			}
 			if advErr != nil {
 				outcome = OutcomeBlocked
 				failureClass = "runtime-error"
@@ -882,6 +920,10 @@ func (s *SoloService) executeLoop(ctx context.Context, workspaceRoot string, run
 					finalNote = adv.Reason
 					if integrating {
 						finalNote = summary
+						if integrationResult.status == "skipped" && isolated {
+							run.Worktree.Integrated = true
+							run.Worktree.IntegrationError = ""
+						}
 					}
 				case workflow.DecisionRetry:
 					outcome = OutcomeBlocked

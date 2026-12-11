@@ -311,6 +311,7 @@ printf '{"outcome":"success","summary":"ok","selfReport":{"progressMade":true}}'
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("CODEX_HOME", t.TempDir())
 	t.Setenv("JTAO_CODEX_SANDBOX", "")
+	t.Setenv("JTAO_CODEX_FAST", "")
 	ws := t.TempDir()
 
 	res, err := (CodexRunner{}).RunTurn(context.Background(), RunTurnInput{
@@ -374,6 +375,84 @@ printf '{"outcome":"success","summary":"ok","selfReport":{"progressMade":true}}'
 	}
 	if !strings.Contains(failRes.ErrorExcerpt, "invalid_json_schema") {
 		t.Fatalf("expected ErrorExcerpt to preserve stderr detail, got %q", failRes.ErrorExcerpt)
+	}
+}
+
+func TestCodexRunnerDisablesFastModeByDefault(t *testing.T) {
+	binDir := t.TempDir()
+	fakeCodex := filepath.Join(binDir, "codex")
+	script := `#!/bin/sh
+out=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--output-last-message" ]; then
+    out="$arg"
+  fi
+  prev="$arg"
+done
+printf '{"outcome":"success","summary":"ok","selfReport":{"progressMade":true}}' > "$out"
+`
+	if err := os.WriteFile(fakeCodex, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("CODEX_HOME", t.TempDir())
+	t.Setenv("JTAO_CODEX_FAST", "")
+	ws := t.TempDir()
+
+	hasDisableFastMode := func(args []string) bool {
+		for i := 0; i+1 < len(args); i++ {
+			if args[i] == "--disable" && args[i+1] == "fast_mode" {
+				return true
+			}
+		}
+		return false
+	}
+
+	resDefault, err := (CodexRunner{}).RunTurn(context.Background(), RunTurnInput{
+		WorkspaceRoot: ws,
+		ExecutionCwd:  ws,
+		UserPrompt:    "hello",
+	})
+	if err != nil {
+		t.Fatalf("default RunTurn error: %v", err)
+	}
+	if !hasDisableFastMode(resDefault.Args) {
+		t.Fatalf("expected --disable fast_mode by default, got %v", resDefault.Args)
+	}
+
+	for _, envVal := range []string{"1", "inherit"} {
+		resEnv, err := (CodexRunner{}).RunTurn(context.Background(), RunTurnInput{
+			WorkspaceRoot: ws,
+			ExecutionCwd:  ws,
+			UserPrompt:    "hello",
+			Env:           append(os.Environ(), "JTAO_CODEX_FAST="+envVal),
+		})
+		if err != nil {
+			t.Fatalf("RunTurn with JTAO_CODEX_FAST=%s error: %v", envVal, err)
+		}
+		if hasDisableFastMode(resEnv.Args) {
+			t.Fatalf("did not expect --disable fast_mode when JTAO_CODEX_FAST=%s: %v", envVal, resEnv.Args)
+		}
+	}
+
+	for _, extraArgs := range [][]string{
+		{"--enable", "fast_mode"},
+		{"-c", `service_tier="priority"`},
+	} {
+		resExtra, err := (CodexRunner{}).RunTurn(context.Background(), RunTurnInput{
+			WorkspaceRoot: ws,
+			ExecutionCwd:  ws,
+			UserPrompt:    "hello",
+			ExtraArgs:     extraArgs,
+		})
+		if err != nil {
+			t.Fatalf("RunTurn with ExtraArgs=%v error: %v", extraArgs, err)
+		}
+		if hasDisableFastMode(resExtra.Args) {
+			t.Fatalf("did not expect --disable fast_mode when ExtraArgs=%v: %v", extraArgs, resExtra.Args)
+		}
 	}
 }
 

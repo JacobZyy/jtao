@@ -46,6 +46,7 @@ type ResumeRequest struct {
 	RunID              string `json:"runId,omitempty"`
 	Force              bool   `json:"force,omitempty"`
 	IgnoreDependencies bool   `json:"ignoreDependencies,omitempty"`
+	IgnoreConcurrency  bool   `json:"ignoreConcurrency,omitempty"`
 }
 
 // StartRequest starts a background Solo run for an idle WorkItem.
@@ -54,6 +55,7 @@ type StartRequest struct {
 	WorkItemID         string `json:"workItemId"`
 	Provider           string `json:"provider,omitempty"`
 	IgnoreDependencies bool   `json:"ignoreDependencies,omitempty"`
+	IgnoreConcurrency  bool   `json:"ignoreConcurrency,omitempty"`
 }
 
 // ArchiveRequest archives or unarchives a terminal WorkItem.
@@ -99,6 +101,12 @@ type ScanResponse struct {
 	Workspaces []string `json:"workspaces"`
 }
 
+// ConcurrencyConfigRequest updates global and per-workspace execution concurrency limits.
+type ConcurrencyConfigRequest struct {
+	MaxConcurrentRuns         *int `json:"maxConcurrentRuns,omitempty"`
+	MaxConcurrentPerWorkspace *int `json:"maxConcurrentPerWorkspace,omitempty"`
+}
+
 // Server serves the embedded WorkItem progress overview UI, SSE stream, and local control APIs.
 type Server struct {
 	Workflow          *workflow.SQLiteService
@@ -135,6 +143,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/workitems/archive", s.handleArchive)
 	mux.HandleFunc("/api/workitems/log", s.handleWorkItemLog)
 	mux.HandleFunc("/api/workspaces/scan", s.handleScan)
+	mux.HandleFunc("/api/config/concurrency", s.handleConcurrencyConfig)
 	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -237,6 +246,7 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 			RunID:              req.RunID,
 			Force:              req.Force,
 			IgnoreDependencies: req.IgnoreDependencies,
+			IgnoreConcurrency:  req.IgnoreConcurrency,
 			BinaryPath:         s.BinaryPath,
 		})
 	}
@@ -272,6 +282,7 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 			WorkItemID:         req.WorkItemID,
 			Provider:           req.Provider,
 			IgnoreDependencies: req.IgnoreDependencies,
+			IgnoreConcurrency:  req.IgnoreConcurrency,
 			BinaryPath:         s.BinaryPath,
 		})
 	}
@@ -486,6 +497,33 @@ func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
 		Discovered: len(found),
 		Workspaces: found,
 	})
+}
+
+func (s *Server) handleConcurrencyConfig(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, scheduler.InspectConcurrencyStatus(r.Context()))
+	case http.MethodPost:
+		var req ConcurrencyConfigRequest
+		if err := decodeJSONBody(r, &req); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		cfg := scheduler.LoadConcurrencyConfig()
+		if req.MaxConcurrentRuns != nil {
+			cfg.MaxConcurrentRuns = *req.MaxConcurrentRuns
+		}
+		if req.MaxConcurrentPerWorkspace != nil {
+			cfg.MaxConcurrentPerWorkspace = *req.MaxConcurrentPerWorkspace
+		}
+		if _, err := scheduler.SaveConcurrencyConfig(cfg); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, scheduler.InspectConcurrencyStatus(r.Context()))
+	default:
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
 }
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {

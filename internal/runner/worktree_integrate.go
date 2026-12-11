@@ -21,6 +21,9 @@ const (
 	defaultLockWaitTimeout        = 2 * time.Minute
 	defaultLockPollInterval       = 150 * time.Millisecond
 	defaultStaleLockAge           = 15 * time.Minute
+	defaultGitFetchTimeout        = 20 * time.Second
+	defaultGitPushTimeout         = 60 * time.Second
+	maxCherryUpstreamCommits      = 500
 )
 
 // IntegrateWorktreeInput configures commit + rebase-only integration from a source worktree
@@ -52,22 +55,53 @@ type IntegrateWorktreeResult struct {
 
 // WorktreeCommitState reports whether a source worktree is ready for integration.
 type WorktreeCommitState struct {
-	Status      string   `json:"status"` // ready | noop | dirty | rebase-in-progress | merge-commit | invalid-base | runtime-files
-	SourceHead  string   `json:"sourceHead"`
-	Base        string   `json:"base,omitempty"`
-	PrimaryHead string   `json:"primaryHead,omitempty"`
-	Rebased     bool     `json:"rebased,omitempty"`
-	DirtyFiles  []string `json:"dirtyFiles,omitempty"`
-	Reason      string   `json:"reason,omitempty"`
+	Status           string   `json:"status"` // ready | noop | dirty | rebase-in-progress | merge-commit | invalid-base | runtime-files
+	SourceHead       string   `json:"sourceHead"`
+	Base             string   `json:"base,omitempty"`
+	PrimaryHead      string   `json:"primaryHead,omitempty"`
+	Rebased          bool     `json:"rebased,omitempty"`
+	UpstreamRef      string   `json:"upstreamRef,omitempty"`
+	UpstreamHead     string   `json:"upstreamHead,omitempty"`
+	UpstreamBehind   int      `json:"upstreamBehind,omitempty"`
+	UpstreamDiverged bool     `json:"upstreamDiverged,omitempty"`
+	DirtyFiles       []string `json:"dirtyFiles,omitempty"`
+	Reason           string   `json:"reason,omitempty"`
+}
+
+// PrimaryUpstreamState captures the primary branch's remote-tracking relationship
+// after a best-effort fetch of its upstream ref.
+type PrimaryUpstreamState struct {
+	Branch       string
+	PrimaryHead  string
+	Remote       string
+	RemoteBranch string
+	UpstreamRef  string
+	UpstreamHead string
+	MergeBase    string
+	BehindCount  int
+	AheadCount   int
+	Diverged     bool
+	FetchError   string
+}
+
+// WorktreeRebaseResult reports the outcome of a host-driven linear rebase inside a worktree.
+type WorktreeRebaseResult struct {
+	Status        string   `json:"status"` // rebased | up-to-date | conflict | failed
+	NewHead       string   `json:"newHead,omitempty"`
+	TargetRef     string   `json:"targetRef,omitempty"`
+	TargetHead    string   `json:"targetHead,omitempty"`
+	ConflictFiles []string `json:"conflictFiles,omitempty"`
+	Detail        string   `json:"detail,omitempty"`
 }
 
 // PushWorktreeResult reports the outcome of pushing a repository's primary worktree branch.
 type PushWorktreeResult struct {
-	PrimaryWorktree string `json:"primaryWorktree"`
-	Branch          string `json:"branch"`
-	Remote          string `json:"remote,omitempty"`
-	AlreadyUpToDate bool   `json:"alreadyUpToDate"`
-	Output          string `json:"output,omitempty"`
+	PrimaryWorktree     string `json:"primaryWorktree"`
+	Branch              string `json:"branch"`
+	Remote              string `json:"remote,omitempty"`
+	AlreadyUpToDate     bool   `json:"alreadyUpToDate"`
+	RebasedOntoUpstream bool   `json:"rebasedOntoUpstream,omitempty"`
+	Output              string `json:"output,omitempty"`
 }
 
 // PrimaryGitSync describes the local push/sync status of a repository's primary worktree
@@ -129,22 +163,71 @@ func InspectPrimaryGitSync(workspacePath string) PrimaryGitSync {
 	return sync
 }
 
-// IsCommitPushed reports whether commitSHA is already contained in remoteRef locally.
+// IsCommitPushed reports whether commitSHA (or a patch-equivalent commit produced by
+// rebase/cherry-pick) is already contained in remoteRef locally.
 func IsCommitPushed(primaryDir, commitSHA, remoteRef string) bool {
-	if strings.TrimSpace(primaryDir) == "" || strings.TrimSpace(commitSHA) == "" || strings.TrimSpace(remoteRef) == "" {
-		return false
-	}
-	_, err := runGit(primaryDir, "merge-base", "--is-ancestor", commitSHA, remoteRef)
-	return err == nil
+	return isCommitContainedInRef(primaryDir, commitSHA, remoteRef)
 }
 
-// IsCommitOnHead reports whether commitSHA is reachable from the primary worktree's current HEAD.
+// IsCommitOnHead reports whether commitSHA (or a patch-equivalent commit produced by
+// rebase/cherry-pick) is reachable from the primary worktree's current HEAD.
 func IsCommitOnHead(primaryDir, commitSHA string) bool {
-	if strings.TrimSpace(primaryDir) == "" || strings.TrimSpace(commitSHA) == "" {
+	return isCommitContainedInRef(primaryDir, commitSHA, "HEAD")
+}
+
+func isCommitContainedInRef(primaryDir, commitSHA, targetRef string) bool {
+	primaryDir = strings.TrimSpace(primaryDir)
+	commitSHA = strings.TrimSpace(commitSHA)
+	targetRef = strings.TrimSpace(targetRef)
+	if primaryDir == "" || commitSHA == "" || targetRef == "" {
 		return false
 	}
-	_, err := runGit(primaryDir, "merge-base", "--is-ancestor", commitSHA, "HEAD")
-	return err == nil
+	if _, err := runGit(primaryDir, "merge-base", "--is-ancestor", commitSHA, targetRef); err == nil {
+		return true
+	}
+	return isPatchEquivalentInRef(primaryDir, commitSHA, targetRef)
+}
+
+func isPatchEquivalentInRef(primaryDir, commitSHA, targetRef string) bool {
+	resolvedSHA, err := runGit(primaryDir, "rev-parse", "--verify", "--quiet", commitSHA+"^{commit}")
+	if err != nil {
+		return false
+	}
+	resolvedSHA = strings.TrimSpace(resolvedSHA)
+	if resolvedSHA == "" {
+		return false
+	}
+
+	limitArg := fmt.Sprintf("--max-count=%d", maxCherryUpstreamCommits+1)
+	countOut, err := runGit(primaryDir, "rev-list", "--count", limitArg, resolvedSHA+".."+targetRef)
+	if err != nil {
+		return false
+	}
+	var upstreamCount int
+	if _, scanErr := fmt.Sscanf(strings.TrimSpace(countOut), "%d", &upstreamCount); scanErr != nil {
+		return false
+	}
+	if upstreamCount <= 0 || upstreamCount > maxCherryUpstreamCommits {
+		return false
+	}
+
+	args := []string{"cherry", targetRef, resolvedSHA}
+	if parentSHA, pErr := runGit(primaryDir, "rev-parse", "--verify", "--quiet", resolvedSHA+"^"); pErr == nil {
+		if trimmedParent := strings.TrimSpace(parentSHA); trimmedParent != "" {
+			args = append(args, trimmedParent)
+		}
+	}
+	out, err := runGitRaw(primaryDir, args...)
+	if err != nil {
+		return false
+	}
+	want := "- " + resolvedSHA
+	for _, line := range strings.Split(out, "\n") {
+		if strings.TrimSpace(line) == want {
+			return true
+		}
+	}
+	return false
 }
 
 // ResolvePrimaryWorktree returns the repository's primary (main) worktree directory
@@ -170,13 +253,98 @@ func ResolvePrimaryWorktree(dir string) (string, error) {
 	return "", fmt.Errorf("primary worktree not found for %s", trimmed)
 }
 
+// FetchPrimaryUpstream performs a best-effort fetch of the primary branch's
+// upstream tracking branch (if any) and summarizes ahead/behind/diverged counts.
+func FetchPrimaryUpstream(ctx context.Context, workspacePath string) PrimaryUpstreamState {
+	primaryDir, err := ResolvePrimaryWorktree(workspacePath)
+	if err != nil {
+		return PrimaryUpstreamState{}
+	}
+	branch, primaryHead, err := readPrimaryWorktreeHead(primaryDir)
+	if err != nil {
+		return PrimaryUpstreamState{}
+	}
+	state := PrimaryUpstreamState{
+		Branch:      branch,
+		PrimaryHead: primaryHead,
+	}
+
+	if upstream, uErr := runGit(primaryDir, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"); uErr == nil && strings.TrimSpace(upstream) != "" {
+		upstream = strings.TrimSpace(upstream)
+		state.UpstreamRef = upstream
+		if slash := strings.IndexByte(upstream, '/'); slash > 0 && slash+1 < len(upstream) {
+			state.Remote = upstream[:slash]
+			state.RemoteBranch = upstream[slash+1:]
+		}
+	} else {
+		originRef := "refs/remotes/origin/" + branch
+		if _, vErr := runGit(primaryDir, "rev-parse", "--verify", "--quiet", originRef); vErr == nil {
+			state.Remote = "origin"
+			state.RemoteBranch = branch
+			state.UpstreamRef = originRef
+		}
+	}
+
+	if state.UpstreamRef == "" {
+		return state
+	}
+
+	if state.Remote != "" && state.RemoteBranch != "" {
+		env := append(BuildAugmentedEnv(os.Environ(), ""), "GIT_TERMINAL_PROMPT=0")
+		proc := ExecProcessGroup(ctx, "git", []string{"fetch", "--no-tags", "--quiet", state.Remote, state.RemoteBranch}, primaryDir, env, defaultGitFetchTimeout)
+		if proc.StartFailed || proc.TimedOut || proc.Aborted || proc.ExitCode != 0 {
+			detail := strings.TrimSpace(strings.TrimSpace(proc.Stdout) + "\n" + strings.TrimSpace(proc.Stderr))
+			if detail == "" && proc.Err != nil {
+				detail = proc.Err.Error()
+			}
+			state.FetchError = detail
+		}
+	}
+
+	upstreamHead, err := runGit(primaryDir, "rev-parse", "--verify", "--quiet", state.UpstreamRef+"^{commit}")
+	if err != nil || strings.TrimSpace(upstreamHead) == "" {
+		return state
+	}
+	state.UpstreamHead = strings.TrimSpace(upstreamHead)
+
+	if count, ok := readGitRevCount(primaryDir, primaryHead+".."+state.UpstreamHead); ok {
+		state.BehindCount = count
+	}
+	if count, ok := readGitRevCount(primaryDir, state.UpstreamHead+".."+primaryHead); ok {
+		state.AheadCount = count
+	}
+	if mb, mbErr := worktreeMergeBase(primaryDir, primaryHead, state.UpstreamHead); mbErr == nil {
+		state.MergeBase = mb
+	}
+	state.Diverged = state.BehindCount > 0 && state.AheadCount > 0
+	return state
+}
+
+func readGitRevCount(dir, revRange string) (int, bool) {
+	out, err := runGit(dir, "rev-list", "--count", revRange)
+	if err != nil {
+		return 0, false
+	}
+	var count int
+	if _, scanErr := fmt.Sscanf(strings.TrimSpace(out), "%d", &count); scanErr != nil || count < 0 {
+		return 0, false
+	}
+	return count, true
+}
+
 // PushPrimaryWorktree runs `git push` from the repository's primary (main) worktree
 // on its currently checked-out branch. When no upstream is configured yet, it uses
-// `git push -u origin <branch>` if an `origin` remote exists.
+// `git push -u origin <branch>` if an `origin` remote exists. If the remote branch
+// moved ahead cleanly without conflicts, it acquires the integration lock, fetches,
+// rebases locally, and retries the push automatically.
 func PushPrimaryWorktree(ctx context.Context, workspacePath string) (PushWorktreeResult, error) {
 	primaryDir, err := ResolvePrimaryWorktree(workspacePath)
 	if err != nil {
 		return PushWorktreeResult{}, err
+	}
+	commonDir, err := ResolveGitCommonDir(primaryDir)
+	if err != nil {
+		return PushWorktreeResult{}, fmt.Errorf("resolve git common dir: %w", err)
 	}
 
 	branch, err := runGit(primaryDir, "symbolic-ref", "--quiet", "--short", "HEAD")
@@ -184,40 +352,119 @@ func PushPrimaryWorktree(ctx context.Context, workspacePath string) (PushWorktre
 		return PushWorktreeResult{}, fmt.Errorf("primary worktree %s is on a detached HEAD; checkout a branch before pushing", primaryDir)
 	}
 
+	lockDir := filepath.Join(commonDir, DefaultIntegrationLockName)
+	releaseLock, err := acquireIntegrationLock(ctx, lockDir, "push:"+branch, primaryDir, defaultLockWaitTimeout)
+	if err != nil {
+		return PushWorktreeResult{}, fmt.Errorf("acquire integration lock: %w", err)
+	}
+	defer releaseLock()
+
 	var pushArgs []string
 	remote := ""
+	remoteBranch := ""
+	upstreamRef := ""
 	if upstream, uErr := runGit(primaryDir, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"); uErr == nil && strings.TrimSpace(upstream) != "" {
+		upstream = strings.TrimSpace(upstream)
 		pushArgs = []string{"push"}
+		upstreamRef = upstream
 		if slash := strings.IndexByte(upstream, '/'); slash > 0 {
 			remote = upstream[:slash]
+			if slash+1 < len(upstream) {
+				remoteBranch = upstream[slash+1:]
+			}
 		}
 	} else {
 		if _, rErr := runGit(primaryDir, "remote", "get-url", "origin"); rErr != nil {
 			return PushWorktreeResult{}, fmt.Errorf("branch %s has no upstream tracking branch and no origin remote is configured", branch)
 		}
 		remote = "origin"
+		remoteBranch = branch
+		upstreamRef = "refs/remotes/origin/" + branch
 		pushArgs = []string{"push", "-u", "origin", branch}
 	}
 
-	env := BuildAugmentedEnv(os.Environ(), "")
-	proc := ExecProcessGroup(ctx, "git", pushArgs, primaryDir, env, 60*time.Second)
-	combined := strings.TrimSpace(strings.TrimSpace(proc.Stdout) + "\n" + strings.TrimSpace(proc.Stderr))
-	if proc.StartFailed || proc.TimedOut || proc.Aborted || proc.ExitCode != 0 {
-		detail := combined
-		if detail == "" && proc.Err != nil {
-			detail = proc.Err.Error()
+	env := append(BuildAugmentedEnv(os.Environ(), ""), "GIT_TERMINAL_PROMPT=0")
+	runPush := func() (string, error) {
+		proc := ExecProcessGroup(ctx, "git", pushArgs, primaryDir, env, defaultGitPushTimeout)
+		combined := strings.TrimSpace(strings.TrimSpace(proc.Stdout) + "\n" + strings.TrimSpace(proc.Stderr))
+		if proc.StartFailed || proc.TimedOut || proc.Aborted || proc.ExitCode != 0 {
+			detail := combined
+			if detail == "" && proc.Err != nil {
+				detail = proc.Err.Error()
+			}
+			return combined, fmt.Errorf("git %s failed in %s: %s", strings.Join(pushArgs, " "), primaryDir, detail)
 		}
-		return PushWorktreeResult{}, fmt.Errorf("git %s failed in %s: %s", strings.Join(pushArgs, " "), primaryDir, detail)
+		return combined, nil
+	}
+
+	combined, pushErr := runPush()
+	rebasedOntoUpstream := false
+	if pushErr != nil && isNonFastForwardPushError(combined) && remote != "" && remoteBranch != "" {
+		if hasTrackedDirtyChanges(primaryDir) {
+			return PushWorktreeResult{}, fmt.Errorf("git push rejected (remote %s is ahead) and primary worktree %s has uncommitted tracked changes; commit or stash them before pushing", upstreamRef, primaryDir)
+		}
+		fetchProc := ExecProcessGroup(ctx, "git", []string{"fetch", "--no-tags", "--quiet", remote, remoteBranch}, primaryDir, env, defaultGitFetchTimeout)
+		if fetchProc.StartFailed || fetchProc.TimedOut || fetchProc.Aborted || fetchProc.ExitCode != 0 {
+			fetchDetail := strings.TrimSpace(strings.TrimSpace(fetchProc.Stdout) + "\n" + strings.TrimSpace(fetchProc.Stderr))
+			if fetchDetail == "" && fetchProc.Err != nil {
+				fetchDetail = fetchProc.Err.Error()
+			}
+			return PushWorktreeResult{}, fmt.Errorf("git push rejected and fetch %s %s failed: %s", remote, remoteBranch, fetchDetail)
+		}
+
+		rebaseTarget := upstreamRef
+		if _, vErr := runGit(primaryDir, "rev-parse", "--verify", "--quiet", rebaseTarget+"^{commit}"); vErr != nil {
+			rebaseTarget = "FETCH_HEAD"
+		}
+		if rebaseOut, rebaseErr := runGit(primaryDir, "rebase", "--no-autostash", rebaseTarget); rebaseErr != nil {
+			conflictFiles := listConflictedFiles(primaryDir)
+			if len(conflictFiles) == 0 {
+				conflictFiles = parseConflictFilesFromOutput(rebaseOut + "\n" + rebaseErr.Error())
+			}
+			_, _ = runGit(primaryDir, "rebase", "--abort")
+			if len(conflictFiles) > 0 {
+				return PushWorktreeResult{}, fmt.Errorf("git push rejected (remote ahead) and auto-rebase onto %s conflicted in %s: %v", upstreamRef, strings.Join(conflictFiles, ", "), rebaseErr)
+			}
+			return PushWorktreeResult{}, fmt.Errorf("git push rejected (remote ahead) and auto-rebase onto %s failed: %v", upstreamRef, rebaseErr)
+		}
+
+		combined, pushErr = runPush()
+		if pushErr != nil {
+			return PushWorktreeResult{}, pushErr
+		}
+		rebasedOntoUpstream = true
+	} else if pushErr != nil {
+		return PushWorktreeResult{}, pushErr
 	}
 
 	upToDate := strings.Contains(strings.ToLower(combined), "everything up-to-date")
 	return PushWorktreeResult{
-		PrimaryWorktree: primaryDir,
-		Branch:          branch,
-		Remote:          remote,
-		AlreadyUpToDate: upToDate,
-		Output:          combined,
+		PrimaryWorktree:     primaryDir,
+		Branch:              branch,
+		Remote:              remote,
+		AlreadyUpToDate:     upToDate,
+		RebasedOntoUpstream: rebasedOntoUpstream,
+		Output:              combined,
 	}, nil
+}
+
+func isNonFastForwardPushError(output string) bool {
+	lower := strings.ToLower(output)
+	if strings.Contains(lower, "non-fast-forward") || strings.Contains(lower, "fetch first") {
+		return true
+	}
+	return strings.Contains(lower, "rejected") &&
+		(strings.Contains(lower, "behind its remote counterpart") || strings.Contains(lower, "failed to push some refs"))
+}
+
+func hasTrackedDirtyChanges(dir string) bool {
+	if _, err := runGit(dir, "diff", "--quiet"); err != nil {
+		return true
+	}
+	if _, err := runGit(dir, "diff", "--cached", "--quiet"); err != nil {
+		return true
+	}
+	return false
 }
 
 type integrationLockOwner struct {
@@ -232,12 +479,18 @@ type integrationLockOwner struct {
 // InspectWorktreeCommitState checks the worktree and its commits since initialHead.
 // A ready result pins the source commit that can be passed to FastForwardPrimaryFromWorktree.
 func InspectWorktreeCommitState(sourceDir, initialHead string) (WorktreeCommitState, error) {
-	return inspectWorktreeCommitState(sourceDir, initialHead, "")
+	return inspectWorktreeCommitState(sourceDir, initialHead, "", PrimaryUpstreamState{})
 }
 
 // InspectWorktreeForIntegration checks only task commits, excluding primary commits
 // already incorporated by a rebase.
 func InspectWorktreeForIntegration(h WorktreeHandle) (WorktreeCommitState, error) {
+	return InspectWorktreeForIntegrationWithUpstream(h, PrimaryUpstreamState{})
+}
+
+// InspectWorktreeForIntegrationWithUpstream checks task commits against both the
+// local primary HEAD and any fetched remote upstream state.
+func InspectWorktreeForIntegrationWithUpstream(h WorktreeHandle, upstream PrimaryUpstreamState) (WorktreeCommitState, error) {
 	primaryDir, err := ResolvePrimaryWorktree(h.Path)
 	if err != nil {
 		return WorktreeCommitState{}, err
@@ -246,10 +499,10 @@ func InspectWorktreeForIntegration(h WorktreeHandle) (WorktreeCommitState, error
 	if err != nil {
 		return WorktreeCommitState{}, fmt.Errorf("read primary HEAD: %w", err)
 	}
-	return inspectWorktreeCommitState(h.Path, h.InitialHead, primaryHead)
+	return inspectWorktreeCommitState(h.Path, h.InitialHead, primaryHead, upstream)
 }
 
-func inspectWorktreeCommitState(sourceDir, initialHead, primaryHead string) (WorktreeCommitState, error) {
+func inspectWorktreeCommitState(sourceDir, initialHead, primaryHead string, upstream PrimaryUpstreamState) (WorktreeCommitState, error) {
 	if strings.TrimSpace(sourceDir) == "" {
 		return WorktreeCommitState{}, fmt.Errorf("source worktree path is required")
 	}
@@ -289,6 +542,20 @@ func inspectWorktreeCommitState(sourceDir, initialHead, primaryHead string) (Wor
 				base, ancestor = shared, true
 				state.Rebased = true
 			}
+		}
+	}
+	if upstream.BehindCount > 0 && upstream.UpstreamHead != "" {
+		state.UpstreamRef = upstream.UpstreamRef
+		state.UpstreamHead = upstream.UpstreamHead
+		state.UpstreamBehind = upstream.BehindCount
+		state.UpstreamDiverged = upstream.Diverged
+		onUpstream, uErr := gitCommitIsAncestor(sourceDir, upstream.UpstreamHead, sourceHead)
+		if uErr != nil {
+			return state, uErr
+		}
+		if onUpstream {
+			base, ancestor = upstream.UpstreamHead, true
+			state.Rebased = true
 		}
 	}
 	state.Base = base
@@ -343,6 +610,175 @@ func inspectWorktreeCommitState(sourceDir, initialHead, primaryHead string) (Wor
 	return state, nil
 }
 
+// WorktreeNeedsRebase reports whether sourceDir's HEAD needs a rebase onto the remote
+// upstream (when ahead of primary) or onto the primary branch HEAD.
+func WorktreeNeedsRebase(sourceDir string, state WorktreeCommitState, upstream PrimaryUpstreamState) bool {
+	if upstream.BehindCount > 0 && strings.TrimSpace(upstream.UpstreamHead) != "" {
+		onUpstream, err := gitCommitIsAncestor(sourceDir, upstream.UpstreamHead, state.SourceHead)
+		if err != nil || !onUpstream {
+			return true
+		}
+		if upstream.Diverged {
+			return !allLocalCommitsContainedInRef(sourceDir, upstream.MergeBase, upstream.PrimaryHead, state.SourceHead)
+		}
+		return false
+	}
+	if strings.TrimSpace(state.PrimaryHead) == "" {
+		return false
+	}
+	onPrimary, err := gitCommitIsAncestor(sourceDir, state.PrimaryHead, state.SourceHead)
+	return err != nil || !onPrimary
+}
+
+// RebaseWorktreeOntoTarget linearly rebases the worktree onto the latest remote upstream
+// (preserving any unpushed local primary commits when diverged) or onto primary HEAD.
+// On any conflict or failure, it aborts cleanly and restores the original source HEAD.
+func RebaseWorktreeOntoTarget(sourceDir string, state WorktreeCommitState, upstream PrimaryUpstreamState) WorktreeRebaseResult {
+	origHead := strings.TrimSpace(state.SourceHead)
+	if strings.TrimSpace(sourceDir) == "" || origHead == "" {
+		return WorktreeRebaseResult{Status: "failed", Detail: "source worktree and HEAD are required for rebase"}
+	}
+
+	var rebaseOut string
+	var rebaseErr error
+	targetRef := "primary HEAD"
+	targetHead := strings.TrimSpace(state.PrimaryHead)
+
+	if upstream.BehindCount > 0 && strings.TrimSpace(upstream.UpstreamHead) != "" {
+		targetRef = upstream.UpstreamRef
+		targetHead = strings.TrimSpace(upstream.UpstreamHead)
+
+		onUpstream, err := gitCommitIsAncestor(sourceDir, targetHead, origHead)
+		if err != nil {
+			return WorktreeRebaseResult{Status: "failed", TargetRef: targetRef, TargetHead: targetHead, Detail: err.Error()}
+		}
+		if onUpstream {
+			if !upstream.Diverged || allLocalCommitsContainedInRef(sourceDir, upstream.MergeBase, upstream.PrimaryHead, origHead) {
+				return WorktreeRebaseResult{Status: "up-to-date", NewHead: origHead, TargetRef: targetRef, TargetHead: targetHead}
+			}
+		}
+
+		if !upstream.Diverged {
+			rebaseOut, rebaseErr = runGit(sourceDir, "rebase", "--onto", targetHead, state.Base, origHead)
+		} else {
+			if strings.TrimSpace(upstream.MergeBase) == "" {
+				return WorktreeRebaseResult{
+					Status:     "failed",
+					TargetRef:  targetRef,
+					TargetHead: targetHead,
+					Detail:     "diverged primary and upstream branches have no common merge-base",
+				}
+			}
+			primaryOnSource, pErr := gitCommitIsAncestor(sourceDir, upstream.PrimaryHead, origHead)
+			if pErr != nil {
+				return WorktreeRebaseResult{Status: "failed", TargetRef: targetRef, TargetHead: targetHead, Detail: pErr.Error()}
+			}
+			if primaryOnSource {
+				rebaseOut, rebaseErr = runGit(sourceDir, "rebase", "--onto", targetHead, upstream.MergeBase, origHead)
+			} else {
+				rebaseOut, rebaseErr = runGit(sourceDir, "checkout", "--detach", upstream.PrimaryHead)
+				if rebaseErr == nil {
+					rebaseOut, rebaseErr = runGit(sourceDir, "rebase", "--onto", targetHead, upstream.MergeBase, upstream.PrimaryHead)
+				}
+				if rebaseErr == nil {
+					var syncedPrimary string
+					syncedPrimary, rebaseErr = runGit(sourceDir, "rev-parse", "HEAD")
+					if rebaseErr == nil {
+						rebaseOut, rebaseErr = runGit(sourceDir, "rebase", "--onto", syncedPrimary, state.Base, origHead)
+					}
+				}
+			}
+		}
+	} else {
+		if targetHead == "" {
+			return WorktreeRebaseResult{Status: "up-to-date", NewHead: origHead, TargetRef: targetRef}
+		}
+		onPrimary, err := gitCommitIsAncestor(sourceDir, targetHead, origHead)
+		if err != nil {
+			return WorktreeRebaseResult{Status: "failed", TargetRef: targetRef, TargetHead: targetHead, Detail: err.Error()}
+		}
+		if onPrimary {
+			return WorktreeRebaseResult{Status: "up-to-date", NewHead: origHead, TargetRef: targetRef, TargetHead: targetHead}
+		}
+		rebaseOut, rebaseErr = runGit(sourceDir, "rebase", "--onto", targetHead, state.Base, origHead)
+	}
+
+	if rebaseErr != nil {
+		conflictFiles := listConflictedFiles(sourceDir)
+		if len(conflictFiles) == 0 {
+			conflictFiles = parseConflictFilesFromOutput(rebaseOut + "\n" + rebaseErr.Error())
+		}
+		_, _ = runGit(sourceDir, "rebase", "--abort")
+		_, _ = runGit(sourceDir, "checkout", "--detach", origHead)
+
+		detail := strings.TrimSpace(rebaseOut)
+		if detail == "" {
+			detail = rebaseErr.Error()
+		}
+		if len(conflictFiles) > 0 || isRebaseConflictText(rebaseOut+"\n"+rebaseErr.Error()) {
+			return WorktreeRebaseResult{
+				Status:        "conflict",
+				TargetRef:     targetRef,
+				TargetHead:    targetHead,
+				ConflictFiles: conflictFiles,
+				Detail:        detail,
+			}
+		}
+		return WorktreeRebaseResult{
+			Status:     "failed",
+			TargetRef:  targetRef,
+			TargetHead: targetHead,
+			Detail:     detail,
+		}
+	}
+
+	newHead, err := runGit(sourceDir, "rev-parse", "HEAD")
+	if err != nil {
+		return WorktreeRebaseResult{Status: "failed", TargetRef: targetRef, TargetHead: targetHead, Detail: fmt.Sprintf("read rebased HEAD: %v", err)}
+	}
+	return WorktreeRebaseResult{
+		Status:     "rebased",
+		NewHead:    newHead,
+		TargetRef:  targetRef,
+		TargetHead: targetHead,
+	}
+}
+
+func isRebaseConflictText(raw string) bool {
+	lower := strings.ToLower(raw)
+	return strings.Contains(lower, "conflict") || strings.Contains(lower, "could not apply")
+}
+
+func allLocalCommitsContainedInRef(dir, mergeBase, localHead, targetRef string) bool {
+	if strings.TrimSpace(mergeBase) == "" || strings.TrimSpace(localHead) == "" || strings.TrimSpace(targetRef) == "" {
+		return false
+	}
+	out, err := runGitRaw(dir, "cherry", targetRef, localHead, mergeBase)
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "+ ") {
+			return false
+		}
+	}
+	return true
+}
+
+func countUnmergedLocalCommits(dir, mergeBase, localHead, upstreamHead string) (int, error) {
+	out, err := runGitRaw(dir, "cherry", upstreamHead, localHead, mergeBase)
+	if err != nil {
+		return 0, err
+	}
+	count := 0
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "+ ") {
+			count++
+		}
+	}
+	return count, nil
+}
+
 func worktreeMergeBase(dir, a, b string) (string, error) {
 	base, err := runGit(dir, "merge-base", a, b)
 	var exitErr *exec.ExitError
@@ -355,6 +791,15 @@ func worktreeMergeBase(dir, a, b string) (string, error) {
 // FastForwardPrimaryFromWorktree advances the primary worktree to a verified source commit.
 // A stale base or dirty-primary result leaves the source available for another attempt.
 func FastForwardPrimaryFromWorktree(ctx context.Context, sourceDir, sourceHead, workItemID string) (IntegrateWorktreeResult, error) {
+	return AdvancePrimaryFromWorktree(ctx, sourceDir, sourceHead, workItemID, "", "")
+}
+
+// AdvancePrimaryFromWorktree advances the primary worktree to a verified source commit.
+// When expectedPrimaryHead and upstreamHead are provided for a diverged upstream sync
+// where sourceHead linearly incorporates both upstreamHead and all unpushed local primary
+// commits, it atomically advances the primary branch via `git reset --merge` after
+// verifying working-tree safety.
+func AdvancePrimaryFromWorktree(ctx context.Context, sourceDir, sourceHead, workItemID, expectedPrimaryHead, upstreamHead string) (IntegrateWorktreeResult, error) {
 	primaryDir, err := ResolvePrimaryWorktree(sourceDir)
 	if err != nil {
 		return IntegrateWorktreeResult{}, err
@@ -375,8 +820,14 @@ func FastForwardPrimaryFromWorktree(ctx context.Context, sourceDir, sourceHead, 
 	defer releaseLock()
 
 	result, err := inspectFastForwardTarget(primaryDir, commit)
-	if err != nil || result.Status != "" {
+	if err != nil {
 		return result, err
+	}
+	if result.Status != "" {
+		if result.Status == "stale-base" && isVerifiedDivergedSync(primaryDir, result.PrimaryHeadBefore, commit, expectedPrimaryHead, upstreamHead) {
+			return advanceDivergedPrimary(ctx, primaryDir, commit, result)
+		}
+		return result, nil
 	}
 	if len(result.DirtyFiles) > 0 {
 		overlap, err := integrationPathsOverlap(primaryDir, result.PrimaryHeadBefore, commit, result.DirtyFiles)
@@ -420,6 +871,116 @@ func FastForwardPrimaryFromWorktree(ctx context.Context, sourceDir, sourceHead, 
 		return latest, nil
 	}
 	return latest, fmt.Errorf("fast-forward primary worktree: %w", advanceErr)
+}
+
+func isVerifiedDivergedSync(primaryDir, primaryHead, commit, expectedPrimaryHead, upstreamHead string) bool {
+	if strings.TrimSpace(expectedPrimaryHead) == "" || primaryHead != strings.TrimSpace(expectedPrimaryHead) {
+		return false
+	}
+	upstreamHead = strings.TrimSpace(upstreamHead)
+	if upstreamHead == "" {
+		return false
+	}
+	onUpstream, err := gitCommitIsAncestor(primaryDir, upstreamHead, commit)
+	if err != nil || !onUpstream {
+		return false
+	}
+	mergeBase, err := worktreeMergeBase(primaryDir, primaryHead, upstreamHead)
+	if err != nil || mergeBase == "" {
+		return false
+	}
+	primaryAnc, err := gitCommitIsAncestor(primaryDir, primaryHead, upstreamHead)
+	if err != nil || primaryAnc {
+		return false
+	}
+	upstreamAnc, err := gitCommitIsAncestor(primaryDir, upstreamHead, primaryHead)
+	if err != nil || upstreamAnc {
+		return false
+	}
+	unmergedLocalCount, err := countUnmergedLocalCommits(primaryDir, mergeBase, primaryHead, upstreamHead)
+	if err != nil {
+		return false
+	}
+	if unmergedLocalCount > 0 && commit == upstreamHead {
+		return false
+	}
+	replayedCount, ok := readGitRevCount(primaryDir, upstreamHead+".."+commit)
+	if !ok || replayedCount < unmergedLocalCount {
+		return false
+	}
+	return true
+}
+
+func advanceDivergedPrimary(ctx context.Context, primaryDir, commit string, result IntegrateWorktreeResult) (IntegrateWorktreeResult, error) {
+	staged, err := runGit(primaryDir, "diff", "--cached", "--name-only")
+	if err != nil {
+		return result, fmt.Errorf("inspect primary staged index: %w", err)
+	}
+	if strings.TrimSpace(staged) != "" {
+		result.Status = "dirty-primary"
+		result.Reason = fmt.Sprintf("primary worktree has staged uncommitted changes (%s)", summarizeFileList(result.DirtyFiles))
+		return result, nil
+	}
+	if len(result.DirtyFiles) > 0 {
+		overlap, err := treeDiffPathsOverlap(primaryDir, result.PrimaryHeadBefore, commit, result.DirtyFiles)
+		if err != nil {
+			return result, err
+		}
+		if overlap {
+			result.Status = "dirty-primary"
+			result.Reason = fmt.Sprintf("primary worktree has uncommitted changes that overlap incoming commits (%s)", summarizeFileList(result.DirtyFiles))
+			return result, nil
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	_, advanceErr := runGit(primaryDir, "reset", "--merge", commit)
+	if advanceErr == nil {
+		result.PrimaryHeadAfter, err = runGit(primaryDir, "rev-parse", "HEAD")
+		if err != nil {
+			return result, fmt.Errorf("read primary HEAD after diverged sync: %w", err)
+		}
+		if result.PrimaryHeadAfter == commit {
+			result.Status = "integrated"
+			result.Reason = fmt.Sprintf("rebased %s onto upstream and advanced to %s", result.PrimaryBranch, shortSHA(commit))
+			return result, nil
+		}
+		advanceErr = fmt.Errorf("primary HEAD is %s, expected %s", shortSHA(result.PrimaryHeadAfter), shortSHA(commit))
+	}
+
+	latest, inspectErr := inspectFastForwardTarget(primaryDir, commit)
+	if inspectErr != nil {
+		return result, fmt.Errorf("advance diverged primary worktree: %w", errors.Join(advanceErr, inspectErr))
+	}
+	if len(latest.DirtyFiles) > 0 {
+		latest.Status = "dirty-primary"
+		latest.Reason = fmt.Sprintf("fast-forward refused with uncommitted primary changes: %v", advanceErr)
+		return latest, nil
+	}
+	return latest, fmt.Errorf("advance diverged primary worktree: %w", advanceErr)
+}
+
+func treeDiffPathsOverlap(dir, headA, headB string, dirtyFiles []string) (bool, error) {
+	raw, err := runGitRaw(dir, "diff", "--name-only", "-z", "--no-renames", headA, headB, "--")
+	if err != nil {
+		return false, fmt.Errorf("list diverged diff paths: %w", err)
+	}
+	return pathsOverlapDirtyFiles(raw, dirtyFiles), nil
+}
+
+func pathsOverlapDirtyFiles(nullSeparatedPaths string, dirtyFiles []string) bool {
+	for incoming := range strings.SplitSeq(nullSeparatedPaths, "\x00") {
+		if incoming == "" {
+			continue
+		}
+		for _, dirty := range dirtyFiles {
+			if incoming == dirty || strings.HasPrefix(incoming, dirty+"/") || strings.HasPrefix(dirty, incoming+"/") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func inspectFastForwardTarget(primaryDir, commit string) (IntegrateWorktreeResult, error) {
@@ -493,17 +1054,7 @@ func integrationPathsOverlap(dir, primaryHead, sourceHead string, dirtyFiles []s
 	if err != nil {
 		return false, fmt.Errorf("list incoming commit paths: %w", err)
 	}
-	for incoming := range strings.SplitSeq(raw, "\x00") {
-		if incoming == "" {
-			continue
-		}
-		for _, dirty := range dirtyFiles {
-			if incoming == dirty || strings.HasPrefix(incoming, dirty+"/") || strings.HasPrefix(dirty, incoming+"/") {
-				return true, nil
-			}
-		}
-	}
-	return false, nil
+	return pathsOverlapDirtyFiles(raw, dirtyFiles), nil
 }
 
 // IntegrateWorktree commits any pending worktree edits, acquires the repository integration lock,

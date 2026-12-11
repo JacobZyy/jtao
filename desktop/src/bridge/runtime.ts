@@ -1,4 +1,5 @@
 import type {
+  ConcurrencyStatus,
   OverviewSnapshot,
   PushWorktreeResult,
   ScanResponse,
@@ -153,6 +154,7 @@ export function performWorkItemAction(item: WorkItemProgress, action: WorkItemAc
           workItemId: item.id,
           runId: item.runId,
           ignoreDependencies: true,
+          ignoreConcurrency: true,
         }),
       })
     }
@@ -163,6 +165,7 @@ export function performWorkItemAction(item: WorkItemProgress, action: WorkItemAc
         workspacePath: item.workspacePath,
         workItemId: item.id,
         ignoreDependencies: true,
+        ignoreConcurrency: true,
       }),
     })
   }
@@ -216,5 +219,16 @@ export function scanWorkspaces(rootDir: string): Promise<ScanResponse> {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ rootDir }),
+  })
+}
+
+export function updateConcurrencyConfig(input: {
+  maxConcurrentRuns: number
+  maxConcurrentPerWorkspace: number
+}): Promise<ConcurrencyStatus> {
+  return requestJson<ConcurrencyStatus>('/api/config/concurrency', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
   })
 }

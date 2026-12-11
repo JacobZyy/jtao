@@ -1,4 +1,4 @@
-import { startTransition, useCallback, useEffect, useState } from 'react'
+import { startTransition, useCallback, useEffect, useRef, useState } from 'react'
 import {
   copyToClipboard,
   isTauriRuntime,
@@ -6,6 +6,7 @@ import {
   pickScanDirectory,
   scanWorkspaces,
 } from './bridge/runtime'
+import { ConcurrencyControl } from './components/ConcurrencyControl'
 import { ProjectFilterTabs } from './components/ProjectFilterTabs'
 import { ThemeSwitcher } from './components/ThemeSwitcher'
 import { WorkItemCard } from './components/WorkItemCard'
@@ -46,7 +47,7 @@ interface FilterDef {
 const FILTER_DEFS: readonly FilterDef[] = [
   { key: 'all', label: '全部', alwaysShow: true },
   { key: 'running', label: '执行中', alwaysShow: true },
-  { key: 'waiting', label: '等待依赖', alwaysShow: false, highlightDotClass: 'status-info' },
+  { key: 'waiting', label: '等待中', alwaysShow: false, highlightDotClass: 'status-info' },
   { key: 'blocked', label: '阻塞', alwaysShow: true },
   { key: 'merge_pending', label: '待合入', alwaysShow: true, highlightDotClass: 'status-warning' },
   { key: 'paused', label: '已暂停', alwaysShow: false },
@@ -67,6 +68,23 @@ function isDoneToPush(item: WorkItemProgress): boolean {
 
 function isDonePushed(item: WorkItemProgress): boolean {
   return item.state === 'done' && Boolean(item.commit?.pushed)
+}
+
+function searchMatchRank(item: WorkItemProgress, normalizedQuery: string): number {
+  const id = item.id.toLowerCase()
+  if (id === normalizedQuery) {
+    return 0
+  }
+  if (id.startsWith(normalizedQuery)) {
+    return 1
+  }
+  if (id.includes(normalizedQuery)) {
+    return 2
+  }
+  if (item.runId?.toLowerCase().includes(normalizedQuery) || item.title.toLowerCase().includes(normalizedQuery)) {
+    return 3
+  }
+  return -1
 }
 
 function matchesFilter(item: WorkItemProgress, key: FilterKey): boolean {
@@ -95,7 +113,7 @@ const ACTION_LABELS: Record<WorkItemActionKind, string> = {
   resume: '已继续后台执行',
   retry: '已重新拉起阻塞节点',
   start: '已启动后台执行',
-  start_now: '已跳过依赖等待，立即启动',
+  start_now: '已跳过等待，立即启动',
   cancel: '已标记终止，不再执行',
   push: '已推送主分支',
   archive: '已归档工单',
@@ -121,6 +139,8 @@ export function App() {
   const [showWebScan, setShowWebScan] = useState(false)
   const [scanInput, setScanInput] = useState('~/Documents/workspace')
   const [scanning, setScanning] = useState(false)
+  const [searchQuery, setSearchQuery] = useState('')
+  const searchInputRef = useRef<HTMLInputElement>(null)
 
   const nativeDesktop = isTauriRuntime()
 
@@ -144,6 +164,18 @@ export function App() {
     const key = workItemKey(firstRunning.workspacePath, firstRunning.id)
     setExpandedKeys(new Set([key]))
   }, [snapshot, hasManualToggle, expandedKeys.size])
+
+  useEffect(() => {
+    function handleShortcut(event: KeyboardEvent) {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault()
+        searchInputRef.current?.focus()
+        searchInputRef.current?.select()
+      }
+    }
+    window.addEventListener('keydown', handleShortcut)
+    return () => window.removeEventListener('keydown', handleShortcut)
+  }, [])
 
   const handleCopyText = useCallback(
     async (label: string, value: string): Promise<boolean> => {
@@ -304,6 +336,9 @@ export function App() {
     }
   }
 
+  const normalizedQuery = searchQuery.trim().toLowerCase()
+  const isSearching = normalizedQuery.length > 0
+
   const effectiveProject =
     project !== 'all' && workspaces.some(ws => ws.path === project) ? project : 'all'
 
@@ -315,16 +350,29 @@ export function App() {
     projectCounts.set(projectId, (projectCounts.get(projectId) ?? 0) + 1)
   }
 
-  const visibleItems =
-    effectiveProject === 'all'
+  const matchedSearchEntries = isSearching
+    ? allItems
+        .map((item, index) => ({ item, index, rank: searchMatchRank(item, normalizedQuery) }))
+        .filter(entry => entry.rank >= 0)
+        .sort((a, b) => a.rank - b.rank || a.index - b.index)
+    : []
+
+  const visibleItems = isSearching
+    ? matchedSearchEntries.map(entry => entry.item)
+    : effectiveProject === 'all'
       ? statusFilteredItems
       : statusFilteredItems.filter(
           item => (item.projectPath || item.workspacePath) === effectiveProject
         )
 
+  const quickInspectTarget =
+    isSearching && matchedSearchEntries.length > 0 && (matchedSearchEntries[0].rank === 0 || matchedSearchEntries.length === 1)
+      ? matchedSearchEntries[0].item
+      : null
+
   // Group archived items by project when viewing the Archived filter.
   const archivedGroups: Array<{ projectKey: string; label: string; items: WorkItemProgress[] }> = []
-  if (filter === 'archived') {
+  if (!isSearching && filter === 'archived') {
     const byProject = new Map<string, { label: string; items: WorkItemProgress[] }>()
     for (const item of visibleItems) {
       const pKey = item.projectPath || item.workspacePath
@@ -372,7 +420,7 @@ export function App() {
           <span className="hidden font-mono text-xs tabular-nums text-base-content/60 sm:inline">
             共 {counts.total} 单
             {counts.running > 0 ? ` · 执行中 ${counts.running}` : ''}
-            {counts.waiting > 0 ? ` · 等待依赖 ${counts.waiting}` : ''}
+            {counts.waiting > 0 ? ` · 等待中 ${counts.waiting}` : ''}
             {counts.blocked > 0 ? ` · 阻塞 ${counts.blocked}` : ''}
             {counts.mergePending > 0 ? ` · 待合入 ${counts.mergePending}` : ''}
             {counts.paused > 0 ? ` · 已暂停 ${counts.paused}` : ''}
@@ -403,6 +451,16 @@ export function App() {
             {scanning ? <span className="loading loading-spinner loading-xs" /> : null}
             <span>扫描目录</span>
           </button>
+          <ConcurrencyControl
+            status={snapshot?.concurrency}
+            onUpdated={next => {
+              const g = next.maxConcurrentRuns === 0 ? '不限' : String(next.maxConcurrentRuns)
+              const w = next.maxConcurrentPerWorkspace === 0 ? '不限' : String(next.maxConcurrentPerWorkspace)
+              showToast('success', `并发上限已更新：全局 ${g} / 单仓 ${w}`)
+              void refresh()
+            }}
+            onError={message => showToast('error', message)}
+          />
           <ThemeSwitcher />
         </div>
       </header>
@@ -468,28 +526,99 @@ export function App() {
               })}
             </div>
 
-            <div className="join shrink-0" role="group" aria-label="视图切换">
-              <button
-                type="button"
-                className={`btn btn-xs join-item ${viewMode === 'list' ? 'btn-neutral' : 'btn-ghost bg-base-100 border-base-300'}`}
-                onClick={() => setViewMode('list')}
-              >
-                列表
-              </button>
-              <button
-                type="button"
-                className={`btn btn-xs join-item gap-1 ${viewMode === 'graph' ? 'btn-neutral' : 'btn-ghost bg-base-100 border-base-300'}`}
-                onClick={() => setViewMode('graph')}
-              >
-                <span>依赖图</span>
-                {depEdgeCount > 0 ? (
-                  <span className="font-mono text-[10px] opacity-80">{depEdgeCount}</span>
-                ) : null}
-              </button>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <label className="input input-xs w-52 bg-base-100 sm:w-64">
+                <svg
+                  className="h-3.5 w-3.5 shrink-0 opacity-50"
+                  xmlns="http://www.w3.org/2000/svg"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <circle cx="11" cy="11" r="8" />
+                  <path d="m21 21-4.3-4.3" />
+                </svg>
+                <input
+                  ref={searchInputRef}
+                  type="text"
+                  value={searchQuery}
+                  onChange={event => setSearchQuery(event.target.value)}
+                  onKeyDown={event => {
+                    if (event.key === 'Escape') {
+                      setSearchQuery('')
+                      searchInputRef.current?.blur()
+                    } else if (event.key === 'Enter' && quickInspectTarget) {
+                      event.preventDefault()
+                      handleInspect(quickInspectTarget)
+                    }
+                  }}
+                  placeholder="按工单 ID 查找（含归档）"
+                  className="grow font-mono text-xs"
+                  aria-label="按工单 ID 查找"
+                />
+                {searchQuery ? (
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-ghost h-4 min-h-0 px-1 text-base-content/60"
+                    aria-label="清除搜索"
+                    onClick={() => {
+                      setSearchQuery('')
+                      searchInputRef.current?.focus()
+                    }}
+                  >
+                    ×
+                  </button>
+                ) : (
+                  <kbd className="kbd kbd-xs opacity-60">⌘K</kbd>
+                )}
+              </label>
+
+              <div className="join shrink-0" role="group" aria-label="视图切换">
+                <button
+                  type="button"
+                  className={`btn btn-xs join-item ${viewMode === 'list' ? 'btn-neutral' : 'btn-ghost bg-base-100 border-base-300'}`}
+                  onClick={() => setViewMode('list')}
+                >
+                  列表
+                </button>
+                <button
+                  type="button"
+                  className={`btn btn-xs join-item gap-1 ${viewMode === 'graph' ? 'btn-neutral' : 'btn-ghost bg-base-100 border-base-300'}`}
+                  onClick={() => setViewMode('graph')}
+                >
+                  <span>依赖图</span>
+                  {depEdgeCount > 0 ? (
+                    <span className="font-mono text-[10px] opacity-80">{depEdgeCount}</span>
+                  ) : null}
+                </button>
+              </div>
             </div>
           </div>
 
-          {workspaces.length > 1 ? (
+          {isSearching ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-box border border-base-300 bg-base-100 px-3 py-1.5 text-xs">
+              <div className="flex flex-wrap items-center gap-2 text-base-content/75">
+                <span>
+                  按 <span className="font-mono font-semibold text-base-content">{searchQuery.trim()}</span> 全局检索（含归档）：共{' '}
+                  <span className="font-mono font-semibold tabular-nums text-base-content">{visibleItems.length}</span> 单
+                </span>
+                {quickInspectTarget ? (
+                  <span className="text-[11px] text-base-content/55">按 Enter 直接打开详情</span>
+                ) : null}
+              </div>
+              <button
+                type="button"
+                className="btn btn-xs btn-ghost"
+                onClick={() => setSearchQuery('')}
+              >
+                清除搜索
+              </button>
+            </div>
+          ) : workspaces.length > 1 ? (
             <ProjectFilterTabs
               workspaces={workspaces}
               effectiveProject={effectiveProject}
@@ -534,8 +663,21 @@ export function App() {
           </div>
         ) : visibleItems.length === 0 ? (
           <div className="card card-border border-dashed border-base-300 bg-base-100">
-            <div className="card-body items-center py-10 text-center text-xs text-base-content/60">
-              当前筛选条件下暂无工单
+            <div className="card-body items-center gap-2 py-10 text-center text-xs text-base-content/60">
+              <span>
+                {isSearching
+                  ? `未找到匹配「${searchQuery.trim()}」的工单（已检索全部状态与已归档工单）`
+                  : '当前筛选条件下暂无工单'}
+              </span>
+              {isSearching ? (
+                <button
+                  type="button"
+                  className="btn btn-xs btn-ghost"
+                  onClick={() => setSearchQuery('')}
+                >
+                  清除搜索
+                </button>
+              ) : null}
             </div>
           </div>
         ) : viewMode === 'graph' ? (
@@ -544,7 +686,7 @@ export function App() {
             allItems={allItems}
             onInspect={handleInspect}
           />
-        ) : filter === 'archived' ? (
+        ) : !isSearching && filter === 'archived' ? (
           <div className="space-y-4">
             {archivedGroups.map(group => (
               <section key={group.projectKey} className="space-y-2">

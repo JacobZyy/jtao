@@ -13,7 +13,7 @@ import { LiveElapsed } from './LiveElapsed'
 
 const STATE_META: Record<ProgressState, { label: string; badgeClass: string }> = {
   running: { label: '执行中', badgeClass: 'badge-primary' },
-  waiting: { label: '等待依赖', badgeClass: 'badge-info' },
+  waiting: { label: '等待中', badgeClass: 'badge-info' },
   blocked: { label: '已阻塞', badgeClass: 'badge-error' },
   merge_pending: { label: '待合入', badgeClass: 'badge-warning' },
   paused: { label: '已暂停', badgeClass: 'badge-warning' },

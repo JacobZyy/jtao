@@ -263,6 +263,9 @@ func (CodexRunner) RunTurn(ctx context.Context, in RunTurnInput) (RunTurnResult,
 	env := BuildAugmentedEnv(in.Env, "")
 
 	args := []string{"exec", "--skip-git-repo-check"}
+	if shouldDisableCodexFastMode(in, env) {
+		args = append(args, "--disable", "fast_mode")
+	}
 	sandboxVal, passSandbox := resolveCodexSandboxFlag(in, env)
 	if passSandbox {
 		args = append(args, "--sandbox", sandboxVal)
@@ -484,6 +487,35 @@ func ResolveExecutionCwd(workspaceRoot string, wt *WorktreeHandle) string {
 		return workspaceRoot
 	}
 	return abs
+}
+
+func shouldDisableCodexFastMode(in RunTurnInput, env []string) bool {
+	for i, arg := range in.ExtraArgs {
+		if arg == "--enable=fast_mode" || arg == "--disable=fast_mode" {
+			return false
+		}
+		if (arg == "--enable" || arg == "--disable") && i+1 < len(in.ExtraArgs) && in.ExtraArgs[i+1] == "fast_mode" {
+			return false
+		}
+		if strings.HasPrefix(arg, "--config=") {
+			cfg := strings.TrimPrefix(arg, "--config=")
+			if strings.HasPrefix(cfg, "service_tier=") || strings.HasPrefix(cfg, "features.fast_mode=") {
+				return false
+			}
+		}
+		if (arg == "-c" || arg == "--config") && i+1 < len(in.ExtraArgs) {
+			next := in.ExtraArgs[i+1]
+			if strings.HasPrefix(next, "service_tier=") || strings.HasPrefix(next, "features.fast_mode=") {
+				return false
+			}
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(envLookup(env, "JTAO_CODEX_FAST"))) {
+	case "1", "true", "on", "inherit":
+		return false
+	default:
+		return true
+	}
 }
 
 func resolveCodexSandboxFlag(in RunTurnInput, env []string) (string, bool) {

@@ -147,10 +147,20 @@ export interface WorkItemProgress {
   edges?: WorkItemEdge[]
 }
 
+export interface ConcurrencyStatus {
+  maxConcurrentRuns: number
+  maxConcurrentPerWorkspace: number
+  activeRuns: number
+  queuedRuns: number
+  activeByWorkspace?: Record<string, number>
+  configPath?: string
+}
+
 export interface OverviewSnapshot {
   generatedAt: string
   workspaces: WorkspaceSummary[]
   counts: OverviewCounts
+  concurrency?: ConcurrencyStatus
   items: WorkItemProgress[]
 }
 

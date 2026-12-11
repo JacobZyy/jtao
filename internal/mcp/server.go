@@ -644,6 +644,7 @@ type soloStartArgs struct {
 	Provider           string `json:"provider,omitempty" jsonschema:"Agent CLI provider: codex (default) | claude"`
 	UseWorktree        *bool  `json:"use_worktree,omitempty" jsonschema:"Run inside an isolated git worktree (default: auto-enabled in git repos; pass false to edit primary workspace directly)"`
 	IgnoreDependencies bool   `json:"ignore_dependencies,omitempty" jsonschema:"Bypass upstream WorkItem dependency waiting and start immediately"`
+	IgnoreConcurrency  bool   `json:"ignore_concurrency,omitempty" jsonschema:"Bypass global/per-workspace execution concurrency limits"`
 	BaseRef            string `json:"base_ref,omitempty" jsonschema:"Base git ref for worktree isolation (default: HEAD)"`
 	MaxIterations      int    `json:"max_iterations,omitempty" jsonschema:"Maximum Solo iterations (default: 20)"`
 	TimeoutSec         int    `json:"timeout_sec,omitempty" jsonschema:"Per-turn timeout in seconds (default: 1800)"`
@@ -660,7 +661,8 @@ type teamStartArgs struct {
 	WorkspaceRoot string `json:"workspace_root,omitempty" jsonschema:"Absolute path to project workspace"`
 	WorkItemID    string `json:"work_item_id,omitempty" jsonschema:"WorkItem ID (defaults to active WorkItem)"`
 	Provider      string `json:"provider,omitempty" jsonschema:"Agent CLI provider: codex (default) | claude"`
-	Concurrency   int    `json:"concurrency,omitempty" jsonschema:"Max concurrent agent nodes (default: 3)"`
+	Concurrency       int    `json:"concurrency,omitempty" jsonschema:"Max concurrent agent nodes (default: 3)"`
+	IgnoreConcurrency bool   `json:"ignore_concurrency,omitempty" jsonschema:"Bypass global/per-workspace execution concurrency limits"`
 	UseWorktree   bool   `json:"use_worktree,omitempty" jsonschema:"Isolate editable nodes in dedicated git worktrees"`
 	BaseRef       string `json:"base_ref,omitempty" jsonschema:"Base git ref when use_worktree is true (default: HEAD)"`
 	Snapshot      bool   `json:"snapshot,omitempty" jsonschema:"Capture pre-mutation git snapshot before editable nodes"`
@@ -697,6 +699,7 @@ type schedulerResumeArgs struct {
 	Concurrency        int    `json:"concurrency,omitempty" jsonschema:"Team only: max concurrent agent nodes"`
 	UseWorktree        bool   `json:"use_worktree,omitempty" jsonschema:"Team only: isolate editable nodes in worktrees"`
 	IgnoreDependencies bool   `json:"ignore_dependencies,omitempty" jsonschema:"Solo only: bypass upstream WorkItem dependency waiting and start immediately"`
+	IgnoreConcurrency  bool   `json:"ignore_concurrency,omitempty" jsonschema:"Bypass global/per-workspace execution concurrency limits"`
 	Force              bool   `json:"force,omitempty" jsonschema:"Team only: override repeated-block instability guard"`
 }
 
@@ -725,6 +728,7 @@ func registerSchedulerTools(srv *mcp.Server, cfg Config) {
 			UseWorktree:        useWT,
 			DisableWorktree:    disableWT,
 			IgnoreDependencies: in.IgnoreDependencies,
+			IgnoreConcurrency:  in.IgnoreConcurrency,
 			BaseRef:            in.BaseRef,
 			MaxIterations:      in.MaxIterations,
 			TimeoutSec:         in.TimeoutSec,
@@ -752,7 +756,8 @@ func registerSchedulerTools(srv *mcp.Server, cfg Config) {
 			WorkspaceRoot: ws,
 			WorkItemID:    in.WorkItemID,
 			Provider:      in.Provider,
-			Concurrency:   in.Concurrency,
+			Concurrency:       in.Concurrency,
+			IgnoreConcurrency: in.IgnoreConcurrency,
 			UseWorktree:   in.UseWorktree,
 			BaseRef:       in.BaseRef,
 			Snapshot:      in.Snapshot,
@@ -818,6 +823,7 @@ func registerSchedulerTools(srv *mcp.Server, cfg Config) {
 			Concurrency:        in.Concurrency,
 			UseWorktree:        in.UseWorktree,
 			IgnoreDependencies: in.IgnoreDependencies,
+			IgnoreConcurrency:  in.IgnoreConcurrency,
 			Force:              in.Force,
 			BinaryPath:         cfg.BinaryPath,
 		})

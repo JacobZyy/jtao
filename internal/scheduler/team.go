@@ -27,6 +27,7 @@ type TeamRunInput struct {
 	RunID               string // Optional pre-allocated Run ID (auto-generated if empty)
 	Provider            string // codex | claude
 	Concurrency         int
+	IgnoreConcurrency   bool   // Bypass global/per-workspace execution concurrency limits
 	UseWorktree         bool   // Isolate every editable node in its own git worktree
 	DisableAutoWorktree bool   // Opt out of automatic worktree isolation for parallel writers
 	BaseRef             string
@@ -41,8 +42,9 @@ type TeamRetryInput struct {
 	RunID          string // Prior Team Run ID to retry
 	NextRunID      string // Optional pre-allocated ID for the newly spawned retry run
 	Provider       string
-	Concurrency    int
-	UseWorktree    bool
+	Concurrency       int
+	IgnoreConcurrency bool
+	UseWorktree       bool
 	Force          bool // Override instability guard after repeated blocked runs
 	DryRun         bool
 	TurnTimeout    time.Duration
@@ -264,14 +266,15 @@ func (s *TeamService) RetryBlocked(ctx context.Context, in TeamRetryInput) (Team
 		provider = prior.Provider
 	}
 	return s.runWithSeeds(ctx, TeamRunInput{
-		WorkspaceRoot:  in.WorkspaceRoot,
-		WorkItemID:     prior.WorkItemID,
-		RunID:          in.NextRunID,
-		Provider:       provider,
-		Concurrency:    in.Concurrency,
-		UseWorktree:    in.UseWorktree,
-		TurnTimeout:    in.TurnTimeout,
-		RunnerOverride: in.RunnerOverride,
+		WorkspaceRoot:     in.WorkspaceRoot,
+		WorkItemID:        prior.WorkItemID,
+		RunID:             in.NextRunID,
+		Provider:          provider,
+		Concurrency:       in.Concurrency,
+		IgnoreConcurrency: in.IgnoreConcurrency,
+		UseWorktree:       in.UseWorktree,
+		TurnTimeout:       in.TurnTimeout,
+		RunnerOverride:    in.RunnerOverride,
 	}, seeds)
 }
 
@@ -334,6 +337,21 @@ func (s *TeamService) runWithSeeds(ctx context.Context, in TeamRunInput, seeds m
 		return TeamRunResult{Run: run, WorkItem: detail.WorkItem}, err
 	}
 	defer lease.Release()
+
+	slot, proceed, waitNote := waitForExecutionSlot(ctx, db, &run, in.WorkspaceRoot, in.IgnoreConcurrency, nil, nil)
+	if !proceed {
+		persistCtx := context.WithoutCancel(ctx)
+		run.SummaryText = waitNote
+		run.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+		_ = updateRun(persistCtx, db, run)
+		return TeamRunResult{
+			OK:        false,
+			Run:       run,
+			WorkItem:  detail.WorkItem,
+			FinalNote: waitNote,
+		}, nil
+	}
+	defer slot.Release()
 
 	sessionID := ""
 	if s.Memory != nil {

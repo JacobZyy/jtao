@@ -24,7 +24,7 @@ const STATE_VISUALS: Record<ProgressState, StateVisual> = {
     pulse: true,
   },
   waiting: {
-    label: '等待依赖',
+    label: '等待中',
     badgeClass: 'badge-info',
     statusClass: 'status-info',
     pulse: true,

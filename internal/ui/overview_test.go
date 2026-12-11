@@ -648,6 +648,111 @@ func TestOverviewCommitPushedStatusHidesPushButton(t *testing.T) {
 	}
 }
 
+func TestOverviewCommitPushedStatusSurvivesPullRebase(t *testing.T) {
+	ctx := context.Background()
+	repo := t.TempDir()
+	peer := t.TempDir()
+	bare := t.TempDir()
+
+	runGitCmd := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v in %s failed: %v (%s)", args, dir, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	runGitCmd(bare, "init", "--bare")
+	runGitCmd(repo, "init", "-b", "main")
+	runGitCmd(repo, "config", "user.name", "Test User")
+	runGitCmd(repo, "config", "user.email", "test@example.com")
+	runGitCmd(repo, "remote", "add", "origin", bare)
+	if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(repo, "add", "a.txt")
+	runGitCmd(repo, "commit", "-m", "chore: init")
+	runGitCmd(repo, "push", "-u", "origin", "main")
+
+	// Peer clones and pushes a new commit on origin/main.
+	runGitCmd(peer, "clone", bare, ".")
+	runGitCmd(peer, "config", "user.name", "Peer User")
+	runGitCmd(peer, "config", "user.email", "peer@example.com")
+	if err := os.WriteFile(filepath.Join(peer, "peer.txt"), []byte("peer\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(peer, "add", "peer.txt")
+	runGitCmd(peer, "commit", "-m", "chore: peer update")
+	runGitCmd(peer, "push", "origin", "main")
+
+	// Primary integrates a local commit before rebasing.
+	if err := os.WriteFile(filepath.Join(repo, "feature.txt"), []byte("feature\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(repo, "add", "feature.txt")
+	runGitCmd(repo, "commit", "-m", "feat: rebased work item commit")
+	originalSHA := runGitCmd(repo, "rev-parse", "HEAD")
+
+	wf := workflow.NewService()
+	defer wf.Close()
+	if _, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+		WorkspaceRoot: repo,
+		ID:            "wi-rebased-push",
+		Title:         "Rebased push verification",
+		Objective:     "Verify pushed status remains accurate after git pull --rebase",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wf.SetWorkItemStatus(ctx, repo, "wi-rebased-push", workflow.WorkDone, true); err != nil {
+		t.Fatal(err)
+	}
+	db, err := wf.DB(ctx, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wtJSON, _ := json.Marshal(runner.WorktreeHandle{
+		Enabled:           true,
+		Integrated:        true,
+		IntegratedCommit:  originalSHA,
+		IntegratedMessage: "feat: rebased work item commit",
+		IntegratedBranch:  "main",
+	})
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO runs (id, work_item_id, mode, provider, status, worktree_json, created_at, updated_at)
+		VALUES ('run:solo:rebased', 'wi-rebased-push', 'solo', 'codex', 'done', ?, ?, ?)
+	`, string(wtJSON), now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Rebase locally (rewrites originalSHA to a new SHA), before pushing.
+	runGitCmd(repo, "pull", "--rebase", "origin", "main")
+	rebasedSHA := runGitCmd(repo, "rev-parse", "HEAD")
+	if rebasedSHA == originalSHA {
+		t.Fatalf("expected pull --rebase to rewrite commit SHA")
+	}
+
+	beforePush := CollectOverview(ctx, wf, []string{repo})
+	if len(beforePush.Items) != 1 || beforePush.Items[0].Commit == nil {
+		t.Fatalf("expected item with commit metadata, got %+v", beforePush.Items)
+	}
+	if !beforePush.Items[0].Commit.Integrated || beforePush.Items[0].Commit.Pushed || !beforePush.Items[0].CanPush {
+		t.Fatalf("expected committed-not-pushed with canPush=true after local rebase, got canPush=%v commit=%+v", beforePush.Items[0].CanPush, beforePush.Items[0].Commit)
+	}
+
+	// Push rebased commit -> old recorded SHA should now resolve as pushed=true and canPush=false.
+	if _, err := runner.PushPrimaryWorktree(ctx, repo); err != nil {
+		t.Fatalf("PushPrimaryWorktree: %v", err)
+	}
+	afterPush := CollectOverview(ctx, wf, []string{repo})
+	if !afterPush.Items[0].Commit.Pushed || afterPush.Items[0].CanPush {
+		t.Fatalf("expected pushed=true and canPush=false after pushing rebased commit, got canPush=%v commit=%+v", afterPush.Items[0].CanPush, afterPush.Items[0].Commit)
+	}
+}
+
 func TestBuildWorkItemIntegrationClassifiesConflictAndDirtyPrimary(t *testing.T) {
 	conflictWT := &runner.WorktreeHandle{
 		Enabled:          true,
@@ -1058,5 +1163,78 @@ func TestServerArchiveAndWorkItemLogEndpoints(t *testing.T) {
 	}
 	if !strings.Contains(logPayload.Content, "line-2") {
 		t.Fatalf("expected log content to include line-2, got %q", logPayload.Content)
+	}
+}
+
+func TestServerConcurrencyConfigAPI(t *testing.T) {
+	t.Setenv("JTAO_STATE_DIR", t.TempDir())
+	wf := workflow.NewService()
+	defer wf.Close()
+
+	srv := &Server{
+		Workflow: wf,
+		ResolveWorkspaces: func() ([]string, error) {
+			return nil, nil
+		},
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// GET returns default 3 / 2 limits.
+	getRes, err := http.Get(ts.URL + "/api/config/concurrency")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer getRes.Body.Close()
+	if getRes.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on GET concurrency, got %d", getRes.StatusCode)
+	}
+	var initial scheduler.ConcurrencyStatus
+	if err := json.NewDecoder(getRes.Body).Decode(&initial); err != nil {
+		t.Fatal(err)
+	}
+	if initial.MaxConcurrentRuns != 3 || initial.MaxConcurrentPerWorkspace != 2 {
+		t.Fatalf("expected default 3/2, got %+v", initial)
+	}
+
+	// POST updates limits and persists to config.json.
+	postRes, err := http.Post(ts.URL+"/api/config/concurrency", "application/json", strings.NewReader(`{"maxConcurrentRuns":5,"maxConcurrentPerWorkspace":1}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer postRes.Body.Close()
+	if postRes.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on POST concurrency, got %d", postRes.StatusCode)
+	}
+	var updated scheduler.ConcurrencyStatus
+	if err := json.NewDecoder(postRes.Body).Decode(&updated); err != nil {
+		t.Fatal(err)
+	}
+	if updated.MaxConcurrentRuns != 5 || updated.MaxConcurrentPerWorkspace != 1 {
+		t.Fatalf("expected updated 5/1, got %+v", updated)
+	}
+
+	// Overview snapshot carries the updated concurrency config.
+	ovRes, err := http.Get(ts.URL + "/api/overview")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ovRes.Body.Close()
+	var snap OverviewSnapshot
+	if err := json.NewDecoder(ovRes.Body).Decode(&snap); err != nil {
+		t.Fatal(err)
+	}
+	if snap.Concurrency == nil || snap.Concurrency.MaxConcurrentRuns != 5 || snap.Concurrency.MaxConcurrentPerWorkspace != 1 {
+		t.Fatalf("expected overview concurrency 5/1, got %+v", snap.Concurrency)
+	}
+
+	// Negative limits are rejected with 400.
+	badRes, err := http.Post(ts.URL+"/api/config/concurrency", "application/json", strings.NewReader(`{"maxConcurrentRuns":-2}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	badRes.Body.Close()
+	if badRes.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on negative concurrency limit, got %d", badRes.StatusCode)
 	}
 }
