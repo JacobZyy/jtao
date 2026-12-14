@@ -474,7 +474,15 @@ func (p WorkspacePolicy) readOnly() bool {
 }
 
 func (p WorkspacePolicy) integratesPrimary() bool {
-	return p.IsolationMode == workflow.IsolationWorktree && p.DeliveryMode == workflow.DeliveryMergeAndPush
+	return p.IsolationMode == workflow.IsolationWorktree &&
+		(p.DeliveryMode == workflow.DeliveryMergeAndPush || p.DeliveryMode == workflow.DeliveryLocalOnly)
+}
+
+func (p WorkspacePolicy) integrationUpstream(ctx context.Context, workspaceRoot string) runner.PrimaryUpstreamState {
+	if p.DeliveryMode != workflow.DeliveryMergeAndPush {
+		return runner.PrimaryUpstreamState{}
+	}
+	return runner.FetchPrimaryUpstream(ctx, workspaceRoot)
 }
 
 func (p WorkspacePolicy) useSoloWorktree(workspaceRoot string, required bool) (bool, error) {
@@ -664,7 +672,7 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 		var integrationFeedback string
 		var hostResult soloIntegrationResult
 		if integrating && !bypassTurnActive {
-			upstream := runner.FetchPrimaryUpstream(ctx, workspaceRoot)
+			upstream := policy.integrationUpstream(ctx, workspaceRoot)
 			gitState, err = runner.InspectWorktreeForIntegrationWithUpstream(*run.Worktree, upstream)
 			if err != nil {
 				run.Status = "blocked"
@@ -676,7 +684,7 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 			firstAttempt := claimed.Node.RetryCount == 0 && (handoff == nil || handoff.Status == "pass" || handoff.Status == "skipped")
 			switch {
 			case (gitState.Status == "ready" && (verified || firstAttempt)) || (gitState.Status == "noop" && verified):
-				hostResult = s.fastForwardSoloIntegration(ctx, db, &run, verify, claimed.Node, gitState, upstream, nil)
+				hostResult = s.fastForwardSoloIntegration(ctx, db, &run, verify, policy, claimed.Node, gitState, upstream, nil)
 				if hostResult.primaryHead != "" {
 					gitState.PrimaryHead = hostResult.primaryHead
 				}
@@ -849,7 +857,7 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 		if !bypassWasActive && !readOnly {
 			switch {
 			case integrating:
-				executionInstructions = soloIntegrationPrompt(claimed.Node, gitState, integrationFeedback)
+				executionInstructions = policy.soloIntegrationPrompt(claimed.Node, gitState, integrationFeedback)
 			case integrationNodeID != "":
 				executionInstructions = "Only develop and verify this business node inside the isolated worktree. Leave your changes uncommitted for the integration node. Do not run git commit or integrate into the primary worktree, even if repository instructions normally require automatic integration."
 			case branchRelease && isolated:
@@ -925,7 +933,7 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 		var integrationResult soloIntegrationResult
 		verifying := outcome == OutcomeSuccess && (integrating || claimed.Node.VerifySpec != nil)
 		if verifying && integrating {
-			upstream := runner.FetchPrimaryUpstream(ctx, workspaceRoot)
+			upstream := policy.integrationUpstream(ctx, workspaceRoot)
 			state, err := runner.InspectWorktreeForIntegrationWithUpstream(*run.Worktree, upstream)
 			switch {
 			case err != nil:
@@ -935,7 +943,7 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 			case state.Status != "ready":
 				integrationResult = soloIntegrationResult{status: "rejected", reason: state.Reason}
 			default:
-				integrationResult = s.fastForwardSoloIntegration(ctx, db, &run, verify, claimed.Node, state, upstream, agentRefs)
+				integrationResult = s.fastForwardSoloIntegration(ctx, db, &run, verify, policy, claimed.Node, state, upstream, agentRefs)
 			}
 			receiptIDs = integrationResult.receiptIDs
 			switch integrationResult.status {

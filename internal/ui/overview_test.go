@@ -690,8 +690,9 @@ func jsonQuote(s string) string {
 	return string(b)
 }
 
-func TestOverviewCommitPushedStatusHidesPushButton(t *testing.T) {
-	ctx := context.Background()
+func setupOverviewIntegratedCommit(t *testing.T, delivery workflow.DeliveryMode) (*workflow.SQLiteService, string, string) {
+	t.Helper()
+	ctx := t.Context()
 	repo := t.TempDir()
 	bare := t.TempDir()
 
@@ -726,12 +727,14 @@ func TestOverviewCommitPushedStatusHidesPushButton(t *testing.T) {
 	commitSHA := runGitCmd(repo, "rev-parse", "HEAD")
 
 	wf := workflow.NewService()
-	defer wf.Close()
+	t.Cleanup(func() { _ = wf.Close() })
 	if _, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
 		WorkspaceRoot: repo,
 		ID:            "wi-push-state",
 		Title:         "Push state verification",
 		Objective:     "Verify committed vs pushed status",
+		IsolationMode: workflow.IsolationWorktree,
+		DeliveryMode:  delivery,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -744,6 +747,7 @@ func TestOverviewCommitPushedStatusHidesPushButton(t *testing.T) {
 	}
 	wtJSON, _ := json.Marshal(runner.WorktreeHandle{
 		Enabled:           true,
+		IntegrationNodeID: "integrate",
 		Integrated:        true,
 		IntegratedCommit:  commitSHA,
 		IntegratedMessage: "feat(jtao): integrated local commit",
@@ -756,6 +760,32 @@ func TestOverviewCommitPushedStatusHidesPushButton(t *testing.T) {
 	`, string(wtJSON), now, now); err != nil {
 		t.Fatal(err)
 	}
+	return wf, repo, commitSHA
+}
+
+func TestOverviewLocalOnlyShowsIntegratedCommitWithoutRemoteSync(t *testing.T) {
+	wf, repo, hash := setupOverviewIntegratedCommit(t, workflow.DeliveryLocalOnly)
+	snap := CollectOverviewWithOptions(t.Context(), wf, []string{repo}, OverviewOptions{
+		RemoteSync: runner.RemoteSyncOptions{Force: true, WaitBudget: 2 * time.Second},
+	})
+	if len(snap.Items) != 1 {
+		t.Fatalf("expected one local delivery, got %+v", snap.Items)
+	}
+	item := snap.Items[0]
+	if item.State != StateDone || item.DeliveryMode != workflow.DeliveryLocalOnly || item.IntegrationNodeID != "integrate" ||
+		item.Commit == nil || !item.Commit.Integrated || item.Commit.Hash != hash || item.Commit.Branch != "main" ||
+		item.Commit.Pushed || item.CanPush || item.Integration != nil {
+		t.Fatalf("unexpected local delivery: %+v, commit=%+v", item, item.Commit)
+	}
+	sync := runner.ApplyCachedRemoteGitSync(runner.InspectPrimaryGitSync(repo))
+	if !sync.HasRemote || sync.RemoteVerified {
+		t.Fatalf("local_only should skip even forced remote reconciliation: %+v", sync)
+	}
+}
+
+func TestOverviewCommitPushedStatusHidesPushButton(t *testing.T) {
+	ctx := t.Context()
+	wf, repo, _ := setupOverviewIntegratedCommit(t, workflow.DeliveryMergeAndPush)
 
 	// Before push: integrated=true, pushed=false, canPush=true.
 	before := CollectOverview(ctx, wf, []string{repo})

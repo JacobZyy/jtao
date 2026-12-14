@@ -7,7 +7,7 @@ import type {
   WorkItemLogResponse,
   WorkItemProgress,
 } from '../types/overview'
-import { formatDurationMs, formatRelativeTime } from '../utils/format'
+import { commitBadge, formatDurationMs, formatRelativeTime } from '../utils/format'
 import { DagGraph, type DagEdgeItem, type DagNodeItem, type DagTone } from './DagGraph'
 import { LiveElapsed } from './LiveElapsed'
 
@@ -331,6 +331,7 @@ export const WorkItemInfoModal = memo(function WorkItemInfoModal({
   const integrationFiles = integration?.status === 'conflict' ? integration.conflictFiles : integration?.dirtyFiles
   const integrationTextClass = mergePending ? 'text-warning' : 'text-error'
   const stateMeta = item ? STATE_META[item.state] : null
+  const commitMeta = item ? commitBadge(item) : null
   const modalStateLabel =
     item && stateMeta
       ? item.state === 'blocked' && item.integration
@@ -889,7 +890,7 @@ export const WorkItemInfoModal = memo(function WorkItemInfoModal({
                           onCopy={(k, l, v) => void handleCopy(k, l, v)}
                         />
                       ) : null}
-                      {item.commit ? (
+                      {item.commit && commitMeta ? (
                         <InfoRow
                           rowKey="commit"
                           label="提交记录"
@@ -902,20 +903,8 @@ export const WorkItemInfoModal = memo(function WorkItemInfoModal({
                           copyLabel="提交哈希"
                           copiedKey={copiedKey}
                           badge={
-                            <span
-                              className={`badge badge-xs badge-soft ${
-                                !item.commit.integrated
-                                  ? 'badge-warning'
-                                  : item.commit.pushed
-                                    ? 'badge-success'
-                                    : 'badge-info'
-                              }`}
-                            >
-                              {!item.commit.integrated
-                                ? '待合入'
-                                : item.commit.pushed
-                                  ? '已推送'
-                                  : '已提交待推送'}
+                            <span className={`badge badge-xs badge-soft ${commitMeta.badgeClass}`}>
+                              {commitMeta.label}
                             </span>
                           }
                           onCopy={(k, l, v) => void handleCopy(k, l, v)}

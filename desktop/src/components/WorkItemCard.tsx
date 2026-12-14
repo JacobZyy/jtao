@@ -6,7 +6,7 @@ import type {
   WorkItemActionKind,
   WorkItemProgress,
 } from '../types/overview'
-import { formatDurationMs, formatRelativeTime } from '../utils/format'
+import { commitBadge, formatDurationMs, formatRelativeTime } from '../utils/format'
 import { LiveElapsed } from './LiveElapsed'
 
 interface StateVisual {
@@ -162,6 +162,7 @@ export const WorkItemCard = memo(function WorkItemCard({
   const [copiedTarget, setCopiedTarget] = useState<'workItemId' | 'commit' | 'worktree' | null>(null)
   const copyTimerRef = useRef<number | null>(null)
   const visual = STATE_VISUALS[item.state]
+  const commitMeta = commitBadge(item)
   const integrationMeta = item.integration ? INTEGRATION_META[item.integration.status] : null
   const badgeLabel =
     item.state === 'blocked' && integrationMeta ? integrationMeta.badgeLabel : visual.label
@@ -529,7 +530,7 @@ export const WorkItemCard = memo(function WorkItemCard({
           </div>
         ) : null}
 
-        {item.commit ? (
+        {item.commit && commitMeta ? (
           <div
             className="flex min-w-0 items-center gap-2 text-xs text-base-content/75"
             title={`${item.commit.hash}${item.commit.message ? `\n${item.commit.message}` : ''}`}
@@ -537,13 +538,7 @@ export const WorkItemCard = memo(function WorkItemCard({
             <button
               type="button"
               className={`badge badge-xs badge-soft shrink-0 cursor-pointer gap-1 font-mono ${
-                copiedTarget === 'commit'
-                  ? 'badge-success'
-                  : !item.commit.integrated
-                    ? 'badge-warning'
-                    : item.commit.pushed
-                      ? 'badge-success'
-                      : 'badge-info'
+                copiedTarget === 'commit' ? 'badge-success' : commitMeta.badgeClass
               }`}
               title={`点击复制完整提交哈希：${item.commit.hash}`}
               onClick={event => {
@@ -555,9 +550,7 @@ export const WorkItemCard = memo(function WorkItemCard({
                 <span>✓ 已复制 {item.commit.shortHash}</span>
               ) : (
                 <>
-                  <span>
-                    {!item.commit.integrated ? '待合入' : item.commit.pushed ? '已推送' : '已提交待推送'}
-                  </span>
+                  <span>{commitMeta.label}</span>
                   <span>{item.commit.shortHash}</span>
                 </>
               )}

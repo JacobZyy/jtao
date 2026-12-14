@@ -141,10 +141,14 @@ func EvaluateWorkItemDependenciesWithOptions(
 				continue
 			}
 
-			primaryDelivery := !isSolo || (!policy.readOnly() && policy.DeliveryMode == workflow.DeliveryMergeAndPush)
+			hasWorktree := upSnap != nil && upSnap.Run.Worktree != nil && upSnap.Run.Worktree.Enabled
+			// Older local_only runs completed in the isolated worktree without an integration gate.
+			hasIntegrationGate := hasWorktree && upSnap.Run.Worktree.IntegrationNodeID != ""
+			primaryDelivery := !isSolo || (!policy.readOnly() && policy.DeliveryMode == workflow.DeliveryMergeAndPush) ||
+				(policy.integratesPrimary() && hasIntegrationGate)
 			integrated := true
 			pushed := false
-			if primaryDelivery && upSnap != nil && upSnap.Run.Worktree != nil && upSnap.Run.Worktree.Enabled {
+			if primaryDelivery && hasWorktree {
 				integrated = upSnap.Run.Worktree.Integrated
 				commitSHA := strings.TrimSpace(upSnap.Run.Worktree.IntegratedCommit)
 				if integrated && commitSHA != "" {

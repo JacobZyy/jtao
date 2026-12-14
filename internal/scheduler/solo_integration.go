@@ -30,7 +30,7 @@ type soloIntegrationResult struct {
 // When the primary branch or its remote upstream moved ahead without conflicts,
 // it linearly rebases the worktree on the host and re-verifies in zero AI turns.
 func (s *SoloService) fastForwardSoloIntegration(
-	ctx context.Context, db *sql.DB, run *RunRecord, verify *hostVerification,
+	ctx context.Context, db *sql.DB, run *RunRecord, verify *hostVerification, policy WorkspacePolicy,
 	node workflow.TaskNode, state runner.WorktreeCommitState, upstream runner.PrimaryUpstreamState, agentRefs []string,
 ) soloIntegrationResult {
 	wt := run.Worktree
@@ -128,7 +128,7 @@ func (s *SoloService) fastForwardSoloIntegration(
 		switch result.Status {
 		case "stale-base":
 			if round+1 < maxHostRebaseRounds {
-				upstream = runner.FetchPrimaryUpstream(ctx, verify.input.WorkspaceRoot)
+				upstream = policy.integrationUpstream(ctx, verify.input.WorkspaceRoot)
 				refreshed, inspectErr := runner.InspectWorktreeForIntegrationWithUpstream(*wt, upstream)
 				if inspectErr == nil && refreshed.Status == "ready" {
 					state = refreshed
@@ -254,7 +254,11 @@ func (s *SoloService) finishSoloBranchRelease(ctx context.Context, workspaceRoot
 	return branch, s.Workflow.MarkWorkItemReadyForRelease(ctx, workspaceRoot, run.WorkItemID, branch)
 }
 
-func soloIntegrationPrompt(node workflow.TaskNode, state runner.WorktreeCommitState, feedback string) string {
+func (p WorkspacePolicy) soloIntegrationPrompt(node workflow.TaskNode, state runner.WorktreeCommitState, feedback string) string {
+	rebaseRule := "Branch divergence (local primary or remote upstream ahead): rebase linearly onto the target HEAD, preserving any unpushed primary commits."
+	if p.DeliveryMode == workflow.DeliveryLocalOnly {
+		rebaseRule = "Rebase only the task commits onto the local primary HEAD. Do not fetch, pull, or rebase onto a remote-tracking branch."
+	}
 	var b strings.Builder
 	b.WriteString(`### Worktree integration
 Work only in this isolated worktree. Review the changes from the completed business nodes, and stage their files while excluding .jtao/ (including any .jtao/ files already staged).
@@ -263,7 +267,7 @@ Check the primary branch's latest HEAD using read-only Git commands. If its HEAD
 
 Autonomously resolve ALL technical integration issues within this worktree:
 - Git/commitlint/lint/format hook rejections: fix the commit message or code/formatting issue and retry.
-- Branch divergence (local primary or remote upstream ahead): rebase linearly onto the target HEAD, preserving any unpushed primary commits.
+- ` + rebaseRule + `
 - Non-conflicting or mechanical merge conflicts: unrelated files, adjacent lines, imports/exports, routes/registries, lockfiles, formatting, test additions, or upstream signature/type changes — inspect both sides (` + "`git log`" + `/` + "`git show`" + `), preserve both sides' behavior, run ` + "`git rebase --continue`" + `, and re-run verification commands.
 
 ONLY stop with outcome "blocked" and ` + "`selfReport.blockerKind: \"needs-input\"`" + ` when you encounter a genuine, mutually exclusive business-logic contradiction where both sides intentionally alter the exact same business rule in incompatible ways (for example, side A changed a condition to ` + "`A == B`" + ` while side B changed the exact same condition to ` + "`A != B`" + `) and preserving both is impossible. Before returning "needs-input", run ` + "`git rebase --abort`" + ` so the worktree stays clean, and put both sides' conflicting business rules, commit SHAs, and file paths in ` + "`selfReport.blockedReason`" + `.

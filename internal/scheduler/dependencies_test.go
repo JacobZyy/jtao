@@ -12,6 +12,68 @@ import (
 	"github.com/JacobZyy/jtao/internal/workflow"
 )
 
+func TestEvaluateWorkItemDependenciesLocalOnly(t *testing.T) {
+	ctx := t.Context()
+	repo := initSoloGitRepo(t)
+	bare := t.TempDir()
+	soloGit(t, bare, "init", "--bare")
+	soloGit(t, repo, "remote", "add", "origin", bare)
+	soloGit(t, repo, "push", "-u", "origin", "main")
+	writeSoloFile(t, repo, "local.txt", "local delivery")
+	soloGit(t, repo, "add", "local.txt")
+	soloGit(t, repo, "commit", "-m", "local delivery")
+	commit := soloGit(t, repo, "rev-parse", "HEAD")
+
+	wf := workflow.NewService()
+	defer wf.Close()
+	item, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+		WorkspaceRoot: repo,
+		Title:         "Local delivery",
+		IsolationMode: workflow.IsolationWorktree,
+		DeliveryMode:  workflow.DeliveryLocalOnly,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wf.SetWorkItemStatus(ctx, repo, item.ID, workflow.WorkDone, true); err != nil {
+		t.Fatal(err)
+	}
+	db, err := wf.DB(ctx, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := RunRecord{ID: "run:solo:local", WorkItemID: item.ID, Mode: "solo", Status: "done", Worktree: &runner.WorktreeHandle{Enabled: true}}
+	if err := insertRun(ctx, db, run); err != nil {
+		t.Fatal(err)
+	}
+	check := func(require string, satisfied bool) {
+		t.Helper()
+		result := EvaluateWorkItemDependenciesWithOptions(ctx, wf, repo, []workflow.WorkItemDependency{
+			{WorkItemID: item.ID, Require: require},
+		}, DependencyEvalOptions{RemoteSync: runner.RemoteSyncOptions{Force: true, WaitBudget: 2 * time.Second}})
+		if result.Failed || result.AllSatisfied != satisfied || len(result.Items) != 1 || result.Items[0].Satisfied != satisfied {
+			t.Fatalf("require=%s, want satisfied=%t for %+v, got %+v", require, satisfied, run.Worktree, result)
+		}
+	}
+
+	check("done", true) // Historical local_only run without an integration gate.
+	run.Worktree.IntegrationNodeID = "integrate"
+	run.Worktree.IntegratedCommit = commit
+	run.Worktree.IntegratedBranch = "main"
+	if err := updateRun(ctx, db, run); err != nil {
+		t.Fatal(err)
+	}
+	check("done", false)
+	run.Worktree.Integrated = true
+	if err := updateRun(ctx, db, run); err != nil {
+		t.Fatal(err)
+	}
+	check("done", true)
+	check("pushed", false)
+	soloGit(t, repo, "push", "origin", "main")
+	check("pushed", true)
+}
+
 func TestEvaluateWorkItemDependenciesRequirePushedSingleBranchRefspec(t *testing.T) {
 	runner.ResetRemoteGitSyncCacheForTest()
 	defer runner.ResetRemoteGitSyncCacheForTest()

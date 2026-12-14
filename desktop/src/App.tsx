@@ -19,7 +19,7 @@ import type {
   WorkItemActionKind,
   WorkItemProgress,
 } from './types/overview'
-import { workItemKey } from './utils/format'
+import { isPendingPush, workItemKey } from './utils/format'
 
 type FilterKey =
   | 'all'
@@ -60,10 +60,7 @@ const FILTER_DEFS: readonly FilterDef[] = [
 ]
 
 function isDoneToPush(item: WorkItemProgress): boolean {
-  if (item.state !== 'done') {
-    return false
-  }
-  return item.canPush || Boolean(item.commit?.integrated && !item.commit.pushed)
+  return item.state === 'done' && isPendingPush(item)
 }
 
 function isDonePushed(item: WorkItemProgress): boolean {

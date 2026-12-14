@@ -185,7 +185,114 @@ exit 1
 	}
 }
 
+func TestSoloLocalOnlyIntegratesOntoAdvancingPrimaryWithoutRemoteAccess(t *testing.T) {
+	ctx := t.Context()
+	repo := initSoloGitRepo(t)
+	bare := t.TempDir()
+	soloGit(t, bare, "init", "--bare")
+	soloGit(t, repo, "remote", "add", "origin", bare)
+	// Make origin/main and its tracking ref differ from the local primary.
+	soloGit(t, repo, "checkout", "--detach")
+	writeSoloFile(t, repo, "remote.txt", "remote only")
+	soloGit(t, repo, "add", "remote.txt")
+	soloGit(t, repo, "commit", "-m", "remote change")
+	soloGit(t, repo, "push", "origin", "HEAD:refs/heads/main")
+	soloGit(t, repo, "checkout", "main")
+	soloGit(t, repo, "branch", "--set-upstream-to=origin/main")
+
+	wf := workflow.NewService()
+	defer wf.Close()
+	item, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+		WorkspaceRoot: repo,
+		Title:         "Local integration",
+		IsolationMode: workflow.IsolationWorktree,
+		DeliveryMode:  workflow.DeliveryLocalOnly,
+		Nodes: []workflow.TaskNode{{
+			ID: "business",
+			// Advance primary again during post-rebase verification to force a stale-base retry.
+			VerifySpec: &workflow.VerifyCommandSpec{
+				Command: "sh",
+				Args: []string{"-ec", `test -f task.txt
+if test -f local.txt && ! test -f late.txt; then
+  echo late > "$1/late.txt"
+  git -C "$1" add late.txt
+  git -C "$1" commit -m "advance during verification"
+fi`, "verify", repo},
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	trace := filepath.Join(t.TempDir(), "git.trace")
+	t.Setenv("GIT_TRACE", trace)
+	var source, localHead string
+	fake := stubAgentRunner{fn: func(_ context.Context, in runner.RunTurnInput) (runner.RunTurnResult, error) {
+		if source == "" {
+			source = in.ExecutionCwd
+			if source == repo || !strings.Contains(in.UserPrompt, "Leave your changes uncommitted") {
+				t.Fatalf("expected an isolated business turn, got cwd=%s, prompt=%s", source, in.UserPrompt)
+			}
+			writeSoloFile(t, source, "task.txt", "local delivery")
+			return soloSuccess("wrote task.txt", "file:task.txt")
+		}
+		if in.ExecutionCwd != source || !strings.Contains(in.UserPrompt, "Node `integrate`") ||
+			!strings.Contains(in.UserPrompt, "native git commit") || !strings.Contains(in.UserPrompt, "Do not fetch") {
+			t.Fatalf("expected local-only integration instructions: %s", in.UserPrompt)
+		}
+		soloGit(t, source, "add", "task.txt")
+		soloGit(t, source, "commit", "-m", "feat: local delivery")
+		writeSoloFile(t, repo, "local.txt", "unpublished local change")
+		soloGit(t, repo, "add", "local.txt")
+		soloGit(t, repo, "commit", "-m", "local advance")
+		localHead = soloGit(t, repo, "rev-parse", "HEAD")
+		return soloSuccess("committed task.txt")
+	}}
+	svc := &SoloService{Workflow: wf}
+	res, err := svc.Run(ctx, SoloRunInput{WorkspaceRoot: repo, WorkItemID: item.ID, RunnerOverride: fake, MaxIterations: 1})
+	if err != nil || res.Run.Status != "done" || res.WorkItem.Status != workflow.WorkDone || res.Turns != 2 {
+		t.Fatalf("expected business and integration turns: %+v (%v)", res, err)
+	}
+	wt := res.Run.Worktree
+	head := soloGit(t, repo, "rev-parse", "HEAD")
+	if wt == nil || wt.IntegrationNodeID != "integrate" || !wt.Integrated || wt.IntegratedBranch != "main" ||
+		wt.IntegratedCommit != head || wt.IntegrationVerifiedHead != head || len(wt.IntegrationReceiptIDs) != 1 {
+		t.Fatalf("expected verified local integration at %s: %+v", head, wt)
+	}
+	if soloGit(t, repo, "rev-parse", "HEAD^^") != localHead || soloGit(t, repo, "show", "HEAD^:late.txt") != "late" {
+		t.Fatal("expected the task commit on top of both local advances")
+	}
+	if diff := soloGit(t, repo, "diff", "--name-only", "HEAD^", "HEAD"); diff != "task.txt" {
+		t.Fatalf("unexpected files in the integrated commit: %s", diff)
+	}
+	if merges := soloGit(t, repo, "rev-list", "--merges", localHead+"..HEAD"); merges != "" {
+		t.Fatalf("expected linear local history, found merge commits: %s", merges)
+	}
+	if _, err := os.Stat(source); !os.IsNotExist(err) || wt.Preserved || wt.Path != "" || wt.WorkspacePath != "" {
+		t.Fatalf("isolated worktree was not removed: %+v (%v)", wt, err)
+	}
+	if list := soloGit(t, repo, "worktree", "list", "--porcelain"); strings.Contains(list, "\nworktree ") {
+		t.Fatalf("isolated worktree is still registered: %s", list)
+	}
+	log, err := os.ReadFile(trace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, command := range []string{"git fetch", "git push", "git ls-remote"} {
+		if strings.Contains(string(log), command) {
+			t.Errorf("local_only ran %s", command)
+		}
+	}
+}
+
 func TestSoloWorktreeMergePendingResumesWithoutModelCall(t *testing.T) {
+	for _, mode := range []workflow.DeliveryMode{workflow.DeliveryMergeAndPush, workflow.DeliveryLocalOnly} {
+		t.Run(string(mode), func(t *testing.T) { testSoloMergePendingResume(t, mode) })
+	}
+}
+
+func testSoloMergePendingResume(t *testing.T, mode workflow.DeliveryMode) {
 	ctx := context.Background()
 	repo := initSoloGitRepo(t)
 
@@ -195,6 +302,7 @@ func TestSoloWorktreeMergePendingResumesWithoutModelCall(t *testing.T) {
 	if _, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
 		WorkspaceRoot: repo,
 		ID:            "wi-wt-resume",
+		DeliveryMode:  mode,
 		Title:         "Dirty primary recovery",
 		Objective:     "Pause integration when primary is dirty, then resume cleanly",
 		Nodes: []workflow.TaskNode{
@@ -655,6 +763,7 @@ func TestSoloWorkspacePoliciesSkipGitIntegration(t *testing.T) {
 		readOnly  bool
 	}{
 		{name: "direct", isolation: workflow.IsolationDirect},
+		{name: "direct local only", isolation: workflow.IsolationDirect, delivery: workflow.DeliveryLocalOnly},
 		{name: "readonly", isolation: workflow.IsolationReadOnly, readOnly: true},
 		{name: "report only", isolation: workflow.IsolationWorktree, delivery: workflow.DeliveryReportOnly, readOnly: true},
 	} {
@@ -949,6 +1058,12 @@ func TestSoloIntegrationAutoSyncsDivergedPrimaryAndRemote(t *testing.T) {
 }
 
 func TestSoloIntegrationStopsOnlyOnBusinessLogicConflictNeedsInput(t *testing.T) {
+	for _, mode := range []workflow.DeliveryMode{workflow.DeliveryMergeAndPush, workflow.DeliveryLocalOnly} {
+		t.Run(string(mode), func(t *testing.T) { testSoloIntegrationConflict(t, mode) })
+	}
+}
+
+func testSoloIntegrationConflict(t *testing.T, mode workflow.DeliveryMode) {
 	ctx := t.Context()
 	repo := initSoloGitRepo(t)
 	writeSoloFile(t, repo, "rule.go", "package rule\nfunc Allowed(a, b int) bool { return a > 0 }\n")
@@ -961,6 +1076,7 @@ func TestSoloIntegrationStopsOnlyOnBusinessLogicConflictNeedsInput(t *testing.T)
 	item, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
 		WorkspaceRoot: repo,
 		Title:         "Stop only on business logic conflict",
+		DeliveryMode:  mode,
 		Nodes:         []workflow.TaskNode{{ID: "business"}},
 	})
 	if err != nil {

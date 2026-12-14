@@ -121,6 +121,7 @@ export interface WorkItemProgress {
   primaryBranch?: string
   primaryAhead?: number
   workItemStatus: string
+  deliveryMode: 'merge_and_push' | 'branch_release' | 'local_only' | 'report_only'
   state: ProgressState
   runId?: string
   mode?: string

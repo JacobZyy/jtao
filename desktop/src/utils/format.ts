@@ -1,3 +1,19 @@
+import type { WorkItemProgress } from '../types/overview'
+
+export function isPendingPush(item: WorkItemProgress): boolean {
+  return item.deliveryMode !== 'local_only' &&
+    (item.canPush || Boolean(item.commit?.integrated && !item.commit.pushed))
+}
+
+export function commitBadge(item: WorkItemProgress) {
+  if (!item.commit) return null
+  if (!item.commit.integrated) return { label: '待合入', badgeClass: 'badge-warning' }
+  if (item.commit.pushed) return { label: '已推送', badgeClass: 'badge-success' }
+  return isPendingPush(item)
+    ? { label: '已提交待推送', badgeClass: 'badge-info' }
+    : { label: '已合入本地', badgeClass: 'badge-success' }
+}
+
 export function workItemKey(workspacePath: string, workItemId: string): string {
   return `${workspacePath}::${workItemId}`
 }
