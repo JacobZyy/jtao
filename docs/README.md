@@ -6,7 +6,7 @@
 
 | 主题 | 文档 | 状态 |
 | --- | --- | --- |
-| T3 Code + `jtao` 融合产品演进 | [产品演进路线图（v1）](./product-roadmap.md) | 产品规划定稿 |
+| T3 Code + `jtao` + `jtao-bridge` 融合产品演进 | [产品演进路线图（v2）](./product-roadmap.md) | M1 已完成，下一阶段 M2 |
 
 ## 架构图
 
