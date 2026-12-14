@@ -15,6 +15,7 @@ import (
 type WorktreeHandle struct {
 	Enabled                 bool     `json:"enabled"`
 	Provider                string   `json:"provider,omitempty"`
+	OwnerRunID              string   `json:"ownerRunId,omitempty"`
 	BaseRef                 string   `json:"baseRef"`
 	Path                    string   `json:"path"`
 	WorkspacePath           string   `json:"workspacePath"`
@@ -97,6 +98,13 @@ func (WorktreeManager) PrepareWithOptions(ctx context.Context, opts WorktreePrep
 	}
 	safeRun := sanitizeDirToken(opts.RunID)
 	parentBase := resolveWorktreeBaseDir(opts.Provider)
+	if parentBase != "" {
+		var err error
+		parentBase, err = filepath.Abs(parentBase)
+		if err != nil {
+			return WorktreeHandle{}, err
+		}
+	}
 	parentDir, err := os.MkdirTemp(parentBase, fmt.Sprintf("jtao-wt-%s-", safeRun))
 	if err != nil {
 		return WorktreeHandle{}, fmt.Errorf("create worktree temp dir: %w", err)
@@ -104,23 +112,30 @@ func (WorktreeManager) PrepareWithOptions(ctx context.Context, opts WorktreePrep
 	repoDir := filepath.Join(parentDir, sanitizeRepoFolderName(filepath.Base(opts.WorkspaceRoot)))
 
 	if _, err := runGit(opts.WorkspaceRoot, "worktree", "add", "--detach", repoDir, baseRef); err != nil {
-		_ = os.RemoveAll(parentDir)
+		_ = os.Remove(parentDir)
 		return WorktreeHandle{}, fmt.Errorf("git worktree add: %w", err)
-	}
-	head, err := runGit(repoDir, "rev-parse", "HEAD")
-	if err != nil {
-		_, _ = runGit(opts.WorkspaceRoot, "worktree", "remove", "--force", repoDir)
-		_ = os.RemoveAll(parentDir)
-		return WorktreeHandle{}, fmt.Errorf("read worktree HEAD: %w", err)
 	}
 
 	handle := WorktreeHandle{
 		Enabled:       true,
 		Provider:      strings.ToLower(strings.TrimSpace(opts.Provider)),
+		OwnerRunID:    opts.RunID,
 		BaseRef:       baseRef,
 		Path:          repoDir,
 		WorkspacePath: parentDir,
-		InitialHead:   head,
+	}
+	handle.InitialHead, err = runGit(repoDir, "rev-parse", "HEAD")
+	if err != nil {
+		return handle.preserve("prepare-failed"), fmt.Errorf("read worktree HEAD at %s: %w", repoDir, err)
+	}
+	// Bind the run to this registration, so a stale handle cannot remove a
+	// replacement checkout even if somebody reuses the same path.
+	gitDir, err := runGit(repoDir, "rev-parse", "--absolute-git-dir")
+	if err == nil {
+		err = os.Mkdir(handle.ownerMarker(gitDir), 0o700)
+	}
+	if err != nil {
+		return handle.preserve("prepare-failed"), fmt.Errorf("mark worktree ownership at %s: %w", repoDir, err)
 	}
 
 	if !opts.SkipSetup {
@@ -129,9 +144,7 @@ func (WorktreeManager) PrepareWithOptions(ctx context.Context, opts WorktreePrep
 			handle.SetupSource = src.ConfigPath
 		}
 		if setupErr != nil {
-			_, _ = runGit(opts.WorkspaceRoot, "worktree", "remove", "--force", repoDir)
-			_ = os.RemoveAll(parentDir)
-			return WorktreeHandle{}, setupErr
+			return handle.preserve("setup-failed"), fmt.Errorf("%w (worktree preserved at %s)", setupErr, repoDir)
 		}
 	}
 
@@ -162,55 +175,6 @@ func (WorktreeManager) DetectChanges(h WorktreeHandle) (WorktreeChanges, error) 
 		Files:         files,
 		CurrentHead:   currentHead,
 	}, nil
-}
-
-// Finalize preserves the worktree when edits exist or the run ended in an inspectable
-// non-clean status, and removes it cleanly otherwise.
-func (WorktreeManager) Finalize(workspaceRoot string, h WorktreeHandle, finalStatus string, preserveOnChange, forceCleanup bool) (WorktreeHandle, error) {
-	if !h.Enabled || h.Path == "" {
-		return h, nil
-	}
-
-	changes, err := (WorktreeManager{}).DetectChanges(h)
-	if err != nil && !forceCleanup {
-		h.Preserved = true
-		h.CleanupReason = "detect-changes-error"
-		return h, err
-	}
-
-	shouldPreserve := !forceCleanup && ((preserveOnChange && changes.Changed) || preserveForStatus(finalStatus))
-	if shouldPreserve {
-		h.Preserved = true
-		if changes.Changed {
-			h.CleanupReason = "changes-detected"
-		} else {
-			h.CleanupReason = "status-" + strings.ToLower(strings.TrimSpace(finalStatus))
-		}
-		return h, nil
-	}
-
-	_, rmErr := runGit(workspaceRoot, "worktree", "remove", "--force", h.Path)
-	if h.WorkspacePath != "" {
-		_ = os.RemoveAll(h.WorkspacePath)
-	}
-	h.Path = ""
-	h.WorkspacePath = ""
-	h.Preserved = false
-	if forceCleanup {
-		h.CleanupReason = "force-cleanup"
-	} else {
-		h.CleanupReason = "no-output"
-	}
-	return h, rmErr
-}
-
-func preserveForStatus(status string) bool {
-	switch strings.ToLower(strings.TrimSpace(status)) {
-	case "blocked", "human-gate", "stopped", "failed", "backoff", "merge_pending":
-		return true
-	default:
-		return false
-	}
 }
 
 func resolveWorktreeBaseDir(provider string) string {

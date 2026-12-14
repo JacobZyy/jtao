@@ -1644,6 +1644,10 @@ func acquireIntegrationLock(ctx context.Context, lockDir, workItemID, worktreePa
 		} else if !errors.Is(err, os.ErrExist) {
 			return nil, err
 		}
+		// Best-effort cleanup must never take over a busy integration lock.
+		if timeout == 0 {
+			return nil, os.ErrExist
+		}
 
 		// Check whether an existing lock is stale before waiting.
 		if isStaleIntegrationLock(lockDir, host) {

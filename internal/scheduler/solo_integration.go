@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/JacobZyy/jtao/internal/runner"
@@ -238,6 +239,44 @@ func (s *SoloService) finishHostIntegration(
 		in.ReceiptID = result.receiptIDs[0]
 	}
 	return s.Workflow.SubmitNodeResult(ctx, in)
+}
+
+// Both host-only and agent-assisted integration finish here, while this run
+// still holds the work-item lease and after the last verification has exited.
+func (s *SoloService) finalizeSoloWorktree(ctx context.Context, db *sql.DB, workspaceRoot string, run RunRecord, activeProcess bool) (runner.WorktreeHandle, error) {
+	wt := *run.Worktree
+	if run.Status == "done" && wt.Integrated {
+		wt.Preserved = true
+		if run.Mode != "solo" || wt.OwnerRunID != run.ID || wt.IntegrationNodeID == "" {
+			wt.CleanupReason = "unowned-worktree"
+			return wt, nil
+		}
+		if ctx.Err() != nil || run.StopRequested {
+			wt.CleanupReason = "status-stopped"
+			return wt, nil
+		}
+		// Check just this run and its lease. A resumed or stopped worker may
+		// have superseded our in-memory record during the final turn.
+		var idle bool
+		err := db.QueryRowContext(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM runs r JOIN work_items w ON w.id = r.work_item_id
+				JOIN run_leases l ON l.lease_key = 'workitem:' || w.id AND l.run_id = r.id
+				WHERE r.id = ? AND w.id = ? AND w.status = 'done' AND r.stop_requested = 0
+				AND l.owner_pid = ? AND json_extract(r.worktree_json, '$.path') = ?
+				AND NOT EXISTS (SELECT 1 FROM run_turns WHERE run_id = r.id AND phase_state = 'started')
+			)`, run.ID, run.WorkItemID, os.Getpid(), wt.Path).Scan(&idle)
+		if err != nil || !idle || activeProcess {
+			wt.CleanupReason = "active-worktree"
+			return wt, err
+		}
+		done, err := s.Workflow.SetWorkItemStatus(ctx, workspaceRoot, run.WorkItemID, workflow.WorkDone, false)
+		if err != nil || done.Status != workflow.WorkDone || done.IsActive {
+			wt.CleanupReason = "completion-check-failed"
+			return wt, err
+		}
+	}
+	return s.Worktree.Finalize(workspaceRoot, wt, run.Status, true, true)
 }
 
 func (s *SoloService) finishSoloBranchRelease(ctx context.Context, workspaceRoot string, run RunRecord, title string) (string, error) {

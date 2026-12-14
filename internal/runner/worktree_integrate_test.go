@@ -13,6 +13,7 @@ import (
 
 func initTestGitRepo(t *testing.T) string {
 	t.Helper()
+	t.Setenv("JTAO_WORKTREE_ROOT", t.TempDir())
 	dir := t.TempDir()
 	cmds := [][]string{
 		{"init", "-b", "main"},
@@ -118,8 +119,6 @@ func TestPrepareWithOptionsRunsSetupAndFailsClosed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PrepareWithOptions: %v", err)
 	}
-	defer func() { _, _ = mgr.Finalize(repo, wt, "done", false, true) }()
-
 	if wt.SetupSource != ".codex/environments/environment.toml" {
 		t.Fatalf("expected setupSource recorded, got %q", wt.SetupSource)
 	}
@@ -127,21 +126,23 @@ func TestPrepareWithOptionsRunsSetupAndFailsClosed(t *testing.T) {
 		t.Fatalf("expected setup script artifact inside worktree: %v", err)
 	}
 
-	// Failing setup script must fail closed and remove the broken worktree.
-	badContent := "version = 1\n[setup]\nscript = '''\necho boom >&2\nexit 17\n'''\n"
+	// Failing setup must stop execution without losing files the hook wrote.
+	badContent := "version = 1\n[setup]\nscript = '''\necho local > .env\nexit 17\n'''\n"
 	if err := os.WriteFile(envPath, []byte(badContent), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := runGit(repo, "commit", "-am", "chore: break setup"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mgr.PrepareWithOptions(context.Background(), WorktreePrepareOptions{
+	failed, err := mgr.PrepareWithOptions(context.Background(), WorktreePrepareOptions{
 		WorkspaceRoot: repo,
 		RunID:         "run-setup-fail",
 		Provider:      "codex",
-	}); err == nil {
-		t.Fatalf("expected PrepareWithOptions to fail when setup script exits non-zero")
+	})
+	if err == nil || !failed.Preserved || failed.CleanupReason != "setup-failed" {
+		t.Fatalf("expected preserved failed setup: %+v, %v", failed, err)
 	}
+	assertIntegrationTestFile(t, failed.Path, ".env", "local\n")
 }
 
 func TestIntegrateWorktreeRebasesOntoAdvancedPrimaryWithoutMergeCommit(t *testing.T) {
@@ -157,8 +158,6 @@ func TestIntegrateWorktreeRebasesOntoAdvancedPrimaryWithoutMergeCommit(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = mgr.Finalize(repo, wt, "done", false, true) }()
-
 	// Simulate task work inside the isolated worktree.
 	if err := os.WriteFile(filepath.Join(wt.Path, "feature.txt"), []byte("from worktree\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -218,6 +217,8 @@ func TestIntegrateWorktreeRebasesOntoAdvancedPrimaryWithoutMergeCommit(t *testin
 	if _, err := os.Stat(filepath.Join(commonDir, DefaultIntegrationLockName)); !os.IsNotExist(err) {
 		t.Fatalf("expected integration lock released")
 	}
+	wt.Integrated, wt.IntegratedCommit, wt.IntegratedBranch = true, res.CommitSHA, res.PrimaryBranch
+	assertWorktreeRemoved(t, repo, wt)
 }
 
 func TestIntegrateWorktreeDirtyPrimaryAndConflictPreserveWorktree(t *testing.T) {
@@ -233,7 +234,6 @@ func TestIntegrateWorktreeDirtyPrimaryAndConflictPreserveWorktree(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = mgr.Finalize(repo, wt, "done", false, true) }()
 
 	if err := os.WriteFile(filepath.Join(wt.Path, "README.md"), []byte("worktree line\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -615,7 +615,6 @@ func TestPushPrimaryWorktreeFromPrimaryAndLinkedWorktree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = mgr.Finalize(repo, wt, "done", false, true) }()
 
 	// First push sets upstream on origin/main from primary worktree.
 	res1, err := PushPrimaryWorktree(ctx, wt.Path)
@@ -708,7 +707,6 @@ exit 0
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = mgr.Finalize(repo, wt1, "done", false, true) }()
 
 	if err := os.WriteFile(filepath.Join(wt1.Path, "fe.txt"), []byte("ok\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -751,7 +749,6 @@ exit 0
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = mgr.Finalize(repo, wt2, "done", false, true) }()
 
 	if err := os.WriteFile(filepath.Join(wt2.Path, "fe2.txt"), []byte("ok2\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -787,7 +784,6 @@ exit 0
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = mgr.Finalize(repo, wt3, "done", false, true) }()
 
 	if err := os.WriteFile(filepath.Join(wt3.Path, "bad.ts"), []byte("const x = 1\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -935,7 +931,6 @@ func TestFetchPrimaryUpstreamAndRebaseOntoAheadRemote(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = mgr.Finalize(primary, wt, "done", false, true) }()
 	commitIntegrationTestFile(t, wt.Path, "task.txt", "task change\n")
 
 	// Peer creates a feature branch with a commit and merges --no-ff into main.
@@ -1005,7 +1000,6 @@ func TestAdvancePrimaryFromWorktreeDivergedUpstreamSync(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = mgr.Finalize(primary, wt, "done", false, true) }()
 	commitIntegrationTestFile(t, wt.Path, "task.txt", "task on diverged\n")
 
 	upstream := FetchPrimaryUpstream(ctx, primary)

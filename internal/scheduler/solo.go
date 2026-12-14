@@ -329,6 +329,10 @@ func (s *SoloService) ResumeWithOptions(ctx context.Context, in SoloResumeInput)
 	if detail.Status == workflow.WorkCancelled {
 		return SoloRunResult{}, fmt.Errorf("work item %s is cancelled and cannot be resumed", run.WorkItemID)
 	}
+	if run.Status == "done" && detail.Status == workflow.WorkDone && run.Worktree != nil &&
+		run.Worktree.Integrated && run.Worktree.Path == "" && run.Worktree.WorkspacePath == "" {
+		return SoloRunResult{Run: *run, WorkItem: detail.WorkItem, FinalNote: run.SummaryText}, nil
+	}
 	policy, err := selectSoloPolicy(detail.WorkItem, SoloRunInput{
 		UseWorktree:     in.UseWorktree,
 		DisableWorktree: in.DisableWorktree || (run.Worktree != nil && !run.Worktree.Enabled && !in.UseWorktree),
@@ -555,7 +559,8 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 	}
 	defer slot.Release()
 
-	if opts.PrepareWorktree && (run.Worktree == nil || !run.Worktree.Enabled) {
+	if opts.PrepareWorktree && (run.Worktree == nil || !run.Worktree.Enabled ||
+		run.Worktree.CleanupReason == "setup-failed" || run.Worktree.CleanupReason == "prepare-failed") {
 		wt, wtErr := s.Worktree.PrepareWithOptions(ctx, runner.WorktreePrepareOptions{
 			WorkspaceRoot: workspaceRoot,
 			RunID:         run.ID,
@@ -565,6 +570,9 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 		if wtErr != nil {
 			persistCtx := context.WithoutCancel(ctx)
 			run.Status = "failed"
+			if wt.Preserved {
+				run.Worktree = &wt
+			}
 			run.SummaryText = wtErr.Error()
 			run.UpdatedAt = s.now().UTC().Format(time.RFC3339Nano)
 			_ = updateRun(persistCtx, db, run)
@@ -601,8 +609,10 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 	}
 
 	execCwd := runner.ResolveExecutionCwd(workspaceRoot, run.Worktree)
+	var activeProcess bool
 	verify := &hostVerification{
 		workflow: s.Workflow, agent: ag, timeout: turnTimeout, offload: s.offloadHook(),
+		activeProcess: &activeProcess,
 		input: runner.ReceiptExecInput{
 			WorkspaceRoot: workspaceRoot, ExecutionCwd: execCwd, ReadOnly: readOnly,
 			WorkItemID: run.WorkItemID, RunID: run.ID, SessionID: sessionID,
@@ -912,6 +922,7 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 			Env:           turnEnv,
 			Offload:       s.offloadHook(),
 		})
+		activeProcess = activeProcess || turnRes.TreeAlive
 
 		// 4. Evaluate process safety guards first (fail-closed on surviving process trees).
 		outcome, failureClass, summary, selfReport, agentRefs, shouldStop := interpretTurnResult(turnRes, runErr)
@@ -1224,13 +1235,11 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 		}
 	}
 	if isolated {
-		integrated := run.Status == "done" && run.Worktree.Integrated
-		if integrated {
-			// Clear the active-work-item marker now that primary contains the verified work.
-			_, _ = s.Workflow.SetWorkItemStatus(persistCtx, workspaceRoot, run.WorkItemID, workflow.WorkDone, false)
-		}
-		finalWT, cleanupErr := s.Worktree.Finalize(workspaceRoot, *run.Worktree, run.Status, true, integrated)
+		finalWT, cleanupErr := s.finalizeSoloWorktree(ctx, db, workspaceRoot, run, activeProcess)
 		run.Worktree = &finalWT
+		if run.Status == "done" && finalWT.Preserved && finalWT.Integrated {
+			finalNote += fmt.Sprintf(". Worktree preserved at %s (%s)", finalWT.Path, finalWT.CleanupReason)
+		}
 		if cleanupErr != nil {
 			finalNote = fmt.Sprintf("%s. Worktree finalization: %v", finalNote, cleanupErr)
 		}

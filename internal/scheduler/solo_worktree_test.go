@@ -53,14 +53,14 @@ func initSoloGitRepo(t *testing.T) string {
 	soloGit(t, dir, "config", "user.name", "Test User")
 	soloGit(t, dir, "config", "user.email", "test@example.com")
 
-	if err := os.WriteFile(filepath.Join(dir, ".gitignore"), []byte(".jtao/\n.setup-ok\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, ".gitignore"), []byte(".jtao/\nnode_modules/\n.env.local\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	envToml := filepath.Join(dir, ".codex", "environments", "environment.toml")
 	if err := os.MkdirAll(filepath.Dir(envToml), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(envToml, []byte("version = 1\n[setup]\nscript = '''\necho ready > .setup-ok\n'''\n"), 0o644); err != nil {
+	if err := os.WriteFile(envToml, []byte("version = 1\n[setup]\nscript = '''\nmkdir -p node_modules/fixture && echo ready > node_modules/fixture/index.js\n'''\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	soloGit(t, dir, "add", ".")
@@ -100,7 +100,7 @@ exit 1
 				Objective: "Write delivered.txt",
 				VerifySpec: &workflow.VerifyCommandSpec{
 					Command:          "sh",
-					Args:             []string{"-c", "test -f .setup-ok && test -f delivered.txt"},
+					Args:             []string{"-c", "test -f node_modules/fixture/index.js && test -f delivered.txt"},
 					ExpectedExitCode: 0,
 				},
 			},
@@ -109,10 +109,12 @@ exit 1
 		t.Fatal(err)
 	}
 
+	var source string
 	calls := 0
 	fake := stubAgentRunner{fn: func(_ context.Context, in runner.RunTurnInput) (runner.RunTurnResult, error) {
 		calls++
 		wt := in.ExecutionCwd
+		source = wt
 		if wt == repo {
 			t.Fatal("turn ran in the primary worktree")
 		}
@@ -171,8 +173,18 @@ exit 1
 	if res.Run.Worktree.IntegratedMessage != "feat: deliver file" || res.Run.Worktree.IntegratedBranch != "main" {
 		t.Fatalf("expected integrated commit message and branch recorded, got %+v", res.Run.Worktree)
 	}
-	if res.Run.Worktree.Path != "" {
-		t.Fatalf("expected temporary worktree cleaned up after integration, got %q", res.Run.Worktree.Path)
+	if _, err := os.Stat(filepath.Dir(source)); !os.IsNotExist(err) {
+		t.Fatalf("isolated worktree and dependencies still on disk: %v", err)
+	}
+	stored, err := LatestRun(ctx, wf, repo, res.Run.ID, "")
+	if err != nil || stored.Worktree.Path != "" || stored.Worktree.WorkspacePath != "" ||
+		stored.Worktree.Preserved || stored.Worktree.CleanupReason != "integrated" ||
+		stored.Worktree.IntegratedCommit != res.Run.Worktree.IntegratedCommit {
+		t.Fatalf("unexpected persisted cleanup result: %+v, %v", stored, err)
+	}
+	again, err := svc.Resume(ctx, repo, res.Run.ID, 0, 0, PacingConfig{}, fake)
+	if err != nil || again.Run.Status != "done" || again.Turns != 0 || again.Run.Worktree.Path != "" || calls != 2 {
+		t.Fatalf("repeated completion should be a no-op: %+v, %v", again, err)
 	}
 
 	// Delivered file must now exist cleanly committed in primary worktree.
@@ -286,6 +298,66 @@ fi`, "verify", repo},
 	}
 }
 
+func TestSoloIntegratedWorktreePreservation(t *testing.T) {
+	for _, tc := range []struct{ name, reason string }{
+		{"locked", "worktree-locked"},
+		{"ignored-file", "ignored-local-files"},
+		{"live-process", "active-worktree"},
+		{"missing-evidence", "completion-check-failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			repo := initSoloGitRepo(t)
+			wf := workflow.NewService()
+			defer wf.Close()
+			item, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+				WorkspaceRoot: repo, Title: "preserve " + tc.name, Nodes: []workflow.TaskNode{{ID: "edit"}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var source string
+			fake := stubAgentRunner{fn: func(_ context.Context, in runner.RunTurnInput) (runner.RunTurnResult, error) {
+				source = in.ExecutionCwd
+				writeSoloFile(t, source, "feature", "ready")
+				soloGit(t, source, "add", "feature")
+				soloGit(t, source, "commit", "-m", "feat: deliver feature")
+				out, err := soloSuccess("ready", "file:feature")
+				switch tc.name {
+				case "locked":
+					soloGit(t, repo, "worktree", "lock", source)
+				case "ignored-file":
+					writeSoloFile(t, source, ".env.local", "user settings")
+				case "live-process":
+					out.TreeAlive = true
+				case "missing-evidence":
+					return soloSuccess("ready")
+				}
+				return out, err
+			}}
+			svc := SoloService{Workflow: wf}
+			res, err := svc.Run(ctx, SoloRunInput{WorkspaceRoot: repo, WorkItemID: item.ID, RunnerOverride: fake})
+			if err != nil || res.Run.Status != "done" || !res.Run.Worktree.Integrated || !strings.Contains(res.FinalNote, tc.reason) {
+				t.Fatalf("expected successful integration with preservation: %+v, %v", res, err)
+			}
+			stored, err := LatestRun(ctx, wf, repo, res.Run.ID, "")
+			if err != nil || !stored.Worktree.Preserved || stored.Worktree.CleanupReason != tc.reason ||
+				stored.Worktree.Path != source || stored.Worktree.WorkspacePath != filepath.Dir(source) ||
+				stored.Worktree.IntegratedCommit != soloGit(t, repo, "rev-parse", "HEAD") {
+				t.Fatalf("unexpected preservation record: %+v, %v", stored, err)
+			}
+			if _, err := os.Stat(filepath.Join(source, "node_modules/fixture/index.js")); err != nil {
+				t.Fatalf("dependencies lost: %v", err)
+			}
+			if tc.name == "ignored-file" {
+				if data, err := os.ReadFile(filepath.Join(source, ".env.local")); err != nil || string(data) != "user settings" {
+					t.Fatalf("local file changed: %q, %v", data, err)
+				}
+			}
+		})
+	}
+}
+
 func TestSoloWorktreeMergePendingResumesWithoutModelCall(t *testing.T) {
 	for _, mode := range []workflow.DeliveryMode{workflow.DeliveryMergeAndPush, workflow.DeliveryLocalOnly} {
 		t.Run(string(mode), func(t *testing.T) { testSoloMergePendingResume(t, mode) })
@@ -330,10 +402,15 @@ func testSoloMergePendingResume(t *testing.T, mode workflow.DeliveryMode) {
 	dirtyFile := filepath.Join(repo, "output.txt")
 	writeSoloFile(t, repo, "output.txt", "user wip\n")
 	writeSoloFile(t, repo, "unrelated.txt", "preserve this work\n")
+	svc := &SoloService{Workflow: wf}
+	const runID = "run:solo:pending"
 	calls := 0
 	fake := stubAgentRunner{fn: func(_ context.Context, in runner.RunTurnInput) (runner.RunTurnResult, error) {
 		calls++
 		if calls == 1 {
+			if _, err := svc.Resume(ctx, repo, runID, 0, 0, PacingConfig{}, stubAgentRunner{}); err == nil || !strings.Contains(err.Error(), "already held") {
+				t.Fatalf("a second worker could reuse the active worktree: %v", err)
+			}
 			writeSoloFile(t, in.ExecutionCwd, "output.txt", "done\n")
 			return soloSuccess("updated output", "file:output.txt")
 		}
@@ -344,11 +421,10 @@ func testSoloMergePendingResume(t *testing.T, mode workflow.DeliveryMode) {
 		soloGit(t, in.ExecutionCwd, "commit", "-m", "feat: update output")
 		return soloSuccess("committed output")
 	}}
-	svc := &SoloService{Workflow: wf}
-
 	res, err := svc.Run(ctx, SoloRunInput{
 		WorkspaceRoot:  repo,
 		WorkItemID:     "wi-wt-resume",
+		RunID:          runID,
 		MaxIterations:  1,
 		Pacing:         PacingConfig{Enabled: true, QuotaMaxTurns: 2, QuotaWindow: time.Hour},
 		RunnerOverride: fake,
@@ -359,7 +435,7 @@ func testSoloMergePendingResume(t *testing.T, mode workflow.DeliveryMode) {
 	if res.Run.Status != "merge_pending" || res.WorkItem.Status != workflow.WorkMergePending {
 		t.Fatalf("expected merge_pending with an overlapping primary change, got run=%s wi=%s note=%s", res.Run.Status, res.WorkItem.Status, res.FinalNote)
 	}
-	if res.Run.Worktree == nil || !res.Run.Worktree.Preserved || res.Run.Worktree.Path == "" {
+	if res.Run.Worktree == nil || !res.Run.Worktree.Preserved || res.Run.Worktree.Path == "" || res.Run.Worktree.CleanupReason != "status-merge_pending" {
 		t.Fatalf("expected worktree preserved for resume, got %+v", res.Run.Worktree)
 	}
 	if calls != 2 {
@@ -512,6 +588,9 @@ func TestSoloResumeAutoRebasesCleanStalePendingCommitZeroToken(t *testing.T) {
 	}
 	if parent := soloGit(t, repo, "rev-parse", "HEAD^"); parent != latestHead {
 		t.Fatalf("task commit parent is %s, want %s", parent, latestHead)
+	}
+	if _, err := os.Stat(pending.Run.Worktree.WorkspacePath); !os.IsNotExist(err) {
+		t.Fatalf("rebased worktree still exists: %v", err)
 	}
 	snap, err := InspectRun(ctx, wf, repo, res.Run.ID, "")
 	if err != nil || len(snap.Turns) != 1 || len(snap.Turns[0].ReceiptIDs) != 1 {
@@ -677,7 +756,7 @@ func TestSoloBranchReleaseCommitsWithoutIntegrating(t *testing.T) {
 		t.Fatalf("branch release did not complete: %+v, %v", res, err)
 	}
 	wt := res.Run.Worktree
-	if wt == nil || !wt.Preserved || wt.Integrated || wt.IntegrationNodeID != "" {
+	if wt == nil || !wt.Preserved || wt.Integrated || wt.IntegrationNodeID != "" || wt.CleanupReason != "not-integrated" {
 		t.Fatalf("unexpected release worktree: %+v", wt)
 	}
 	detail, err := wf.GetWorkItem(ctx, repo, item.ID)

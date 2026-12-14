@@ -46,7 +46,9 @@ func AcquireLease(ctx context.Context, db *sql.DB, leaseKey, runID string) (*Lea
 		expTime, parseErr := time.Parse(time.RFC3339Nano, existingExpires)
 		notExpired := parseErr == nil && expTime.After(now)
 		sameHost := existingHost == host
-		if notExpired && existingRun != runID && (!sameHost || runner.IsProcessOwnerAlive(existingPID, existingIdentity)) {
+		// Resume reuses the same run ID and worktree. It must not displace
+		// a live worker that could still be using or finalizing that checkout.
+		if notExpired && (!sameHost || runner.IsProcessOwnerAlive(existingPID, existingIdentity)) {
 			return nil, fmt.Errorf("lease %s is already held by run %s (pid=%d, host=%s)", leaseKey, existingRun, existingPID, existingHost)
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM run_leases WHERE lease_key = ?`, leaseKey); err != nil {

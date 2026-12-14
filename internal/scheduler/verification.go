@@ -17,13 +17,14 @@ import (
 // hostVerification is scoped to one claim. Each execution, including a repair,
 // acquires its own verification slot. No slot is held during AI diagnosis.
 type hostVerification struct {
-	workflow    *workflow.SQLiteService
-	agent       runner.AgentRunner
-	timeout     time.Duration
-	offload     runner.OffloadHook
-	input       runner.ReceiptExecInput
-	acquireSlot func(context.Context) (*ExecutionSlot, error)
-	findings    []string
+	workflow      *workflow.SQLiteService
+	agent         runner.AgentRunner
+	timeout       time.Duration
+	offload       runner.OffloadHook
+	input         runner.ReceiptExecInput
+	acquireSlot   func(context.Context) (*ExecutionSlot, error)
+	activeProcess *bool
+	findings      []string
 }
 
 type verificationResult struct {
@@ -64,6 +65,9 @@ func (v *hostVerification) execute(ctx context.Context, id string, spec workflow
 	defer slot.Release()
 	executor := runner.ReceiptExecutor{Sink: v.store, Offload: v.offload}
 	out, err := executor.RunAndRecord(ctx, in)
+	if out.Result.TreeAlive && v.activeProcess != nil {
+		*v.activeProcess = true
+	}
 	if err != nil {
 		return verificationResult{}, err
 	}
@@ -175,6 +179,9 @@ Failure: %s`, hint, argv, first.Reason)
 		UserPrompt: prompt, OutputSchema: repairSchema, SandboxMode: "read-only",
 		Timeout: min(runner.NormalizeTimeout(v.timeout), 2*time.Minute),
 	})
+	if res.TreeAlive && v.activeProcess != nil {
+		*v.activeProcess = true
+	}
 	if err != nil || ctx.Err() != nil || res.ExitCode != 0 || res.TimedOut || res.Aborted || res.TreeAlive || res.Error != "" {
 		return reject("read-only diagnosis failed")
 	}

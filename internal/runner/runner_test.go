@@ -196,6 +196,7 @@ func TestReceiptExecutorReadOnlyDeniesWrites(t *testing.T) {
 }
 
 func TestWorktreeLifecyclePreserveAndCleanup(t *testing.T) {
+	t.Setenv("JTAO_WORKTREE_ROOT", t.TempDir())
 	repo := initTempGitRepo(t)
 	mgr := WorktreeManager{}
 
@@ -231,8 +232,13 @@ func TestWorktreeLifecyclePreserveAndCleanup(t *testing.T) {
 	if !finalDirty.Preserved || finalDirty.Path == "" {
 		t.Fatalf("expected dirty worktree preserved, got %+v", finalDirty)
 	}
-	// Clean up temp worktree after asserting preservation.
-	_, _ = mgr.Finalize(repo, finalDirty, "done", true, true)
+	// The legacy force argument must not override local edits.
+	finalDirty.Integrated = true
+	retry, err := mgr.Finalize(repo, finalDirty, "done", false, true)
+	if err != nil || !retry.Preserved || retry.CleanupReason != "changes-detected" {
+		t.Fatalf("unsafe cleanup of dirty worktree: %+v, %v", retry, err)
+	}
+	assertIntegrationTestFile(t, wtDirty.Path, "change.txt", "hello")
 }
 
 func TestExtractJSONObject(t *testing.T) {
