@@ -328,6 +328,78 @@ func TestMCPWorkflowReceiptRunFallbackPATHAndNotFoundError(t *testing.T) {
 	}
 }
 
+func TestMCPWorkItemOriginSession(t *testing.T) {
+	t.Setenv("JTAO_STATE_DIR", t.TempDir())
+	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "legacy-env")
+	t.Setenv("T3CODE_THREAD_ID", " thread-1 ")
+	ctx := t.Context()
+	ws := t.TempDir()
+	wf := workflow.NewService()
+	defer wf.Close()
+
+	srv := NewServer(Config{DefaultWorkspace: ws, Only: "workflow", Workflow: wf})
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	serverSession, err := srv.Connect(ctx, serverTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serverSession.Close()
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.0.1"}, nil)
+	session, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	call := func(name string, args map[string]any) *mcp.CallToolResult {
+		t.Helper()
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+		if err != nil || res.IsError {
+			t.Fatalf("%s failed: err=%v res=%+v", name, err, res)
+		}
+		return res
+	}
+	checkOrigin := func(id, client, sessionID string) {
+		t.Helper()
+		item, err := wf.GetWorkItem(ctx, ws, id)
+		if err != nil || item == nil {
+			t.Fatalf("load %s: item=%v err=%v", id, item, err)
+		}
+		if item.OriginClient != client || item.OriginSessionID != sessionID {
+			t.Errorf("%s origin = %q/%q, want %q/%q", id, item.OriginClient, item.OriginSessionID, client, sessionID)
+		}
+	}
+
+	call("workflow_work_create", map[string]any{"title": "automatic"})
+	checkOrigin("automatic", "t3code", "thread-1")
+	call("workflow_work_create", map[string]any{
+		"title": "create", "origin_client": "antigravity", "origin_session_id": "provider-id",
+	})
+	checkOrigin("create", "t3code", "thread-1")
+	call("workflow_auto_gate", map[string]any{
+		"message": "/plan gate", "client": "codex", "session_id": "codex-id",
+	})
+	checkOrigin("gate", "t3code", "thread-1")
+
+	ack := call("workflow_auto_gate", map[string]any{"message": "ok"})
+	raw, err := json.Marshal(ack.StructuredContent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out autoGateOut
+	if err := json.Unmarshal(raw, &out); err != nil || out.WorkItem == nil || out.WorkItem.ID != "gate" {
+		t.Fatalf("expected acknowledgement to reuse the T3 thread's WorkItem, got %s, %v", raw, err)
+	}
+
+	t.Setenv("T3CODE_THREAD_ID", "")
+	call("workflow_work_create", map[string]any{
+		"title": "legacy", "origin_client": "codex", "origin_session_id": "caller-id",
+	})
+	checkOrigin("legacy", "codex", "caller-id")
+	call("workflow_auto_gate", map[string]any{"message": "/plan fallback", "work_item_id": "fallback"})
+	checkOrigin("fallback", "antigravity", "legacy-env")
+}
+
 func TestMCPWorkCreatePersistsDependencyReasonAndMarkdown(t *testing.T) {
 	ctx := context.Background()
 	ws := t.TempDir()

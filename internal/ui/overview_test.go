@@ -1236,6 +1236,46 @@ func TestCollectOverviewSurfacesNodeRetryReasonAndAttempts(t *testing.T) {
 	}
 }
 
+func TestOverviewOriginTranscript(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("JTAO_STATE_DIR", "")
+	t.Setenv("T3CODE_THREAD_ID", "another-thread")
+	const sessionID = "shared-id"
+	transcript := filepath.Join(home, ".gemini", "antigravity", "brain", sessionID, ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(transcript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(transcript, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct{ client, wantPath string }{
+		{"t3code", ""},
+		{"antigravity", transcript},
+		{"mcp", transcript},
+	} {
+		t.Run(tc.client, func(t *testing.T) {
+			ws := t.TempDir()
+			wf := workflow.NewService()
+			defer wf.Close()
+			if _, err := wf.CreateWorkItem(t.Context(), workflow.CreateWorkItemInput{
+				WorkspaceRoot: ws, Title: "origin", OriginClient: tc.client, OriginSessionID: sessionID,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			snap := CollectOverview(t.Context(), wf, []string{ws})
+			if len(snap.Items) != 1 {
+				t.Fatalf("expected one WorkItem, got %d", len(snap.Items))
+			}
+			item := snap.Items[0]
+			if item.OriginClient != tc.client || item.OriginSessionID != sessionID || item.OriginTranscriptPath != tc.wantPath {
+				t.Fatalf("unexpected origin %q/%q with transcript %q", item.OriginClient, item.OriginSessionID, item.OriginTranscriptPath)
+			}
+		})
+	}
+}
+
 func TestServerArchiveAndWorkItemLogEndpoints(t *testing.T) {
 	ctx := context.Background()
 	wf := workflow.NewService()

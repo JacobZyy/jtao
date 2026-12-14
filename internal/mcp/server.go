@@ -314,8 +314,8 @@ type autoGateArgs struct {
 	WorkspaceRoot  string `json:"workspace_root,omitempty" jsonschema:"Absolute path to project workspace"`
 	Message        string `json:"message" jsonschema:"User message or slash command"`
 	ExplicitIntent string `json:"explicit_intent,omitempty" jsonschema:"Explicit intent: direct|plan|team|harness|debug|review"`
-	Client         string `json:"client,omitempty" jsonschema:"Caller client name (codex|claude)"`
-	SessionID      string `json:"session_id,omitempty" jsonschema:"Current session ID"`
+	Client         string `json:"client,omitempty" jsonschema:"Fallback client when T3CODE_THREAD_ID is unset"`
+	SessionID      string `json:"session_id,omitempty" jsonschema:"Fallback session ID when T3CODE_THREAD_ID is unset"`
 	WorkItemID     string `json:"work_item_id,omitempty" jsonschema:"Optional declared WorkItem ID"`
 	DryRun         bool   `json:"dry_run,omitempty" jsonschema:"Classify only without persisting"`
 }
@@ -353,8 +353,8 @@ type workCreateArgs struct {
 	Blueprint       string                 `json:"blueprint,omitempty" jsonschema:"single | feature | bugfix | refactor | security"`
 	IsolationMode   workflow.IsolationMode `json:"isolation_mode,omitempty" jsonschema:"worktree | direct | readonly (defaults to workspace policy)"`
 	DeliveryMode    workflow.DeliveryMode  `json:"delivery_mode,omitempty" jsonschema:"merge_and_push | branch_release | local_only | report_only (defaults to workspace policy)"`
-	OriginClient    string                 `json:"origin_client,omitempty" jsonschema:"Originating client (e.g. antigravity | gemini | codex | claude)"`
-	OriginSessionID string                 `json:"origin_session_id,omitempty" jsonschema:"Originating conversation or session ID so this WorkItem links back to the chat that created it"`
+	OriginClient    string                 `json:"origin_client,omitempty" jsonschema:"Fallback origin client when T3CODE_THREAD_ID is unset"`
+	OriginSessionID string                 `json:"origin_session_id,omitempty" jsonschema:"Fallback origin session ID when T3CODE_THREAD_ID is unset"`
 	DependsOn       []workDependencyArg    `json:"depends_on,omitempty" jsonschema:"Optional upstream WorkItem dependencies. Only set for genuine code/contract prerequisites (cross-repo contract, shared abstraction/removal prerequisite, or heavy refactor of the same source file). Do NOT chain unrelated same-repo WorkItems just because another run is active or touches a shared test file — Solo/Team runs use isolated git worktrees and AI merge integration by default. When serializing on a specific source file, depend on the exact WorkItem modifying that file rather than tail-chaining onto the latest active WorkItem."`
 	Nodes           []createWorkNodeArg    `json:"nodes,omitempty" jsonschema:"Custom DAG nodes (overrides blueprint)"`
 	SetActive       bool                   `json:"set_active,omitempty" jsonschema:"Mark as workspace active WorkItem"`
@@ -417,11 +417,12 @@ func registerWorkflowTools(srv *mcp.Server, cfg Config) {
 		if activeDetail != nil {
 			active = &activeDetail.WorkItem
 		}
+		originClient, originSession := resolveOriginSession(in.Client, in.SessionID)
 		decision := cfg.Workflow.ClassifyPolicy(workflow.PolicyClassifyInput{
 			Message:        in.Message,
 			ExplicitIntent: in.ExplicitIntent,
-			Client:         in.Client,
-			SessionID:      in.SessionID,
+			Client:         originClient,
+			SessionID:      originSession,
 			WorkItemID:     in.WorkItemID,
 			ActiveItem:     active,
 		})
@@ -438,8 +439,8 @@ func registerWorkflowTools(srv *mcp.Server, cfg Config) {
 				Title:           decision.CleanedPrompt,
 				Objective:       decision.CleanedPrompt,
 				Route:           decision.RouteHint,
-				OriginClient:    in.Client,
-				OriginSessionID: in.SessionID,
+				OriginClient:    originClient,
+				OriginSessionID: originSession,
 				SetActive:       true,
 				ExportMarkdown:  true,
 			})
@@ -860,6 +861,9 @@ func registerSchedulerTools(srv *mcp.Server, cfg Config) {
 }
 
 func resolveOriginSession(client, sessionID string) (string, string) {
+	if threadID := strings.TrimSpace(os.Getenv("T3CODE_THREAD_ID")); threadID != "" {
+		return "t3code", threadID
+	}
 	c := strings.TrimSpace(client)
 	s := strings.TrimSpace(sessionID)
 	if s == "" {

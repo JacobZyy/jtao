@@ -55,6 +55,39 @@ func TestWorkGraphAndReceiptEnv(t *testing.T) {
 	}
 }
 
+func TestWorkCreateOriginSession(t *testing.T) {
+	originFlags := []string{"--origin-client", "codex", "--origin-session-id", "provider-id"}
+	for _, tc := range []struct {
+		name, threadID          string
+		flags                   []string
+		wantClient, wantSession string
+	}{
+		{"automatic", "thread-1", nil, "t3code", "thread-1"},
+		{"thread overrides flags", " thread-1 ", originFlags, "t3code", "thread-1"},
+		{"legacy flags", "", originFlags, "codex", "provider-id"},
+		{"legacy default", "", nil, "cli", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("JTAO_STATE_DIR", t.TempDir())
+			t.Setenv("T3CODE_THREAD_ID", tc.threadID)
+			app := &App{Workspace: t.TempDir(), Workflow: workflow.NewService()}
+			defer app.Workflow.Close()
+			cmd := newWorkCmd(app)
+			cmd.SetArgs(append([]string{"create", "--title", "origin", "--export-md=false"}, tc.flags...))
+			if err := cmd.ExecuteContext(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			item, err := app.Workflow.GetWorkItem(t.Context(), app.Workspace, "origin")
+			if err != nil || item == nil {
+				t.Fatalf("load origin: item=%v err=%v", item, err)
+			}
+			if item.OriginClient != tc.wantClient || item.OriginSessionID != tc.wantSession {
+				t.Fatalf("origin = %q/%q, want %q/%q", item.OriginClient, item.OriginSessionID, tc.wantClient, tc.wantSession)
+			}
+		})
+	}
+}
+
 func TestWorkCreateDefaultsAndSoloPolicyOverrides(t *testing.T) {
 	t.Setenv("JTAO_STATE_DIR", t.TempDir())
 	ws := t.TempDir()

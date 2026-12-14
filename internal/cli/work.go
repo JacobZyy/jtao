@@ -65,7 +65,7 @@ func newWorkCmd(app *App) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			detail, err := app.Workflow.CreateWorkItem(cmd.Context(), workflow.CreateWorkItemInput{
+			input := workflow.CreateWorkItemInput{
 				WorkspaceRoot:   app.Workspace,
 				ID:              id,
 				Title:           title,
@@ -80,7 +80,11 @@ func newWorkCmd(app *App) *cobra.Command {
 				Edges:           edges,
 				SetActive:       setActive,
 				ExportMarkdown:  exportMD,
-			})
+			}
+			if threadID := strings.TrimSpace(os.Getenv("T3CODE_THREAD_ID")); threadID != "" {
+				input.OriginClient, input.OriginSessionID = "t3code", threadID
+			}
+			detail, err := app.Workflow.CreateWorkItem(cmd.Context(), input)
 			if err != nil {
 				return err
 			}
@@ -96,8 +100,8 @@ func newWorkCmd(app *App) *cobra.Command {
 	createCmd.Flags().StringVar(&isolationMode, "isolation-mode", "", "worktree|direct|readonly (defaults to workspace policy)")
 	createCmd.Flags().StringVar(&deliveryMode, "delivery-mode", "", "merge_and_push|branch_release|local_only|report_only (defaults to workspace policy)")
 	createCmd.Flags().StringVar(&graphFile, "graph", "", "Path to JSON file with {nodes, edges, dependsOn}. Prefer verifySpec command + args array + env object")
-	createCmd.Flags().StringVar(&originClient, "origin-client", "", "Origin client name (e.g. antigravity|codex|cli)")
-	createCmd.Flags().StringVar(&originSessionID, "origin-session-id", "", "Origin conversation/session ID")
+	createCmd.Flags().StringVar(&originClient, "origin-client", "", "Fallback origin client when T3CODE_THREAD_ID is unset")
+	createCmd.Flags().StringVar(&originSessionID, "origin-session-id", "", "Fallback origin session ID when T3CODE_THREAD_ID is unset")
 	createCmd.Flags().StringSliceVar(&dependsOnFlags, "depends-on", nil, "Upstream WorkItem IDs in this workspace")
 	createCmd.Flags().BoolVar(&setActive, "active", true, "Set as workspace active WorkItem")
 	createCmd.Flags().BoolVar(&exportMD, "export-md", true, "Project .jtao/workflow/plans/<date>-<id>.md")

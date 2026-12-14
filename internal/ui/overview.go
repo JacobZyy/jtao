@@ -590,6 +590,11 @@ func buildWorkItemProgress(
 		}
 	}
 
+	originClient := strings.TrimSpace(detail.OriginClient)
+	var transcriptPath string
+	if originClient != "t3code" {
+		transcriptPath = resolveAntigravityTranscript(detail.OriginSessionID)
+	}
 	out := WorkItemProgress{
 		ID:                   detail.ID,
 		Title:                detail.Title,
@@ -597,9 +602,9 @@ func buildWorkItemProgress(
 		WorkspacePath:        ws,
 		ProjectPath:          projectPath,
 		ProjectLabel:         projectLabel,
-		OriginClient:         strings.TrimSpace(detail.OriginClient),
+		OriginClient:         originClient,
 		OriginSessionID:      strings.TrimSpace(detail.OriginSessionID),
-		OriginTranscriptPath: resolveAntigravityTranscript(detail.OriginSessionID),
+		OriginTranscriptPath: transcriptPath,
 		Archived:             strings.TrimSpace(detail.ArchivedAt) != "",
 		ArchivedAt:           strings.TrimSpace(detail.ArchivedAt),
 		IsGitRepo:            isGit,
