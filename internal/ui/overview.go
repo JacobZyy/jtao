@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/JacobZyy/jtao/internal/deploy"
 	"github.com/JacobZyy/jtao/internal/runner"
 	"github.com/JacobZyy/jtao/internal/scheduler"
 	"github.com/JacobZyy/jtao/internal/workflow"
@@ -30,11 +31,12 @@ const (
 
 // OverviewSnapshot is the read-only global progress view across registered workspaces.
 type OverviewSnapshot struct {
-	GeneratedAt string                       `json:"generatedAt"`
-	Workspaces  []WorkspaceSummary           `json:"workspaces"`
-	Counts      OverviewCounts               `json:"counts"`
-	Concurrency *scheduler.ConcurrencyStatus `json:"concurrency,omitempty"`
-	Items       []WorkItemProgress           `json:"items"`
+	GeneratedAt   string                       `json:"generatedAt"`
+	Workspaces    []WorkspaceSummary           `json:"workspaces"`
+	Counts        OverviewCounts               `json:"counts"`
+	Concurrency   *scheduler.ConcurrencyStatus `json:"concurrency,omitempty"`
+	DeployTargets []deploy.TargetStatus        `json:"deployTargets,omitempty"`
+	Items         []WorkItemProgress           `json:"items"`
 }
 
 // WorkspaceSummary identifies one observed repository and any read error encountered.
@@ -186,11 +188,14 @@ type NodeProgress struct {
 const (
 	defaultOverviewRemoteWait = 1500 * time.Millisecond
 	forcedOverviewRemoteWait  = 8 * time.Second
+	overviewDeployWait        = 150 * time.Millisecond
+	overviewDeployMaxAge      = time.Second
 )
 
-// OverviewOptions configures optional remote git push-status reconciliation when collecting an overview snapshot.
+// OverviewOptions configures remote Git reconciliation and shared deploy probes.
 type OverviewOptions struct {
 	RemoteSync runner.RemoteSyncOptions
+	Deploy     *deploy.Monitor
 }
 
 // CollectOverview aggregates read-only WorkItem progress across all given workspaces.
@@ -407,6 +412,15 @@ func CollectOverviewWithOptions(ctx context.Context, wf *workflow.SQLiteService,
 		return snap.Items[i].ID < snap.Items[j].ID
 	})
 
+	// Slow or misconfigured deployments must not hide WorkItem progress. Cold
+	// targets can be unknown on the first frame and update on the next SSE poll.
+	monitor := opts.Deploy
+	if monitor == nil {
+		monitor = new(deploy.Monitor)
+	}
+	deployCtx, cancel := context.WithTimeout(ctx, overviewDeployWait)
+	defer cancel()
+	snap.DeployTargets, _ = monitor.Snapshot(deployCtx, overviewDeployMaxAge)
 	return snap
 }
 

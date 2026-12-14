@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/JacobZyy/jtao/internal/deploy"
 	"github.com/JacobZyy/jtao/internal/workflow"
 )
 
@@ -48,6 +49,12 @@ func TestExecutionConfigSharesConfigFileWithOtherWriters(t *testing.T) {
 	}
 
 	writers := []func() error{
+		func() error {
+			return deploy.SaveTargets([]deploy.DeployTargetConfig{{
+				ID: "sample", Kind: "binary", WorkspacePath: workspace,
+				Detect: deploy.DetectConfig{Strategy: deploy.StrategyBinary, Path: "bin/tool"},
+			}})
+		},
 		func() error {
 			_, err := UpdateExecutionConfig(ExecutionConfigUpdate{NodeMaxOldSpaceMB: new(768)})
 			return err
@@ -92,6 +99,9 @@ func TestExecutionConfigSharesConfigFileWithOtherWriters(t *testing.T) {
 	}
 	if cfg := LoadConcurrencyConfig(); cfg.MaxConcurrentRuns != 4 {
 		t.Fatalf("concurrent updates left concurrency config %+v", cfg)
+	}
+	if targets, err := deploy.LoadTargets(); err != nil || len(targets) != 1 || targets[0].ID != "sample" {
+		t.Fatalf("concurrent updates left deploy targets %+v, %v", targets, err)
 	}
 	if policy, err := ReadWorkspacePolicy(workspace); err != nil || policy.DeliveryMode != workflow.DeliveryLocalOnly {
 		t.Fatalf("concurrent updates left workspace policy %+v, %v", policy, err)

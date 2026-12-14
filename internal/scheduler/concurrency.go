@@ -266,7 +266,7 @@ func UpdateConcurrencyConfig(update ConcurrencyConfigUpdate) error {
 	if err != nil {
 		return err
 	}
-	lock, err := lockConfigFile(cfgPath)
+	lock, err := configfile.Lock(cfgPath)
 	if err != nil {
 		return err
 	}
@@ -276,12 +276,12 @@ func UpdateConcurrencyConfig(update ConcurrencyConfigUpdate) error {
 	if err != nil {
 		return err
 	}
-	root["concurrency"], err = updateConfigFields(root["concurrency"], update)
+	root["concurrency"], err = configfile.MergeFields(root["concurrency"], update)
 	if err != nil {
 		return fmt.Errorf("update concurrency in %s: %w", cfgPath, err)
 	}
 
-	return writeConfigFile(cfgPath, root)
+	return configfile.WriteAtomic(cfgPath, root)
 }
 
 // InspectConcurrencyStatus returns active limits plus live slot and queue occupancy

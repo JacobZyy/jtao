@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/JacobZyy/jtao/internal/deploy"
 	"github.com/JacobZyy/jtao/internal/runner"
 	"github.com/JacobZyy/jtao/internal/scheduler"
 	"github.com/JacobZyy/jtao/internal/workflow"
@@ -107,6 +108,7 @@ type ConcurrencyConfigRequest = scheduler.ConcurrencyConfigUpdate
 // Server serves the embedded WorkItem progress overview UI, SSE stream, and local control APIs.
 type Server struct {
 	Workflow          *workflow.SQLiteService
+	Deploy            deploy.Monitor
 	BinaryPath        string
 	ExtraWorkspaces   []string
 	PollInterval      time.Duration
@@ -132,6 +134,10 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/overview", s.handleOverview)
 	mux.HandleFunc("/api/events", s.handleEvents)
+	mux.HandleFunc("/api/deploy/status", localDeploy(s.handleDeployStatus))
+	mux.HandleFunc("/api/deploy/install", localDeploy(deployAction(s.Deploy.Jobs.Install)))
+	mux.HandleFunc("/api/deploy/restart", localDeploy(deployAction(s.Deploy.Jobs.Restart)))
+	mux.HandleFunc("/api/deploy/config", localDeploy(s.handleDeployConfig))
 	mux.HandleFunc("/api/config/workspace-policy", s.handleWorkspacePolicy)
 	mux.HandleFunc("/api/workitems/stop", s.handleStop)
 	mux.HandleFunc("/api/workitems/resume", s.handleResume)
@@ -165,6 +171,7 @@ func (s *Server) snapshotWithOptions(ctx context.Context, opts OverviewOptions) 
 	all := make([]string, 0, len(registered)+len(s.ExtraWorkspaces))
 	all = append(all, registered...)
 	all = append(all, s.ExtraWorkspaces...)
+	opts.Deploy = &s.Deploy
 	return CollectOverviewWithOptions(ctx, s.Workflow, all, opts), nil
 }
 

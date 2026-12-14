@@ -15,18 +15,28 @@ func ResolvePath() (string, error) {
 	if explicit := strings.TrimSpace(os.Getenv("JTAO_CONFIG_PATH")); explicit != "" {
 		return filepath.Abs(explicit)
 	}
+	dir, err := ResolveStateDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "config.json"), nil
+}
+
+// ResolveStateDir returns the global state directory independently of any
+// override for the location of config.json.
+func ResolveStateDir() (string, error) {
 	if stateDir := strings.TrimSpace(os.Getenv("JTAO_STATE_DIR")); stateDir != "" {
 		abs, err := filepath.Abs(stateDir)
 		if err != nil {
 			return "", fmt.Errorf("resolve JTAO_STATE_DIR: %w", err)
 		}
-		return filepath.Join(abs, "config.json"), nil
+		return abs, nil
 	}
 	home, err := os.UserHomeDir()
 	if err != nil || strings.TrimSpace(home) == "" {
 		return "", fmt.Errorf("resolve home directory for config: %w", err)
 	}
-	return filepath.Join(home, ".jtao", "config.json"), nil
+	return filepath.Join(home, ".jtao"), nil
 }
 
 // Read returns the shared config document, with a missing file treated as empty.

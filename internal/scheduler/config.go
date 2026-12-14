@@ -2,13 +2,9 @@ package scheduler
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
-
-	"golang.org/x/sys/unix"
 
 	"github.com/JacobZyy/jtao/internal/configfile"
 	"github.com/JacobZyy/jtao/internal/workflow"
@@ -46,7 +42,7 @@ func UpdateExecutionConfig(update ExecutionConfigUpdate) (ExecutionConfig, error
 	if err != nil {
 		return ExecutionConfig{}, err
 	}
-	lock, err := lockConfigFile(path)
+	lock, err := configfile.Lock(path)
 	if err != nil {
 		return ExecutionConfig{}, err
 	}
@@ -56,7 +52,7 @@ func UpdateExecutionConfig(update ExecutionConfigUpdate) (ExecutionConfig, error
 	if err != nil {
 		return ExecutionConfig{}, err
 	}
-	section, err := updateConfigFields(document[configfile.ExecutionKey], update)
+	section, err := configfile.MergeFields(document[configfile.ExecutionKey], update)
 	if err != nil {
 		return ExecutionConfig{}, fmt.Errorf("update execution in %s: %w", path, err)
 	}
@@ -65,7 +61,7 @@ func UpdateExecutionConfig(update ExecutionConfigUpdate) (ExecutionConfig, error
 		return ExecutionConfig{}, fmt.Errorf("update execution in %s: %w", path, err)
 	}
 	document[configfile.ExecutionKey] = section
-	if err := writeConfigFile(path, document); err != nil {
+	if err := configfile.WriteAtomic(path, document); err != nil {
 		return ExecutionConfig{}, err
 	}
 	return cfg, nil
@@ -107,7 +103,7 @@ func WriteWorkspacePolicy(workspaceRoot string, update WorkspacePolicy) (Workspa
 	if err != nil {
 		return WorkspacePolicy{}, err
 	}
-	lock, err := lockConfigFile(path)
+	lock, err := configfile.Lock(path)
 	if err != nil {
 		return WorkspacePolicy{}, err
 	}
@@ -143,27 +139,6 @@ func workspacePolicyLocation(workspaceRoot string) (string, string, error) {
 	return workspace, path, nil
 }
 
-func lockConfigFile(path string) (*os.File, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, fmt.Errorf("create config directory: %w", err)
-	}
-	// Lock a separate file so the lock survives replacing config.json.
-	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("open config lock: %w", err)
-	}
-	for {
-		err := unix.Flock(int(lock.Fd()), unix.LOCK_EX)
-		if err == nil {
-			return lock, nil
-		}
-		if !errors.Is(err, unix.EINTR) {
-			_ = lock.Close()
-			return nil, fmt.Errorf("lock config: %w", err)
-		}
-	}
-}
-
 type policyConfig struct {
 	document   map[string]json.RawMessage
 	workspaces map[string]json.RawMessage
@@ -179,21 +154,6 @@ func readPolicyConfig(path string) (policyConfig, error) {
 		return policyConfig{}, fmt.Errorf("parse %s in %s: %w", workspacePoliciesKey, path, err)
 	}
 	return policyConfig{document: document, workspaces: workspaces}, nil
-}
-
-func updateConfigFields(data json.RawMessage, update any) (json.RawMessage, error) {
-	fields, err := configfile.DecodeObject(data)
-	if err != nil {
-		return nil, err
-	}
-	changed, err := json.Marshal(update)
-	if err != nil {
-		return nil, err
-	}
-	if err := json.Unmarshal(changed, &fields); err != nil {
-		return nil, err
-	}
-	return json.Marshal(fields)
 }
 
 func (config policyConfig) resolvePolicy(workspace string, update WorkspacePolicy) (WorkspacePolicy, error) {
@@ -239,29 +199,5 @@ func (config policyConfig) writePolicy(path, workspace string, policy WorkspaceP
 	if err != nil {
 		return err
 	}
-	return writeConfigFile(path, config.document)
-}
-
-func writeConfigFile(path string, document map[string]json.RawMessage) error {
-	data, err := json.MarshalIndent(document, "", "  ")
-	if err != nil {
-		return err
-	}
-
-	tmp, err := os.CreateTemp(filepath.Dir(path), "config-*.json.tmp")
-	if err != nil {
-		return fmt.Errorf("create temp config file: %w", err)
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(append(data, '\n')); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("write temp config file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temp config file: %w", err)
-	}
-	if err := os.Rename(tmp.Name(), path); err != nil {
-		return fmt.Errorf("replace config: %w", err)
-	}
-	return nil
+	return configfile.WriteAtomic(path, config.document)
 }
