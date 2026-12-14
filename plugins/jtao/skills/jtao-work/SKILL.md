@@ -21,10 +21,12 @@ The user explicitly invoked `$jtao-work` to run a structured, receipt-verified W
 2. **Inspect existing state**: call `workflow_status` first (`workspace_root` may be omitted when `work_item_id` is given — jtao searches registered workspaces automatically).
    - If the user asks about status or wants to continue the active WorkItem, show the DAG state, ready nodes, and `DoneGate` summary.
    - If starting a new requirement, create a WorkItem with `workflow_work_create` (`set_active: true`, `export_markdown: true`). Prefer concrete custom `nodes` with `depends_on`, `acceptance`, and real `verify_spec` commands (`go test`, `pnpm test`, `pytest`, etc.) when the task has clear steps; otherwise choose a blueprint (`feature`, `bugfix`, `refactor`, `security`, or `single`).
+   - Prefer `command + args + env` for `verify_spec`. Pass literal arguments in an array and optional environment overrides in a string map, as in `{"command":"pnpm","args":["exec","eslint","src/**/*.ts"],"env":{"CI":"true"},"expectedExitCode":0}`. Keep secrets out of the persisted spec.
+   - Never add `/bin/zsh -c` or `fish -c` just to set variables or pass wildcard patterns. If shell syntax is essential, quote or escape literal `*` and `?`. WorkItem creation rejects unquoted wildcards in those scripts.
 3. **Execute step by step**:
    - Call `workflow_node_claim` to claim the next ready node and obtain its one-time `execution_token`.
    - Implement the node's scoped changes directly in the repository.
-   - Run real verification through `workflow_receipt_run` (passing `work_item_id`, `node_id`, `command`, `args`) to obtain a tamper-evident `receipt:<id>`. Never fabricate pass evidence in prose.
+   - Run real verification through `workflow_receipt_run` with `work_item_id` and `node_id` to obtain a tamper-evident `receipt:<id>`. When the claimed node has a `verifySpec`, copy its exact `command`, `args` and `env`. Pass `cwdRel` as `cwd_rel` when set. Never fabricate pass evidence in prose.
    - Call `workflow_node_submit` with `execution_token`, `status` (`pass` / `blocked` / `needs-input` / `fail`), `summary`, `receipt_id`, and `evidence_refs`.
 4. **Pause or hand off cleanly**:
    - When pausing mid-WorkItem, call `session_checkpoint` with `work_item_id`, summary, and next actions.

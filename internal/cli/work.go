@@ -12,6 +12,7 @@ import (
 
 	"github.com/JacobZyy/jtao/internal/runner"
 	"github.com/JacobZyy/jtao/internal/scheduler"
+	"github.com/JacobZyy/jtao/internal/verifyenv"
 	"github.com/JacobZyy/jtao/internal/workflow"
 )
 
@@ -94,7 +95,7 @@ func newWorkCmd(app *App) *cobra.Command {
 	createCmd.Flags().StringVar(&blueprint, "blueprint", "single", "single|feature|bugfix|refactor|security")
 	createCmd.Flags().StringVar(&isolationMode, "isolation-mode", "", "worktree|direct|readonly (defaults to workspace policy)")
 	createCmd.Flags().StringVar(&deliveryMode, "delivery-mode", "", "merge_and_push|branch_release|local_only|report_only (defaults to workspace policy)")
-	createCmd.Flags().StringVar(&graphFile, "graph", "", "Path to JSON file with {nodes, edges, dependsOn}")
+	createCmd.Flags().StringVar(&graphFile, "graph", "", "Path to JSON file with {nodes, edges, dependsOn}. Prefer verifySpec command + args array + env object")
 	createCmd.Flags().StringVar(&originClient, "origin-client", "", "Origin client name (e.g. antigravity|codex|cli)")
 	createCmd.Flags().StringVar(&originSessionID, "origin-session-id", "", "Origin conversation/session ID")
 	createCmd.Flags().StringSliceVar(&dependsOnFlags, "depends-on", nil, "Upstream WorkItem IDs in this workspace")
@@ -234,11 +235,24 @@ func newWorkCmd(app *App) *cobra.Command {
 	// jtao work receipt run -- <cmd...>
 	receiptCmd := &cobra.Command{Use: "receipt", Short: "Execute and verify real command receipts"}
 	var recWork, recNode string
+	var recEnv []string
 	receiptRunCmd := &cobra.Command{
 		Use:   "run -- <command> [args...]",
 		Short: "Run a local verification command and persist receipt:<id>",
 		Args:  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			overrides := make(map[string]string, len(recEnv))
+			for _, entry := range recEnv {
+				key, value, ok := strings.Cut(entry, "=")
+				if !ok || key == "" {
+					return fmt.Errorf("--env requires KEY=VALUE")
+				}
+				overrides[key] = value
+			}
+			env, err := verifyenv.Entries(overrides)
+			if err != nil {
+				return err
+			}
 			exec := runner.ReceiptExecutor{
 				Sink: func(rctx context.Context, root string, rec runner.ReceiptRecord) (string, error) {
 					stored, err := app.Workflow.RecordReceipt(rctx, root, workflow.ExecutionReceipt{
@@ -247,6 +261,7 @@ func newWorkCmd(app *App) *cobra.Command {
 						RunID:         rec.RunID,
 						Command:       rec.Command,
 						Args:          rec.Args,
+						EnvSHA256:     rec.EnvSHA256,
 						Cwd:           rec.Cwd,
 						ExitCode:      rec.ExitCode,
 						TimedOut:      rec.TimedOut,
@@ -254,6 +269,7 @@ func newWorkCmd(app *App) *cobra.Command {
 						StdoutSHA256:  rec.StdoutSHA256,
 						StderrSHA256:  rec.StderrSHA256,
 						OutputExcerpt: rec.OutputExcerpt,
+						FailureKind:   rec.FailureKind,
 						ArtifactRef:   rec.ArtifactRef,
 						ExecError:     rec.ExecError,
 					})
@@ -270,6 +286,7 @@ func newWorkCmd(app *App) *cobra.Command {
 				NodeID:        recNode,
 				Command:       args[0],
 				Args:          args[1:],
+				Env:           env,
 			})
 			if err != nil {
 				return err
@@ -284,6 +301,7 @@ func newWorkCmd(app *App) *cobra.Command {
 	}
 	receiptRunCmd.Flags().StringVar(&recWork, "id", "", "WorkItem ID")
 	receiptRunCmd.Flags().StringVar(&recNode, "node", "", "Node ID")
+	receiptRunCmd.Flags().StringArrayVar(&recEnv, "env", nil, "Verification environment override (repeatable KEY=VALUE, must match verifySpec.env)")
 	receiptCmd.AddCommand(receiptRunCmd)
 
 	// jtao work export-md

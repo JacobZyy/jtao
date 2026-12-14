@@ -244,7 +244,10 @@ func TestTeamFiltersFreeTextWithReceiptAndRejectsInvalidWithoutValidEvidence(t *
 				Title:        "Implement with verifySpec",
 				Role:         "implementer",
 				CanEditFiles: true,
-				VerifySpec:   &workflow.VerifyCommandSpec{Command: "test", Args: []string{"-f", "done.ok"}, ExpectedExitCode: 0},
+				VerifySpec: &workflow.VerifyCommandSpec{
+					Command: "sh", Args: []string{"-c", `test -f "$JTAO_TEAM_FILE"`},
+					Env: map[string]string{"JTAO_TEAM_FILE": "done.ok"},
+				},
 			},
 		},
 	})

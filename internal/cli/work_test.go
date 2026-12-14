@@ -7,9 +7,53 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/JacobZyy/jtao/internal/runner"
 	"github.com/JacobZyy/jtao/internal/scheduler"
 	"github.com/JacobZyy/jtao/internal/workflow"
 )
+
+func TestWorkGraphAndReceiptEnv(t *testing.T) {
+	t.Setenv("JTAO_STATE_DIR", t.TempDir())
+	t.Setenv("JTAO_FILTER", "inherited")
+	ws := t.TempDir()
+	graph := filepath.Join(ws, "graph.json")
+	if err := os.WriteFile(graph, []byte(`{"nodes":[{"id":"check","verifySpec":{
+		"command":"printenv","args":["JTAO_FILTER"],"env":{"JTAO_EMPTY":"","JTAO_FILTER":"src/*, x=?"},"expectedExitCode":0
+	}}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	app := &App{Workspace: ws, JSONOutput: true, Workflow: workflow.NewService()}
+	defer app.Workflow.Close()
+	var out bytes.Buffer
+	run := func(args ...string) error {
+		out.Reset()
+		cmd := newWorkCmd(app)
+		cmd.SetArgs(args)
+		cmd.SetOut(&out)
+		return cmd.ExecuteContext(t.Context())
+	}
+	if err := run("create", "--title", "check", "--graph", graph, "--export-md=false"); err != nil {
+		t.Fatal(err)
+	}
+	if err := run("receipt", "run", "--env", "missing-value", "--", "printenv", "JTAO_FILTER"); err == nil {
+		t.Fatal("accepted --env without KEY=VALUE")
+	}
+	if err := run("receipt", "run", "--id", "check", "--node", "check", "--env", "JTAO_FILTER=old",
+		"--env", "JTAO_FILTER=src/*, x=?", "--env", "JTAO_EMPTY=", "--", "printenv", "JTAO_FILTER"); err != nil {
+		t.Fatal(err)
+	}
+	var rec runner.ReceiptExecOutput
+	if err := json.Unmarshal(out.Bytes(), &rec); err != nil || rec.Record.OutputExcerpt != "src/*, x=?" {
+		t.Fatalf("unexpected receipt %s, %v", out.Bytes(), err)
+	}
+	item, err := app.Workflow.GetWorkItem(t.Context(), ws, "check")
+	if err != nil || item == nil || len(item.Nodes) != 1 || item.Nodes[0].VerifySpec == nil || len(item.Nodes[0].VerifySpec.Env) != 2 {
+		t.Fatalf("missing persisted spec: %+v, %v", item, err)
+	}
+	if verified, err := app.Workflow.VerifyReceipt(t.Context(), ws, rec.ReceiptID, *item.Nodes[0].VerifySpec); err != nil || !verified.OK {
+		t.Fatalf("receipt did not match graph: %+v, %v", verified, err)
+	}
+}
 
 func TestWorkCreateDefaultsAndSoloPolicyOverrides(t *testing.T) {
 	t.Setenv("JTAO_STATE_DIR", t.TempDir())

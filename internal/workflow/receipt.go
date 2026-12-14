@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
+	"slices"
 	"strings"
+
+	"github.com/JacobZyy/jtao/internal/verifyenv"
 )
 
 // RecordReceipt stores an immutable local command execution receipt in SQLite
@@ -44,17 +46,22 @@ func (s *SQLiteService) RecordReceipt(ctx context.Context, workspaceRoot string,
 	if r.TimedOut {
 		timedOutInt = 1
 	}
+	r.ExecError = verifyenv.Redact(r.ExecError, nil)
+	r.OutputExcerpt = verifyenv.Redact(r.OutputExcerpt, nil)
+	if r.FailureKind == "" && (r.ExitCode != 0 || r.TimedOut || r.ExecError != "") {
+		r.FailureKind, _ = verifyenv.Classify(r.ExecError, r.TimedOut, r.OutputExcerpt)
+	}
 
 	_, err = db.ExecContext(ctx, `
 		INSERT INTO execution_receipts (
-			id, work_item_id, node_id, run_id, command, args_json, cwd,
+			id, work_item_id, node_id, run_id, command, args_json, env_sha256, cwd,
 			exit_code, timed_out, duration_ms, stdout_sha256, stderr_sha256,
-			output_excerpt, artifact_ref, exec_error, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			output_excerpt, failure_kind, artifact_ref, exec_error, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
-		r.ID, r.WorkItemID, r.NodeID, r.RunID, r.Command, marshalJSON(r.Args, "[]"), r.Cwd,
+		r.ID, r.WorkItemID, r.NodeID, r.RunID, r.Command, marshalJSON(r.Args, "[]"), r.EnvSHA256, r.Cwd,
 		r.ExitCode, timedOutInt, r.DurationMs, r.StdoutSHA256, r.StderrSHA256,
-		r.OutputExcerpt, r.ArtifactRef, r.ExecError, r.CreatedAt,
+		r.OutputExcerpt, r.FailureKind, r.ArtifactRef, r.ExecError, r.CreatedAt,
 	)
 	if err != nil {
 		return ExecutionReceipt{}, fmt.Errorf("insert execution_receipts: %w", err)
@@ -79,14 +86,14 @@ func (s *SQLiteService) GetReceipt(ctx context.Context, workspaceRoot, receiptID
 	var argsJSON string
 	var timedOutInt int
 	err = db.QueryRowContext(ctx, `
-		SELECT id, work_item_id, node_id, run_id, command, args_json, cwd,
+		SELECT id, work_item_id, node_id, run_id, command, args_json, env_sha256, cwd,
 		       exit_code, timed_out, duration_ms, stdout_sha256, stderr_sha256,
-		       output_excerpt, artifact_ref, exec_error, created_at
+		       output_excerpt, failure_kind, artifact_ref, exec_error, created_at
 		FROM execution_receipts WHERE id = ?
 	`, strings.TrimSpace(receiptID)).Scan(
-		&r.ID, &r.WorkItemID, &r.NodeID, &r.RunID, &r.Command, &argsJSON, &r.Cwd,
+		&r.ID, &r.WorkItemID, &r.NodeID, &r.RunID, &r.Command, &argsJSON, &r.EnvSHA256, &r.Cwd,
 		&r.ExitCode, &timedOutInt, &r.DurationMs, &r.StdoutSHA256, &r.StderrSHA256,
-		&r.OutputExcerpt, &r.ArtifactRef, &r.ExecError, &r.CreatedAt,
+		&r.OutputExcerpt, &r.FailureKind, &r.ArtifactRef, &r.ExecError, &r.CreatedAt,
 	)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -99,7 +106,7 @@ func (s *SQLiteService) GetReceipt(ctx context.Context, workspaceRoot, receiptID
 	return &r, nil
 }
 
-// VerifyReceipt validates that receiptID exists, ran the exact command/args,
+// VerifyReceipt validates that receiptID exists, ran the exact command/args/env,
 // and produced the expected exit code without timing out.
 func (s *SQLiteService) VerifyReceipt(ctx context.Context, workspaceRoot, receiptID string, spec VerifyCommandSpec) (ReceiptVerifyResult, error) {
 	ref := strings.TrimSpace(receiptID)
@@ -117,25 +124,35 @@ func (s *SQLiteService) VerifyReceipt(ctx context.Context, workspaceRoot, receip
 	if r.Command != spec.Command {
 		return ReceiptVerifyResult{OK: false, Reason: fmt.Sprintf("receipt command mismatch: expected %q, got %q", spec.Command, r.Command), Receipt: r}, nil
 	}
-	expectedArgs := spec.Args
-	if expectedArgs == nil {
-		expectedArgs = []string{}
+	if !slices.Equal(spec.Args, r.Args) {
+		return ReceiptVerifyResult{Reason: "receipt args mismatch", Receipt: r}, nil
 	}
-	actualArgs := r.Args
-	if actualArgs == nil {
-		actualArgs = []string{}
+	env, err := verifyenv.Entries(spec.Env)
+	if err != nil {
+		return ReceiptVerifyResult{}, err
 	}
-	if !reflect.DeepEqual(expectedArgs, actualArgs) {
-		return ReceiptVerifyResult{OK: false, Reason: fmt.Sprintf("receipt args mismatch: expected %v, got %v", expectedArgs, actualArgs), Receipt: r}, nil
+	if r.EnvSHA256 != verifyenv.Digest(env) {
+		return ReceiptVerifyResult{OK: false, Reason: "receipt env mismatch", Receipt: r}, nil
 	}
-	if strings.TrimSpace(r.ExecError) != "" {
-		return ReceiptVerifyResult{OK: false, Reason: strings.TrimSpace(r.ExecError), Receipt: r}, nil
+	if r.ExecError == "" && !r.TimedOut && r.ExitCode == spec.ExpectedExitCode {
+		return ReceiptVerifyResult{OK: true, Receipt: r}, nil
 	}
-	if r.TimedOut {
-		return ReceiptVerifyResult{OK: false, Reason: "receipt command timed out", Receipt: r}, nil
+
+	// Legacy receipts lack failure_kind. Never diagnose until the exact argv
+	// and environment have been authenticated, and never rewrite a timeout.
+	kind := r.FailureKind
+	excerpt := verifyenv.Redact(r.OutputExcerpt, env)
+	if kind == "" || r.TimedOut || r.ExecError != "" {
+		kind, _ = verifyenv.Classify(r.ExecError, r.TimedOut, excerpt)
 	}
-	if r.ExitCode != spec.ExpectedExitCode {
-		return ReceiptVerifyResult{OK: false, Reason: fmt.Sprintf("receipt exit code mismatch: expected %d, got %d", spec.ExpectedExitCode, r.ExitCode), Receipt: r}, nil
+	reason := fmt.Sprintf("receipt exit code mismatch: expected %d, got %d", spec.ExpectedExitCode, r.ExitCode)
+	if r.ExecError != "" {
+		reason = verifyenv.Redact(strings.TrimSpace(r.ExecError), env)
+	} else if r.TimedOut {
+		reason = "receipt command timed out"
 	}
-	return ReceiptVerifyResult{OK: true, Receipt: r}, nil
+	if excerpt = verifyenv.Excerpt(excerpt, 0); excerpt != "" && excerpt != reason {
+		reason += "\nOutputExcerpt: " + excerpt
+	}
+	return ReceiptVerifyResult{Reason: fmt.Sprintf("[%s] %s", kind, reason), FailureKind: kind, Receipt: r}, nil
 }

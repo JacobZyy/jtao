@@ -12,6 +12,7 @@ import (
 	"github.com/JacobZyy/jtao/internal/memory"
 	"github.com/JacobZyy/jtao/internal/runner"
 	"github.com/JacobZyy/jtao/internal/scheduler"
+	"github.com/JacobZyy/jtao/internal/verifyenv"
 	"github.com/JacobZyy/jtao/internal/workflow"
 )
 
@@ -333,7 +334,7 @@ type createWorkNodeArg struct {
 	CanEditFiles      *bool                       `json:"can_edit_files,omitempty" jsonschema:"Whether this node may edit repository files (default true)"`
 	OwnedPathPrefixes []string                    `json:"owned_path_prefixes,omitempty" jsonschema:"Required for parallel editable nodes in Team mode (e.g. ['internal/auth/'])"`
 	Acceptance        string                      `json:"acceptance,omitempty" jsonschema:"Acceptance criteria"`
-	VerifySpec        *workflow.VerifyCommandSpec `json:"verify_spec,omitempty" jsonschema:"Optional real verification command spec"`
+	VerifySpec        *workflow.VerifyCommandSpec `json:"verify_spec,omitempty" jsonschema:"Prefer command + args + env. Pass literal arguments as an array and optional environment overrides as a string map. Avoid /bin/zsh -c and fish -c wrappers. Unquoted * and ? in their scripts are rejected."`
 	DependsOn         []string                    `json:"depends_on,omitempty" jsonschema:"Upstream node IDs"`
 }
 
@@ -390,12 +391,13 @@ type nodeSubmitArgs struct {
 }
 
 type receiptRunArgs struct {
-	WorkspaceRoot string   `json:"workspace_root,omitempty" jsonschema:"Absolute path to project workspace"`
-	WorkItemID    string   `json:"work_item_id,omitempty" jsonschema:"Associated WorkItem ID"`
-	NodeID        string   `json:"node_id,omitempty" jsonschema:"Associated Node ID"`
-	Command       string   `json:"command" jsonschema:"Executable to run (e.g. go, npm, pytest)"`
-	Args          []string `json:"args,omitempty" jsonschema:"Command arguments"`
-	CwdRel        string   `json:"cwd_rel,omitempty" jsonschema:"Optional relative subdirectory inside workspace"`
+	WorkspaceRoot string            `json:"workspace_root,omitempty" jsonschema:"Absolute path to project workspace"`
+	WorkItemID    string            `json:"work_item_id,omitempty" jsonschema:"Associated WorkItem ID"`
+	NodeID        string            `json:"node_id,omitempty" jsonschema:"Associated Node ID"`
+	Command       string            `json:"command" jsonschema:"Executable to run (e.g. go, npm, pytest)"`
+	Args          []string          `json:"args,omitempty" jsonschema:"Command arguments"`
+	Env           map[string]string `json:"env,omitempty" jsonschema:"Explicit environment overrides matching verify_spec.env exactly. Inherited variables need not be supplied."`
+	CwdRel        string            `json:"cwd_rel,omitempty" jsonschema:"Optional relative subdirectory inside workspace"`
 }
 
 func registerWorkflowTools(srv *mcp.Server, cfg Config) {
@@ -453,6 +455,7 @@ func registerWorkflowTools(srv *mcp.Server, cfg Config) {
 		Name: "workflow_work_create",
 		Description: "Create a WorkItem with either a built-in blueprint or custom dependency-validated Task DAG. " +
 			"Independent same-repo WorkItems can run in parallel via isolated git worktrees. Only declare depends_on for genuine code/contract prerequisites. " +
+			"Prefer verify_spec command + args + env (executable, literal argument array, optional string map). Never wrap wildcard arguments in /bin/zsh -c or fish -c just to set variables. " +
 			"If the target repository has a project-level Stop Hook, avoid duplicate lint and full unit-test verify_spec commands on task nodes. " +
 			"When a repository-wide gate is required, put it in a single final verify node.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in workCreateArgs) (*mcp.CallToolResult, workflow.WorkItemDetail, error) {
@@ -604,6 +607,10 @@ func registerWorkflowTools(srv *mcp.Server, cfg Config) {
 		if err != nil {
 			return nil, runner.ReceiptExecOutput{}, err
 		}
+		env, err := verifyenv.Entries(in.Env)
+		if err != nil {
+			return nil, runner.ReceiptExecOutput{}, err
+		}
 		cwd := ws
 		if rel := strings.TrimSpace(in.CwdRel); rel != "" {
 			cwd = filepath.Join(ws, rel)
@@ -616,6 +623,7 @@ func registerWorkflowTools(srv *mcp.Server, cfg Config) {
 					RunID:         rec.RunID,
 					Command:       rec.Command,
 					Args:          rec.Args,
+					EnvSHA256:     rec.EnvSHA256,
 					Cwd:           rec.Cwd,
 					ExitCode:      rec.ExitCode,
 					TimedOut:      rec.TimedOut,
@@ -623,6 +631,7 @@ func registerWorkflowTools(srv *mcp.Server, cfg Config) {
 					StdoutSHA256:  rec.StdoutSHA256,
 					StderrSHA256:  rec.StderrSHA256,
 					OutputExcerpt: rec.OutputExcerpt,
+					FailureKind:   rec.FailureKind,
 					ArtifactRef:   rec.ArtifactRef,
 					ExecError:     rec.ExecError,
 				})
@@ -645,6 +654,7 @@ func registerWorkflowTools(srv *mcp.Server, cfg Config) {
 			NodeID:        in.NodeID,
 			Command:       in.Command,
 			Args:          in.Args,
+			Env:           env,
 		})
 		return nil, out, err
 	})

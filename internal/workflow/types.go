@@ -3,6 +3,8 @@ package workflow
 import (
 	"context"
 	"fmt"
+
+	"github.com/JacobZyy/jtao/internal/verifyenv"
 )
 
 // PolicyMode controls how aggressively plans are persisted.
@@ -152,10 +154,11 @@ const (
 
 // VerifyCommandSpec defines a concrete command that must pass to verify a node.
 type VerifyCommandSpec struct {
-	Command          string   `json:"command"`
-	Args             []string `json:"args,omitempty"`
-	CwdRel           string   `json:"cwdRel,omitempty"`
-	ExpectedExitCode int      `json:"expectedExitCode"`
+	Command          string            `json:"command"`
+	Args             []string          `json:"args,omitempty"`
+	Env              map[string]string `json:"env,omitempty"`
+	CwdRel           string            `json:"cwdRel,omitempty"`
+	ExpectedExitCode int               `json:"expectedExitCode"`
 }
 
 // NodeHandoff captures structured output from an agent finishing a node.
@@ -312,29 +315,32 @@ type DoneGateResult struct {
 
 // ExecutionReceipt is an immutable record of an actually executed local command.
 type ExecutionReceipt struct {
-	ID            string   `json:"id"` // receipt:<id>
-	WorkItemID    string   `json:"workItemId,omitempty"`
-	NodeID        string   `json:"nodeId,omitempty"`
-	RunID         string   `json:"runId,omitempty"`
-	Command       string   `json:"command"`
-	Args          []string `json:"args,omitempty"`
-	Cwd           string   `json:"cwd"`
-	ExitCode      int      `json:"exitCode"`
-	TimedOut      bool     `json:"timedOut"`
-	DurationMs    int64    `json:"durationMs"`
-	StdoutSHA256  string   `json:"stdoutSha256"`
-	StderrSHA256  string   `json:"stderrSha256"`
-	OutputExcerpt string   `json:"outputExcerpt,omitempty"`
-	ArtifactRef   string   `json:"artifactRef,omitempty"`
-	ExecError     string   `json:"execError,omitempty"`
-	CreatedAt     string   `json:"createdAt"`
+	ID            string                `json:"id"` // receipt:<id>
+	WorkItemID    string                `json:"workItemId,omitempty"`
+	NodeID        string                `json:"nodeId,omitempty"`
+	RunID         string                `json:"runId,omitempty"`
+	Command       string                `json:"command"`
+	Args          []string              `json:"args,omitempty"`
+	EnvSHA256     string                `json:"envSha256,omitempty"`
+	Cwd           string                `json:"cwd"`
+	ExitCode      int                   `json:"exitCode"`
+	TimedOut      bool                  `json:"timedOut"`
+	DurationMs    int64                 `json:"durationMs"`
+	StdoutSHA256  string                `json:"stdoutSha256"`
+	StderrSHA256  string                `json:"stderrSha256"`
+	OutputExcerpt string                `json:"outputExcerpt,omitempty"`
+	FailureKind   verifyenv.FailureKind `json:"failureKind,omitempty"`
+	ArtifactRef   string                `json:"artifactRef,omitempty"`
+	ExecError     string                `json:"execError,omitempty"`
+	CreatedAt     string                `json:"createdAt"`
 }
 
 // ReceiptVerifyResult reports whether a receipt satisfies a VerifyCommandSpec.
 type ReceiptVerifyResult struct {
-	OK      bool              `json:"ok"`
-	Reason  string            `json:"reason,omitempty"`
-	Receipt *ExecutionReceipt `json:"receipt,omitempty"`
+	OK          bool                  `json:"ok"`
+	Reason      string                `json:"reason,omitempty"`
+	FailureKind verifyenv.FailureKind `json:"failureKind,omitempty"` // Only set for a matching, failed execution.
+	Receipt     *ExecutionReceipt     `json:"receipt,omitempty"`
 }
 
 // BlueprintSummary describes a built-in workflow blueprint.

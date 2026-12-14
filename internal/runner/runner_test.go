@@ -141,6 +141,36 @@ func TestReceiptExecutorRunsAndRecords(t *testing.T) {
 	}
 }
 
+func TestReceiptEnvOverridesAreScopedToVerification(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("JTAO_CONFIG_PATH", filepath.Join(dir, "config.json"))
+	t.Setenv("JTAO_PARENT", "inherited")
+	t.Setenv("JTAO_OVERRIDE", "parent")
+	t.Setenv("JTAO_EMPTY", "nonempty")
+	in := ReceiptExecInput{
+		WorkspaceRoot: dir,
+		Command:       "sh",
+		Args:          []string{"-c", `printf '%s|%s|%s' "$JTAO_PARENT" "$JTAO_OVERRIDE" "${JTAO_EMPTY-unset}"`},
+		Env:           []string{"JTAO_EMPTY=", "JTAO_OVERRIDE=literal *?=value"},
+	}
+	executor := ReceiptExecutor{}
+	first, err := executor.RunAndRecord(t.Context(), in)
+	if err != nil || first.Record.EnvSHA256 == "" || first.Result.Stdout != "inherited|literal *?=value|" {
+		t.Fatalf("unexpected verification result: %+v, %v", first, err)
+	}
+	t.Setenv("JTAO_PARENT", "changed")
+	slices.Reverse(in.Env)
+	second, err := executor.RunAndRecord(t.Context(), in)
+	if err != nil || second.Record.EnvSHA256 != first.Record.EnvSHA256 || second.Result.Stdout != "changed|literal *?=value|" {
+		t.Fatalf("inherited values affected env digest: %+v, %v", second, err)
+	}
+	in.Env = nil
+	legacy, err := executor.RunAndRecord(t.Context(), in)
+	if err != nil || legacy.Record.EnvSHA256 != "" || legacy.Result.Stdout != "changed|parent|nonempty" {
+		t.Fatalf("overrides leaked into next command: %+v, %v", legacy, err)
+	}
+}
+
 func TestReceiptExecutorReadOnlyDeniesWrites(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("exercises the native macOS sandbox")

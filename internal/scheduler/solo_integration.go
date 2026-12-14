@@ -3,8 +3,8 @@ package scheduler
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
-	"path/filepath"
 	"strings"
 
 	"github.com/JacobZyy/jtao/internal/runner"
@@ -16,27 +16,7 @@ const (
 	maxHostRebaseRounds        = 5
 )
 
-type soloVerification struct {
-	executor    runner.ReceiptExecutor
-	input       runner.ReceiptExecInput
-	acquireSlot func(context.Context) (*ExecutionSlot, error)
-}
-
-func (v soloVerification) run(ctx context.Context, node workflow.TaskNode) (runner.ReceiptExecOutput, error) {
-	in := v.input
-	in.NodeID = node.ID
-	in.Command = node.VerifySpec.Command
-	in.Args = node.VerifySpec.Args
-	if rel := strings.TrimSpace(node.VerifySpec.CwdRel); rel != "" {
-		in.ExecutionCwd = filepath.Join(in.ExecutionCwd, rel)
-	}
-	slot, err := v.acquireSlot(ctx)
-	if err != nil {
-		return runner.ReceiptExecOutput{}, err
-	}
-	defer slot.Release()
-	return v.executor.RunAndRecord(ctx, in)
-}
+var errIntegrationEnvironment = errors.New("integration verification environment error")
 
 type soloIntegrationResult struct {
 	status      string
@@ -50,7 +30,7 @@ type soloIntegrationResult struct {
 // When the primary branch or its remote upstream moved ahead without conflicts,
 // it linearly rebases the worktree on the host and re-verifies in zero AI turns.
 func (s *SoloService) fastForwardSoloIntegration(
-	ctx context.Context, db *sql.DB, run *RunRecord, verify soloVerification,
+	ctx context.Context, db *sql.DB, run *RunRecord, verify *hostVerification,
 	node workflow.TaskNode, state runner.WorktreeCommitState, upstream runner.PrimaryUpstreamState, agentRefs []string,
 ) soloIntegrationResult {
 	wt := run.Worktree
@@ -96,8 +76,11 @@ func (s *SoloService) fastForwardSoloIntegration(
 		receiptIDs := wt.IntegrationReceiptIDs
 		if wt.IntegrationVerifiedHead != state.SourceHead {
 			var err error
-			receiptIDs, err = s.verifySoloIntegration(ctx, verify, node, state.Rebased)
+			receiptIDs, err = s.verifySoloIntegration(ctx, verify, &node, state.Rebased)
 			if err != nil {
+				if errors.Is(err, errIntegrationEnvironment) {
+					return soloIntegrationResult{status: "needs-input", reason: err.Error(), primaryHead: state.PrimaryHead, receiptIDs: receiptIDs}
+				}
 				return soloIntegrationResult{status: "rejected", reason: err.Error(), primaryHead: state.PrimaryHead, receiptIDs: receiptIDs}
 			}
 		}
@@ -199,9 +182,9 @@ func formatRebaseConflictFeedback(rebaseRes runner.WorktreeRebaseResult, state r
 	return b.String()
 }
 
-func (s *SoloService) verifySoloIntegration(ctx context.Context, verify soloVerification, gate workflow.TaskNode, rebased bool) ([]string, error) {
+func (s *SoloService) verifySoloIntegration(ctx context.Context, verify *hostVerification, gate *workflow.TaskNode, rebased bool) ([]string, error) {
 	// The gate's own receipt is first so the DAG can check its VerifySpec at submission.
-	nodes := []workflow.TaskNode{gate}
+	nodes := []*workflow.TaskNode{gate}
 	in := verify.input
 	if rebased {
 		detail, err := s.Workflow.GetWorkItem(ctx, in.WorkspaceRoot, in.WorkItemID)
@@ -213,7 +196,7 @@ func (s *SoloService) verifySoloIntegration(ctx context.Context, verify soloVeri
 		}
 		for _, node := range detail.Nodes {
 			if node.ID != gate.ID {
-				nodes = append(nodes, node)
+				nodes = append(nodes, &node)
 			}
 		}
 	}
@@ -222,31 +205,30 @@ func (s *SoloService) verifySoloIntegration(ctx context.Context, verify soloVeri
 		if node.VerifySpec == nil {
 			continue
 		}
-		rec, err := verify.run(ctx, node)
+		check, err := verify.runForClaim(ctx, node, gate)
 		if err != nil {
 			return receiptIDs, fmt.Errorf("integration verification for node %s: %w", node.ID, err)
 		}
-		receiptIDs = append(receiptIDs, rec.ReceiptID)
-		sealed, err := s.Workflow.VerifyReceipt(ctx, in.WorkspaceRoot, rec.ReceiptID, *node.VerifySpec)
-		if err != nil {
-			return receiptIDs, fmt.Errorf("verify receipt for node %s: %w", node.ID, err)
+		receiptIDs = append(receiptIDs, check.ids...)
+		if check.environmentError() {
+			return receiptIDs, fmt.Errorf("%w for node %s: %s", errIntegrationEnvironment, node.ID, check.Reason)
 		}
-		if !sealed.OK {
-			return receiptIDs, fmt.Errorf("integration verification failed for node %s: %s\n%s", node.ID, sealed.Reason, rec.Record.OutputExcerpt)
+		if !check.OK {
+			return receiptIDs, fmt.Errorf("integration verification failed for node %s: %s", node.ID, check.Reason)
 		}
 	}
 	return receiptIDs, nil
 }
 
 func (s *SoloService) finishHostIntegration(
-	ctx context.Context, workspaceRoot string, claimed *workflow.ClaimedCommand, result soloIntegrationResult,
+	ctx context.Context, workspaceRoot string, claimed *workflow.ClaimedCommand, result soloIntegrationResult, findings []string,
 ) (workflow.AdvanceNodeResult, error) {
 	in := workflow.SubmitNodeResultInput{
 		WorkspaceRoot: workspaceRoot, WorkItemID: claimed.WorkItemID, NodeID: claimed.Node.ID,
 		ExecutionToken: claimed.ExecutionToken, Status: result.status, Summary: result.reason,
 		EvidenceRefs: result.receiptIDs,
 		Handoff: &workflow.NodeHandoff{
-			Status: result.status, Summary: result.reason, EvidenceRefs: result.receiptIDs,
+			Status: result.status, Summary: result.reason, EvidenceRefs: result.receiptIDs, Findings: findings,
 		},
 	}
 	if result.status == "skipped" {

@@ -494,6 +494,10 @@ func buildWorkItemProgress(
 			summary = strings.TrimSpace(n.Handoff.Summary)
 		} else if timing.summary != "" {
 			summary = timing.summary
+		} else if detail.OriginClient == workflow.CommandGovernanceOrigin && n.Status == workflow.NodePending {
+			// The inspector normally shows a handoff. A new governance item
+			// must be reviewable before it has ever had a run.
+			summary = n.Objective
 		}
 
 		verifyCmd := ""
@@ -913,6 +917,9 @@ func deriveStatusLine(
 		return "已手动终止，不再继续执行"
 
 	default:
+		if detail.OriginClient == workflow.CommandGovernanceOrigin {
+			return "待审阅 · 在节点详情查看自愈记录，按需手动启动"
+		}
 		return fmt.Sprintf("已建单待执行 · 共 %d 个节点", len(detail.Nodes))
 	}
 }

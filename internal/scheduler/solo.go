@@ -592,34 +592,9 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 		sessionID, _ = s.Memory.EnsureSession(ctx, workspaceRoot, run.ID, run.Provider, item.Objective, run.WorkItemID)
 	}
 
-	receiptExec := runner.ReceiptExecutor{
-		Sink: func(rctx context.Context, ws string, rec runner.ReceiptRecord) (string, error) {
-			stored, err := s.Workflow.RecordReceipt(rctx, ws, workflow.ExecutionReceipt{
-				WorkItemID:    rec.WorkItemID,
-				NodeID:        rec.NodeID,
-				RunID:         rec.RunID,
-				Command:       rec.Command,
-				Args:          rec.Args,
-				Cwd:           rec.Cwd,
-				ExitCode:      rec.ExitCode,
-				TimedOut:      rec.TimedOut,
-				DurationMs:    rec.DurationMs,
-				StdoutSHA256:  rec.StdoutSHA256,
-				StderrSHA256:  rec.StderrSHA256,
-				OutputExcerpt: rec.OutputExcerpt,
-				ArtifactRef:   rec.ArtifactRef,
-				ExecError:     rec.ExecError,
-			})
-			if err != nil {
-				return "", err
-			}
-			return stored.ID, nil
-		},
-		Offload: s.offloadHook(),
-	}
 	execCwd := runner.ResolveExecutionCwd(workspaceRoot, run.Worktree)
-	verify := soloVerification{
-		executor: receiptExec,
+	verify := &hostVerification{
+		workflow: s.Workflow, agent: ag, timeout: turnTimeout, offload: s.offloadHook(),
 		input: runner.ReceiptExecInput{
 			WorkspaceRoot: workspaceRoot, ExecutionCwd: execCwd, ReadOnly: readOnly,
 			WorkItemID: run.WorkItemID, RunID: run.ID, SessionID: sessionID,
@@ -683,6 +658,7 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 			break
 		}
 
+		verify.findings = nil
 		integrating := claimed.Node.ID == integrationNodeID
 		var gitState runner.WorktreeCommitState
 		var integrationFeedback string
@@ -712,7 +688,7 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 				integrationFeedback = gitState.Reason
 			}
 		}
-		if hostResult.status == "rejected" && stopRequested() {
+		if (hostResult.status == "rejected" || hostResult.status == "needs-input") && stopRequested() {
 			run.Status = "stopped"
 			break
 		}
@@ -720,8 +696,8 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 			(claimed.Node.Role == workflow.IntegratorRole || (isolated && claimed.Node.ID == run.Worktree.IntegrationNodeID)) {
 			hostResult = soloIntegrationResult{status: "skipped", reason: "primary integration is disabled by the Solo policy"}
 		}
-		if hostResult.status == "skipped" || hostResult.status == "pass" {
-			adv, err := s.finishHostIntegration(context.WithoutCancel(ctx), workspaceRoot, claimed, hostResult)
+		if hostResult.status == "skipped" || hostResult.status == "pass" || hostResult.status == "needs-input" {
+			adv, err := s.finishHostIntegration(context.WithoutCancel(ctx), workspaceRoot, claimed, hostResult, verify.findings)
 			if err != nil {
 				run.Status = "blocked"
 				finalNote = fmt.Sprintf("submit integration result: %v", err)
@@ -733,6 +709,9 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 			if adv.Decision != workflow.DecisionCompleted {
 				run.Status = "blocked"
 				finalNote = adv.Reason
+				if hostResult.status == "needs-input" {
+					finalNote = hostResult.reason
+				}
 				break
 			}
 			if integrating {
@@ -751,74 +730,65 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 
 		// For pure verify nodes, use host verification before spending a model turn.
 		verifyPrecheckFeedback := ""
+		var precheckIDs []string
 		if !bypassTurnActive && !integrating && isHostPrecheckVerifyNode(claimed.Node) {
-			recOut, recErr := verify.run(ctx, claimed.Node)
+			check, err := verify.run(ctx, &claimed.Node)
 			if stopRequested() {
 				run.Status = "stopped"
 				break
 			}
-			if recErr != nil {
-				verifyPrecheckFeedback = fmt.Sprintf("Host pre-verification command failed to launch: %v", recErr)
-			} else {
-				sealed, sealErr := s.Workflow.VerifyReceipt(ctx, workspaceRoot, recOut.ReceiptID, *claimed.Node.VerifySpec)
-				if sealErr != nil {
-					verifyPrecheckFeedback = fmt.Sprintf("Host pre-verification receipt check failed (%s): %v", recOut.ReceiptID, sealErr)
-				} else if sealed.OK {
-					passSummary := fmt.Sprintf("host pre-verification passed VerifySpec (0-token): %s %s",
-						claimed.Node.VerifySpec.Command, strings.Join(claimed.Node.VerifySpec.Args, " "))
-					adv, advErr := s.Workflow.SubmitNodeResult(context.WithoutCancel(ctx), workflow.SubmitNodeResultInput{
-						WorkspaceRoot:  workspaceRoot,
-						WorkItemID:     claimed.WorkItemID,
-						NodeID:         claimed.Node.ID,
-						ExecutionToken: claimed.ExecutionToken,
-						Status:         "pass",
-						Summary:        passSummary,
-						ReceiptID:      recOut.ReceiptID,
-						EvidenceRefs:   []string{recOut.ReceiptID},
-						Handoff: &workflow.NodeHandoff{
-							Status:       "pass",
-							Summary:      passSummary,
-							EvidenceRefs: []string{recOut.ReceiptID},
-						},
-					})
-					if advErr != nil {
-						run.Status = "blocked"
-						finalNote = fmt.Sprintf("submit host pre-verification result: %v", advErr)
-						break
-					}
-					if adv.Decision == workflow.DecisionContinue {
-						continue
-					}
-					if adv.Decision == workflow.DecisionCompleted {
-						run.Status = "done"
-						finalNote = passSummary
-						break
-					}
-					run.Status = "blocked"
-					finalNote = adv.Reason
-					break
-				} else {
-					var fb strings.Builder
-					fmt.Fprintf(&fb, "### Host pre-verification failed (receipt: %s)\n", recOut.ReceiptID)
-					if readOnly {
-						fmt.Fprintf(&fb, "The read-only verification failed (%s, exit=%d). Report the findings without modifying the workspace.\n", sealed.Reason, recOut.Record.ExitCode)
-					} else {
-						fmt.Fprintf(&fb, "The host already ran this verify node's VerifySpec outside the agent sandbox and it failed (%s, exit=%d).\n", sealed.Reason, recOut.Record.ExitCode)
-					}
-					if recOut.Record.ExecError != "" {
-						fmt.Fprintf(&fb, "Exec error: %s\n", recOut.Record.ExecError)
-					}
-					if excerpt := strings.TrimSpace(recOut.Record.OutputExcerpt); excerpt != "" {
-						fmt.Fprintf(&fb, "Failure output:\n```\n%s\n```\n", excerpt)
-					}
-					if !readOnly {
-						fb.WriteString("Fix the underlying failure directly in the repository. Do NOT report blocked solely because your sandbox forbids loopback ports or running VerifySpec; after fixing the code, return outcome \"success\" so the host re-runs VerifySpec outside the sandbox.\n")
-					}
-					verifyPrecheckFeedback = fb.String()
-				}
+			if err != nil {
+				run.Status = "blocked"
+				finalNote = fmt.Sprintf("host pre-verification error: %v", err)
+				break
 			}
+			if check.OK || check.environmentError() {
+				status := "pass"
+				summary := "host pre-verification passed VerifySpec (0-token): " + displayCommand(*claimed.Node.VerifySpec)
+				if !check.OK {
+					status = "blocked"
+					summary = "verification environment error: " + check.Reason
+				} else if len(verify.findings) > 0 {
+					summary = "host verification passed after command repair: " + displayCommand(*claimed.Node.VerifySpec)
+				}
+				// Submit the actual receipt even on failure so the DAG decides
+				// whether to block without consuming a business retry.
+				adv, err := s.Workflow.SubmitNodeResult(context.WithoutCancel(ctx), workflow.SubmitNodeResultInput{
+					WorkspaceRoot: workspaceRoot, WorkItemID: claimed.WorkItemID, NodeID: claimed.Node.ID,
+					ExecutionToken: claimed.ExecutionToken, Status: status, Summary: summary,
+					ReceiptID: check.ids[0], EvidenceRefs: check.ids,
+					Handoff: &workflow.NodeHandoff{
+						Status: status, Summary: summary, EvidenceRefs: check.ids, Findings: verify.findings,
+					},
+				})
+				if err != nil {
+					run.Status = "blocked"
+					finalNote = fmt.Sprintf("submit host pre-verification result: %v", err)
+					break
+				}
+				if adv.Decision == workflow.DecisionContinue {
+					continue
+				}
+				if adv.Decision == workflow.DecisionCompleted {
+					run.Status, finalNote = "done", summary
+				} else {
+					run.Status, finalNote = "blocked", adv.Reason
+					if check.environmentError() {
+						finalNote = summary
+					}
+				}
+				break
+			}
+			precheckIDs = check.ids
+			verifyPrecheckFeedback = fmt.Sprintf("### Host pre-verification failed (%s)\n%s\n", check.Receipt.ID, check.Reason)
+			if readOnly {
+				verifyPrecheckFeedback += "Report the findings without modifying the workspace."
+			} else {
+				verifyPrecheckFeedback += "Fix the underlying failure in the repository. After fixing the code, return outcome \"success\" so the host re-runs VerifySpec outside the sandbox."
+			}
+		} else if !bypassTurnActive && !integrating && claimed.Node.RetryCount > 0 && claimed.Node.Handoff != nil && claimed.Node.VerifySpec != nil {
+			verifyPrecheckFeedback = "Previous attempt: " + claimed.Node.Handoff.Summary
 		}
-
 		if run.CurrentIteration >= run.MaxIterations {
 			run.Status = "human-gate"
 			finalNote = fmt.Sprintf("reached maxIterations (%d)", run.MaxIterations)
@@ -951,7 +921,7 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 			shouldStop = true
 		}
 
-		var verifyExecErr string
+		var verificationFailure verificationResult
 		var integrationResult soloIntegrationResult
 		verifying := outcome == OutcomeSuccess && (integrating || claimed.Node.VerifySpec != nil)
 		if verifying && integrating {
@@ -971,6 +941,11 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 			switch integrationResult.status {
 			case "pass", "skipped":
 				summary = integrationResult.reason
+			case "needs-input":
+				outcome = OutcomeHumanGate
+				failureClass = "environment-error"
+				summary = integrationResult.reason
+				shouldStop = true
 			case string(workflow.WorkMergePending):
 				summary = integrationResult.reason
 				shouldStop = true
@@ -980,17 +955,24 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 				summary = integrationResult.reason
 			}
 		} else if verifying {
-			recOut, recErr := verify.run(ctx, claimed.Node)
-			if recErr != nil {
+			check, err := verify.run(ctx, &claimed.Node)
+			if err != nil {
 				outcome = OutcomeBlocked
 				failureClass = "runtime-error"
-				summary = fmt.Sprintf("verification command execution error: %v", recErr)
+				summary = fmt.Sprintf("verification command execution error: %v", err)
 				shouldStop = true
 			} else {
-				receiptIDs = append(receiptIDs, recOut.ReceiptID)
-				verifyExecErr = recOut.Record.ExecError
+				receiptIDs = check.ids
+				if !check.OK {
+					verificationFailure = check
+					summary = check.Reason
+					if check.environmentError() {
+						summary = "verification environment error: " + summary
+					}
+				}
 			}
 		}
+		receiptIDs = append(receiptIDs, precheckIDs...)
 		if verifying && stopRequested() {
 			outcome = OutcomeStopped
 			failureClass = "stop-requested"
@@ -1020,7 +1002,7 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 				receiptID = receiptIDs[0]
 			}
 			sanitized := sanitizeEvidenceRefsForSubmit(agentRefs, receiptIDs)
-			var findings []string
+			findings := verify.findings
 			if note := recordDroppedEvidenceRefs(claimed.Node.ID, sanitized.DroppedFreeText); note != "" {
 				findings = append(findings, note)
 			}
@@ -1034,11 +1016,9 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 			if nextAct, ok := turnRes.ParsedJSON["nextAction"].(string); ok && strings.TrimSpace(nextAct) != "" {
 				nextSteps = append(nextSteps, strings.TrimSpace(nextAct))
 			}
-			if verifyExecErr != "" {
-				envReason := "verification environment error: " + verifyExecErr
-				handoffStatus = "blocked"
-				handoffSummary = envReason
-				blockers = append(blockers, envReason)
+			if verificationFailure.Receipt != nil {
+				submitStatus, handoffStatus = "blocked", "blocked"
+				blockers = append(blockers, summary)
 			}
 			turnHandoff = &workflow.NodeHandoff{
 				Status:       handoffStatus,
@@ -1108,12 +1088,14 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 					finalNote = summary
 				case workflow.DecisionBlocked:
 					outcome = OutcomeBlocked
-					if verifyExecErr != "" {
+					if verificationFailure.environmentError() {
 						failureClass = "environment-error"
+						summary = handoffSummary
+					} else {
+						summary = adv.Reason
 					}
 					shouldStop = true
-					summary = adv.Reason
-					finalNote = adv.Reason
+					finalNote = summary
 				}
 			}
 		}
@@ -1329,11 +1311,11 @@ func buildSoloTurnPrompt(node workflow.TaskNode, iteration int, recalled string,
 	}
 	if node.VerifySpec != nil {
 		if readOnly {
-			fmt.Fprintf(&b, "- Verification command (the host runs it read-only): `%s %s` (expected exit=%d)\n",
-				node.VerifySpec.Command, strings.Join(node.VerifySpec.Args, " "), node.VerifySpec.ExpectedExitCode)
+			fmt.Fprintf(&b, "- Verification command (the host runs it read-only): `%s` (expected exit=%d)\n",
+				displayCommand(*node.VerifySpec), node.VerifySpec.ExpectedExitCode)
 		} else {
-			fmt.Fprintf(&b, "- Verification command (host will execute and verify receipt outside the sandbox): `%s %s` (expected exit=%d)\n",
-				node.VerifySpec.Command, strings.Join(node.VerifySpec.Args, " "), node.VerifySpec.ExpectedExitCode)
+			fmt.Fprintf(&b, "- Verification command (host will execute and verify receipt outside the sandbox): `%s` (expected exit=%d)\n",
+				displayCommand(*node.VerifySpec), node.VerifySpec.ExpectedExitCode)
 			b.WriteString("  If sandbox restrictions (such as loopback port binding in httptest or restricted network) prevent running this command inside the sandbox, do NOT report blocked solely for that; complete your code changes and return outcome \"success\" so the host executes and verifies the command.\n")
 		}
 	}

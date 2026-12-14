@@ -63,6 +63,14 @@ func TestMCPServerToolDiscoveryAndRoundTrip(t *testing.T) {
 	if len(toolsRes.Tools) != 18 {
 		t.Fatalf("expected 18 MCP tools, got %d", len(toolsRes.Tools))
 	}
+	for _, tool := range toolsRes.Tools {
+		if tool.Name == "workflow_work_create" {
+			schema, err := json.Marshal(tool.InputSchema)
+			if err != nil || !strings.Contains(string(schema), "command + args + env") || !strings.Contains(string(schema), "/bin/zsh -c") {
+				t.Fatalf("missing verify_spec guidance in schema %s, %v", schema, err)
+			}
+		}
+	}
 
 	// 2. Call memory_write then memory_recall and verify eventId is returned (fixes AIOS MCP gap).
 	writeRes, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
@@ -93,6 +101,8 @@ func TestMCPServerToolDiscoveryAndRoundTrip(t *testing.T) {
 	}
 
 	// 3. Call workflow_work_create -> workflow_node_claim -> workflow_receipt_run -> workflow_node_submit.
+	verifyArgs := []string{"-c", `test "$JTAO_MCP_VERIFY" = "a=*?" && echo pass`}
+	verifyEnv := map[string]string{"JTAO_MCP_VERIFY": "a=*?", "JTAO_EMPTY": ""}
 	createRes, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
 		Name: "workflow_work_create",
 		Arguments: map[string]any{
@@ -107,7 +117,8 @@ func TestMCPServerToolDiscoveryAndRoundTrip(t *testing.T) {
 					"title": "Verify echo",
 					"verify_spec": map[string]any{
 						"command":          "sh",
-						"args":             []string{"-c", "echo pass"},
+						"args":             verifyArgs,
+						"env":              verifyEnv,
 						"expectedExitCode": 0,
 					},
 				},
@@ -135,6 +146,9 @@ func TestMCPServerToolDiscoveryAndRoundTrip(t *testing.T) {
 	if claimed.ExecutionToken == "" {
 		t.Fatalf("expected execution token, got %s", string(claimBytes))
 	}
+	if claimed.Node.VerifySpec == nil || claimed.Node.VerifySpec.Env["JTAO_MCP_VERIFY"] != "a=*?" {
+		t.Fatalf("missing env in claimed verifySpec: %s", claimBytes)
+	}
 
 	recRes, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
 		Name: "workflow_receipt_run",
@@ -142,7 +156,8 @@ func TestMCPServerToolDiscoveryAndRoundTrip(t *testing.T) {
 			"work_item_id": "mcp-e2e",
 			"node_id":      "n1",
 			"command":      "sh",
-			"args":         []string{"-c", "echo pass"},
+			"args":         verifyArgs,
+			"env":          verifyEnv,
 		},
 	})
 	if err != nil || recRes.IsError {
@@ -155,6 +170,14 @@ func TestMCPServerToolDiscoveryAndRoundTrip(t *testing.T) {
 	_ = json.Unmarshal(recBytes, &recOut)
 	if recOut.ReceiptID == "" {
 		t.Fatalf("expected real receiptId, got %s", string(recBytes))
+	}
+	for _, env := range []map[string]string{nil, {"JTAO_MCP_VERIFY": "a=*?"}, {"JTAO_MCP_VERIFY": "changed", "JTAO_EMPTY": ""}} {
+		wrong := *claimed.Node.VerifySpec
+		wrong.Env = env
+		result, err := wf.VerifyReceipt(ctx, ws, recOut.ReceiptID, wrong)
+		if err != nil || result.OK || !strings.Contains(result.Reason, "env mismatch") {
+			t.Fatalf("receipt accepted wrong env %v: %+v, %v", env, result, err)
+		}
 	}
 
 	subRes, err := clientSession.CallTool(ctx, &mcp.CallToolParams{

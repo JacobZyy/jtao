@@ -88,6 +88,63 @@ func TestDAGCycleValidationAndBlueprintExpansion(t *testing.T) {
 	}
 }
 
+func TestVerifySpecShellWildcards(t *testing.T) {
+	for _, tc := range []struct {
+		command string
+		args    []string
+		reject  bool
+	}{
+		{"/bin/zsh", []string{"-c", "CI=1 pnpm exec eslint src/**/*.ts"}, true},
+		{"zsh", []string{"-lc", "echo '*.go' && check src/?.go"}, true},
+		{"zsh", []string{"-o", "pipefail", "-c", "--", "check *.go"}, true},
+		{"fish", []string{"-c", "check --pattern=*.ts"}, true},
+		{"fish", []string{"-ccheck *.ts"}, true},
+		{"fish", []string{"--command=check *.ts"}, true},
+		{"/usr/local/bin/fish", []string{"--command", "check a?b"}, true},
+		{"fish", []string{"-c", "echo ok", "-c", "check *.ts"}, true},
+		{"zsh", []string{"-f", "-c", "echo ok # ignore *\ncheck *.go"}, true},
+		{"zsh", []string{"-c", `check '*.ts' "a?b" \\*`}, true},
+		{"zsh", []string{"-c", `check '*.ts' "a?b" \* \? && exit $?`}, false},
+		{"fish", []string{"-c", `check "src/**" 'file?' # *`}, false},
+		{"zsh", []string{"-c", `check "$1"`, "zsh", "*.ts"}, false},
+		{"zsh", []string{"check.zsh", "-c", "*.ts"}, false},
+		{"pnpm", []string{"exec", "eslint", "src/**/*.ts"}, false},
+		{"python", []string{"-c", "print(2 * 3)"}, false},
+	} {
+		spec := &VerifyCommandSpec{Command: tc.command, Args: tc.args, Env: map[string]string{"FILTER": "*?"}}
+		err := ValidateGraph([]TaskNode{{ID: "lint", VerifySpec: spec}}, nil)
+		if tc.reject {
+			if err == nil || !strings.Contains(err.Error(), "lint") || !strings.Contains(err.Error(), "command + args + env") {
+				t.Errorf("expected actionable wildcard error for %s %q, got %v", tc.command, tc.args, err)
+			}
+		} else if err != nil {
+			t.Errorf("unexpected rejection for %s %q: %v", tc.command, tc.args, err)
+		}
+	}
+}
+
+func TestCreateWorkItemRejectsInvalidVerifySpecBeforePersistence(t *testing.T) {
+	svc := NewService()
+	defer svc.Close()
+	ws := t.TempDir()
+	for _, spec := range []VerifyCommandSpec{
+		{Command: "/bin/zsh", Args: []string{"-c", "check *.go"}},
+		{Command: "go", Env: map[string]string{"": "bad"}},
+		{Command: "go", Env: map[string]string{"A=B": "bad"}},
+		{Command: "go", Env: map[string]string{"A": "bad\x00value"}},
+	} {
+		_, err := svc.CreateWorkItem(t.Context(), CreateWorkItemInput{
+			WorkspaceRoot: ws, Title: "unsafe", Nodes: []TaskNode{{ID: "verify", VerifySpec: &spec}},
+		})
+		if err == nil || !strings.Contains(err.Error(), "verifySpec") {
+			t.Fatalf("expected spec rejection for %+v, got %v", spec, err)
+		}
+	}
+	if item, err := svc.GetWorkItem(t.Context(), ws, "unsafe"); err != nil || item != nil {
+		t.Fatalf("invalid WorkItem was persisted: %+v, %v", item, err)
+	}
+}
+
 func TestWorkItemReceiptGatedProgressionAndMarkdownProjection(t *testing.T) {
 	ctx := context.Background()
 	svc := NewService()
@@ -280,6 +337,8 @@ func TestReceiptExecErrorMigrationAndImmediateBlock(t *testing.T) {
 			artifact_ref TEXT NOT NULL DEFAULT '',
 			created_at TEXT NOT NULL
 		);
+		INSERT INTO execution_receipts (id, command, args_json, cwd, exit_code, created_at)
+		VALUES ('receipt:legacy', 'cargo', '["test"]', '.', 0, '2026-01-01');
 	`); err != nil {
 		_ = legacyDB.Close()
 		t.Fatal(err)
@@ -290,6 +349,14 @@ func TestReceiptExecErrorMigrationAndImmediateBlock(t *testing.T) {
 	defer svc.Close()
 
 	spec := &VerifyCommandSpec{Command: "cargo", Args: []string{"test"}, ExpectedExitCode: 0}
+	for _, env := range []map[string]string{nil, {}, {"CI": "true"}} {
+		expected := *spec
+		expected.Env = env
+		result, err := svc.VerifyReceipt(ctx, ws, "receipt:legacy", expected)
+		if err != nil || result.OK != (len(env) == 0) {
+			t.Fatalf("legacy receipt with env %v: %+v, %v", env, result, err)
+		}
+	}
 	detail, err := svc.CreateWorkItem(ctx, CreateWorkItemInput{
 		WorkspaceRoot: ws,
 		ID:            "env-err-check",

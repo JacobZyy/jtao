@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/JacobZyy/jtao/internal/configfile"
+	"github.com/JacobZyy/jtao/internal/verifyenv"
 )
 
 const (
@@ -33,6 +34,7 @@ type ReceiptRecord struct {
 	RunID         string
 	Command       string
 	Args          []string
+	EnvSHA256     string `json:"EnvSHA256,omitempty"`
 	Cwd           string
 	ExitCode      int
 	TimedOut      bool
@@ -40,6 +42,7 @@ type ReceiptRecord struct {
 	StdoutSHA256  string
 	StderrSHA256  string
 	OutputExcerpt string
+	FailureKind   verifyenv.FailureKind `json:"FailureKind,omitempty"`
 	ArtifactRef   string
 	ExecError     string
 }
@@ -58,7 +61,7 @@ type ReceiptExecInput struct {
 	Command       string
 	Args          []string
 	Timeout       time.Duration
-	Env           []string
+	Env           []string // Explicit KEY=VALUE overrides from verifyenv.Entries.
 	ReadOnly      bool
 }
 
@@ -98,7 +101,9 @@ func (e ReceiptExecutor) RunAndRecord(ctx context.Context, in ReceiptExecInput) 
 	if err != nil {
 		return ReceiptExecOutput{}, err
 	}
-	env := buildExecutionEnv(in.Env, cfg)
+	// os/exec and envLookup both honor the last occurrence of a key. Keep the
+	// inherited environment out of the receipt and apply overrides before PATH lookup.
+	env := buildExecutionEnv(append(os.Environ(), in.Env...), cfg)
 	var procRes ProcessResult
 	var startErr error
 
@@ -142,7 +147,13 @@ func (e ReceiptExecutor) RunAndRecord(ctx context.Context, in ReceiptExecInput) 
 			procRes.Stderr = stderr
 		}
 	}
-	combined := strings.TrimSpace(procRes.Stdout + "\n" + stderr)
+	combined := verifyenv.Redact(strings.TrimSpace(procRes.Stdout+"\n"+stderr), env)
+	execError = verifyenv.Redact(execError, env)
+	var kind verifyenv.FailureKind
+	var pos int
+	if procRes.ExitCode != 0 || procRes.TimedOut || execError != "" {
+		kind, pos = verifyenv.Classify(execError, procRes.TimedOut, combined)
+	}
 
 	artifactRef := ""
 	if e.Offload != nil && len(combined) >= defaultOffloadThreshold {
@@ -157,13 +168,15 @@ func (e ReceiptExecutor) RunAndRecord(ctx context.Context, in ReceiptExecInput) 
 		RunID:         in.RunID,
 		Command:       in.Command,
 		Args:          append([]string(nil), in.Args...),
+		EnvSHA256:     verifyenv.Digest(in.Env),
 		Cwd:           absCwd,
 		ExitCode:      procRes.ExitCode,
 		TimedOut:      procRes.TimedOut,
 		DurationMs:    procRes.ElapsedMs,
 		StdoutSHA256:  hashText(procRes.Stdout),
 		StderrSHA256:  hashText(stderr),
-		OutputExcerpt: clipText(combined, 800),
+		OutputExcerpt: verifyenv.Excerpt(combined, pos),
+		FailureKind:   kind,
 		ArtifactRef:   artifactRef,
 		ExecError:     execError,
 	}
@@ -218,12 +231,4 @@ func formatStartError(command, cwd string, err error) string {
 func hashText(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])
-}
-
-func clipText(s string, maxRunes int) string {
-	runes := []rune(s)
-	if len(runes) <= maxRunes {
-		return s
-	}
-	return string(runes[:maxRunes]) + "\n...(truncated)"
 }

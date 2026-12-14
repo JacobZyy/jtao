@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"fmt"
 	"os/exec"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -628,7 +627,7 @@ func (s *TeamService) executeTeamNode(
 		}
 
 		claimMu.Lock()
-		_, advErr := s.Workflow.SubmitNodeResult(ctx, workflow.SubmitNodeResultInput{
+		adv, advErr := s.Workflow.SubmitNodeResult(ctx, workflow.SubmitNodeResultInput{
 			WorkspaceRoot:  in.WorkspaceRoot,
 			WorkItemID:     in.WorkItemID,
 			NodeID:         node.ID,
@@ -639,6 +638,9 @@ func (s *TeamService) executeTeamNode(
 			EvidenceRefs:   refs,
 			Handoff:        handoff,
 		})
+		if advErr == nil && status == "done" && adv.Decision != workflow.DecisionContinue && adv.Decision != workflow.DecisionCompleted {
+			advErr = fmt.Errorf("%s", adv.Reason)
+		}
 		if advErr != nil {
 			rejectReason := fmt.Sprintf("workflow submit rejected: %v", advErr)
 			base.Status = "blocked"
@@ -664,7 +666,58 @@ func (s *TeamService) executeTeamNode(
 		return base
 	}
 
-	// 1. Merge-gate nodes are evaluated deterministically in Go without calling any LLM.
+	execCwd := in.WorkspaceRoot
+	var wtHandle *runner.WorktreeHandle
+	// Even deterministic merge gates and automatic reviews must satisfy
+	// their VerifySpec with an actual host receipt.
+	verifyAndFinish := func(handoff *workflow.NodeHandoff, filesTouched []string, reason string) TeamNodeRun {
+		var receiptIDs []string
+		var failureClass string
+		submitStatus := handoff.Status
+		if handoff.Status == "pass" && node.VerifySpec != nil {
+			verify := hostVerification{
+				workflow: s.Workflow, agent: ag, timeout: in.TurnTimeout, offload: s.offloadHook(),
+				input: runner.ReceiptExecInput{
+					WorkspaceRoot: in.WorkspaceRoot, ExecutionCwd: execCwd, WorkItemID: in.WorkItemID,
+					RunID: runID, SessionID: sessionID,
+				},
+				acquireSlot: func(ctx context.Context) (*ExecutionSlot, error) {
+					return AcquireVerifySlot(ctx, runID, in.IgnoreConcurrency, nil)
+				},
+			}
+			check, err := verify.run(ctx, &claimed.Node)
+			receiptIDs = check.ids
+			handoff.Findings = append(handoff.Findings, verify.findings...)
+			if err != nil || !check.OK {
+				reason = check.Reason
+				if err != nil {
+					reason = fmt.Sprintf("verification command execution error: %v", err)
+					failureClass = "runtime-error"
+				} else if check.environmentError() {
+					reason = "verification environment error: " + reason
+					failureClass = "environment-error"
+				}
+				submitStatus = "blocked"
+				handoff.Status = "blocked"
+				handoff.Summary = reason
+				handoff.Blockers = append(handoff.Blockers, reason)
+			}
+		}
+
+		finalStatus := "done"
+		outcome := OutcomeSuccess
+		if handoff.Status != "pass" {
+			finalStatus = "blocked"
+			outcome = OutcomeBlocked
+		}
+		if wtHandle != nil {
+			finalWT, _ := s.Worktree.Finalize(in.WorkspaceRoot, *wtHandle, finalStatus, true, false)
+			base.Worktree = &finalWT
+		}
+		return finishAndSubmit(finalStatus, submitStatus, reason, handoff, filesTouched, receiptIDs, outcome, failureClass)
+	}
+
+	// 1. Merge-gate ownership checks are deterministic.
 	if node.NodeKind == workflow.NodeKindMergeGate {
 		gate := EvaluateMergeGate(node.ParallelGroup, upstream)
 		base.MergeGate = &gate
@@ -679,7 +732,7 @@ func (s *TeamService) executeTeamNode(
 			handoff.Blockers = []string{gate.Question}
 			return finishAndSubmit("blocked", "blocked", gate.Question, handoff, gate.TouchedFiles, nil, OutcomeBlocked, "ownership-gate")
 		}
-		return finishAndSubmit("done", "pass", "merge gate passed", handoff, gate.TouchedFiles, nil, OutcomeSuccess, "")
+		return verifyAndFinish(handoff, gate.TouchedFiles, "merge gate passed")
 	}
 
 	// 2. Cascade block if any upstream dependency failed or blocked.
@@ -699,12 +752,10 @@ func (s *TeamService) executeTeamNode(
 			Summary:  "Auto-completed read-only review: upstream produced no file changes.",
 			Findings: []string{"no-upstream-file-changes"},
 		}
-		return finishAndSubmit("done", "pass", "no-upstream-file-changes", handoff, nil, nil, OutcomeSuccess, "")
+		return verifyAndFinish(handoff, nil, "no-upstream-file-changes")
 	}
 
 	// 4. Optional pre-mutation snapshot & Git Worktree isolation for editable nodes.
-	execCwd := in.WorkspaceRoot
-	var wtHandle *runner.WorktreeHandle
 	if node.CanEditFiles {
 		if in.PreMutationSnapshot {
 			base.SnapshotRef = capturePreMutationSnapshot(in.WorkspaceRoot)
@@ -778,90 +829,7 @@ func (s *TeamService) executeTeamNode(
 		}
 	}
 
-	// Optional real verification command receipt check.
-	var receiptIDs []string
-	var failureClass string
-	submitStatus := handoff.Status
-	if handoff.Status == "pass" && node.VerifySpec != nil {
-		recExec := runner.ReceiptExecutor{
-			Sink: func(rctx context.Context, root string, rec runner.ReceiptRecord) (string, error) {
-				claimMu.Lock()
-				defer claimMu.Unlock()
-				stored, err := s.Workflow.RecordReceipt(rctx, root, workflow.ExecutionReceipt{
-					WorkItemID:    rec.WorkItemID,
-					NodeID:        rec.NodeID,
-					RunID:         rec.RunID,
-					Command:       rec.Command,
-					Args:          rec.Args,
-					Cwd:           rec.Cwd,
-					ExitCode:      rec.ExitCode,
-					TimedOut:      rec.TimedOut,
-					DurationMs:    rec.DurationMs,
-					StdoutSHA256:  rec.StdoutSHA256,
-					StderrSHA256:  rec.StderrSHA256,
-					OutputExcerpt: rec.OutputExcerpt,
-					ArtifactRef:   rec.ArtifactRef,
-					ExecError:     rec.ExecError,
-				})
-				if err != nil {
-					return "", err
-				}
-				return stored.ID, nil
-			},
-			Offload: s.offloadHook(),
-		}
-		verifyCwd := execCwd
-		if rel := strings.TrimSpace(node.VerifySpec.CwdRel); rel != "" {
-			verifyCwd = filepath.Join(execCwd, rel)
-		}
-		recOut, recErr := recExec.RunAndRecord(ctx, runner.ReceiptExecInput{
-			WorkspaceRoot: in.WorkspaceRoot,
-			ExecutionCwd:  verifyCwd,
-			WorkItemID:    in.WorkItemID,
-			NodeID:        node.ID,
-			RunID:         runID,
-			SessionID:     sessionID,
-			Command:       node.VerifySpec.Command,
-			Args:          node.VerifySpec.Args,
-		})
-		if recErr != nil {
-			reason := fmt.Sprintf("verification command execution error: %v", recErr)
-			handoff.Status = "blocked"
-			handoff.Summary = reason
-			handoff.Blockers = append(handoff.Blockers, reason)
-			submitStatus = "blocked"
-			failureClass = "runtime-error"
-		} else {
-			receiptIDs = append(receiptIDs, recOut.ReceiptID)
-			if recOut.Record.ExecError != "" {
-				reason := "verification environment error: " + recOut.Record.ExecError
-				handoff.Status = "blocked"
-				handoff.Summary = reason
-				handoff.Blockers = append(handoff.Blockers, reason)
-				// Submit with status="pass" so SubmitNodeResult evaluates VerifyReceipt and blocks immediately without retry.
-				submitStatus = "pass"
-				failureClass = "environment-error"
-			} else if recOut.Record.ExitCode != node.VerifySpec.ExpectedExitCode {
-				reason := fmt.Sprintf("verification failed (exit=%d, expected=%d)", recOut.Record.ExitCode, node.VerifySpec.ExpectedExitCode)
-				handoff.Status = "blocked"
-				handoff.Summary = reason
-				handoff.Blockers = append(handoff.Blockers, reason)
-				submitStatus = "blocked"
-			}
-		}
-	}
-
-	finalStatus := "done"
-	outcome := OutcomeSuccess
-	if handoff.Status != "pass" {
-		finalStatus = "blocked"
-		outcome = OutcomeBlocked
-	}
-	if wtHandle != nil {
-		finalWT, _ := s.Worktree.Finalize(in.WorkspaceRoot, *wtHandle, finalStatus, true, false)
-		base.Worktree = &finalWT
-	}
-	return finishAndSubmit(finalStatus, submitStatus, handoff.Summary, handoff, filesTouched, receiptIDs, outcome, failureClass)
+	return verifyAndFinish(handoff, filesTouched, handoff.Summary)
 }
 
 func (s *TeamService) offloadHook() runner.OffloadHook {
@@ -914,8 +882,8 @@ func buildTeamNodePrompt(node workflow.TaskNode, upstream []TeamNodeRun) string 
 		fmt.Fprintf(&b, "- OwnedPathPrefixes: %s\n", strings.Join(node.OwnedPathPrefixes, ", "))
 	}
 	if node.VerifySpec != nil {
-		fmt.Fprintf(&b, "- Verification command (host will execute and verify receipt): `%s %s` (expected exit=%d)\n",
-			node.VerifySpec.Command, strings.Join(node.VerifySpec.Args, " "), node.VerifySpec.ExpectedExitCode)
+		fmt.Fprintf(&b, "- Verification command (host will execute and verify receipt): `%s` (expected exit=%d)\n",
+			displayCommand(*node.VerifySpec), node.VerifySpec.ExpectedExitCode)
 	}
 	if len(upstream) > 0 {
 		b.WriteString("\n### Upstream Handoffs\n")

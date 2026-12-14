@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/JacobZyy/jtao/internal/verifyenv"
 )
 
 var (
@@ -56,7 +58,94 @@ func slugify(text string) string {
 	return trimmed
 }
 
-// ValidateGraph verifies unique node IDs, valid edge endpoints, no self-loops,
+func validateVerifySpec(spec *VerifyCommandSpec) error {
+	if spec == nil {
+		return nil
+	}
+	if _, err := verifyenv.Entries(spec.Env); err != nil {
+		return err
+	}
+
+	// zsh and fish can abort on unmatched patterns before the verifier runs.
+	// Inspect only the shell's command string, never literal argv or env values.
+	shell := filepath.Base(strings.TrimSpace(spec.Command))
+	if shell != "zsh" && shell != "fish" {
+		return nil
+	}
+	// zsh takes its script after all options. fish accepts multiple -c
+	// options, each with a separate or attached command string.
+	zshCommand := false
+	for i := 0; i < len(spec.Args); i++ {
+		arg := spec.Args[i]
+		var script string
+		switch {
+		case shell == "zsh" && (arg == "-o" || arg == "+o"):
+			i++ // option name
+			continue
+		case arg == "--" || !strings.HasPrefix(arg, "-"):
+			if arg == "--" {
+				i++
+			}
+			if !zshCommand || i == len(spec.Args) {
+				return nil
+			}
+			script = spec.Args[i]
+		case shell == "zsh":
+			if !strings.HasPrefix(arg, "--") && strings.Contains(arg, "c") {
+				zshCommand = true
+			}
+			continue
+		case strings.HasPrefix(arg, "--command="):
+			script = strings.TrimPrefix(arg, "--command=")
+		case arg == "--command" || (!strings.HasPrefix(arg, "--") && strings.Contains(arg, "c")):
+			_, script, _ = strings.Cut(arg, "c")
+			if arg == "--command" || script == "" {
+				if i+1 == len(spec.Args) {
+					return nil
+				}
+				i++
+				script = spec.Args[i]
+			}
+		default:
+			continue
+		}
+		if hasUnquotedWildcard(script) {
+			return fmt.Errorf("%s -c contains an unquoted wildcard (* or ?), use command + args + env or quote the pattern", spec.Command)
+		}
+		if shell == "zsh" {
+			break // Remaining arguments are positional parameters.
+		}
+	}
+	return nil
+}
+
+func hasUnquotedWildcard(script string) bool {
+	var quote byte
+	for i := 0; i < len(script); i++ {
+		ch := script[i]
+		switch {
+		case ch == '\\' && quote != '\'':
+			i++ // Escaped character.
+		case quote != 0:
+			if ch == quote {
+				quote = 0
+			}
+		case ch == '\'' || ch == '"':
+			quote = ch
+		case ch == '#' && (i == 0 || strings.ContainsRune(" \t\n;|&", rune(script[i-1]))):
+			for i < len(script) && script[i] != '\n' {
+				i++
+			}
+		case ch == '$' && i+1 < len(script) && (script[i+1] == '?' || script[i+1] == '*'):
+			i++ // Shell status and positional parameters.
+		case ch == '*' || ch == '?':
+			return true
+		}
+	}
+	return false
+}
+
+// ValidateGraph verifies node specs, unique node IDs, valid edge endpoints, no self-loops,
 // and an acyclic DAG via Kahn's algorithm.
 func ValidateGraph(nodes []TaskNode, edges []TaskEdge) error {
 	if len(nodes) == 0 {
@@ -73,6 +162,9 @@ func ValidateGraph(nodes []TaskNode, edges []TaskEdge) error {
 		}
 		if _, dup := byID[id]; dup {
 			return fmt.Errorf("duplicate task node id: %s", id)
+		}
+		if err := validateVerifySpec(n.VerifySpec); err != nil {
+			return fmt.Errorf("node %s verifySpec: %w", id, err)
 		}
 		byID[id] = struct{}{}
 		indegree[id] = 0
@@ -157,6 +249,9 @@ func (s *SQLiteService) CreateWorkItem(ctx context.Context, in CreateWorkItemInp
 
 	// Verify baseline receipt when configured (Rex long-running delivery invariant).
 	if strings.TrimSpace(in.BaselineReceiptID) != "" && in.BaselineSpec != nil {
+		if err := validateVerifySpec(in.BaselineSpec); err != nil {
+			return WorkItemDetail{}, fmt.Errorf("baseline verifySpec: %w", err)
+		}
 		ver, err := s.VerifyReceipt(ctx, in.WorkspaceRoot, in.BaselineReceiptID, *in.BaselineSpec)
 		if err != nil {
 			return WorkItemDetail{}, err
@@ -189,8 +284,6 @@ func (s *SQLiteService) CreateWorkItem(ctx context.Context, in CreateWorkItemInp
 	if err != nil {
 		return WorkItemDetail{}, err
 	}
-	depsJSON := marshalJSON(normalizedDeps, "[]")
-
 	route := strings.TrimSpace(in.Route)
 	if route == "" {
 		route = "implement"
@@ -211,28 +304,13 @@ func (s *SQLiteService) CreateWorkItem(ctx context.Context, in CreateWorkItemInp
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	now := s.nowISO()
-	activeInt := 0
-	if in.SetActive {
-		activeInt = 1
-		if _, err := tx.ExecContext(ctx, `UPDATE work_items SET is_active = 0 WHERE is_active = 1`); err != nil {
-			return WorkItemDetail{}, err
-		}
+	item := WorkItem{
+		ID: id, Title: title, Objective: objective, Route: route, Blueprint: blueprint,
+		IsActive: in.SetActive, IsolationMode: isolationMode, DeliveryMode: deliveryMode,
+		BaselineReceiptID: strings.TrimSpace(in.BaselineReceiptID), OriginClient: client,
+		OriginSessionID: strings.TrimSpace(in.OriginSessionID), DependsOn: normalizedDeps,
 	}
-
-	_, err = tx.ExecContext(ctx, `
-		INSERT INTO work_items (
-			id, title, objective, route, blueprint, status, is_active, isolation_mode, delivery_mode,
-			baseline_receipt_id, origin_client, origin_session_id, plan_md_path,
-			depends_on_json, metadata_json, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, '{}', ?, ?)
-	`, id, title, objective, route, blueprint, string(WorkActive), activeInt, isolationMode, deliveryMode,
-		strings.TrimSpace(in.BaselineReceiptID), client, strings.TrimSpace(in.OriginSessionID), depsJSON, now, now)
-	if err != nil {
-		return WorkItemDetail{}, fmt.Errorf("insert work_items: %w", err)
-	}
-
-	if err := insertGraphTx(ctx, tx, id, nodes, edges, now); err != nil {
+	if err := insertWorkItemTx(ctx, tx, item, nodes, edges, s.nowISO()); err != nil {
 		return WorkItemDetail{}, err
 	}
 
@@ -250,6 +328,28 @@ func (s *SQLiteService) CreateWorkItem(ctx context.Context, in CreateWorkItemInp
 		return WorkItemDetail{}, err
 	}
 	return *detail, nil
+}
+
+// insertWorkItemTx stores a normalized plan without starting a scheduler run.
+func insertWorkItemTx(ctx context.Context, tx *sql.Tx, item WorkItem, nodes []TaskNode, edges []TaskEdge, now string) error {
+	if item.IsActive {
+		if _, err := tx.ExecContext(ctx, `UPDATE work_items SET is_active = 0 WHERE is_active = 1`); err != nil {
+			return err
+		}
+	}
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO work_items (
+			id, title, objective, route, blueprint, status, is_active, isolation_mode, delivery_mode,
+			baseline_receipt_id, origin_client, origin_session_id, plan_md_path,
+			depends_on_json, metadata_json, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, '{}', ?, ?)
+	`, item.ID, item.Title, item.Objective, item.Route, item.Blueprint, WorkActive, item.IsActive,
+		item.IsolationMode, item.DeliveryMode, item.BaselineReceiptID, item.OriginClient, item.OriginSessionID,
+		marshalJSON(item.DependsOn, "[]"), now, now)
+	if err != nil {
+		return fmt.Errorf("insert work_items: %w", err)
+	}
+	return insertGraphTx(ctx, tx, item.ID, nodes, edges, now)
 }
 
 // OpenOrCreateWorkItem idempotently activates an existing WorkItem by canonical ID or creates a new one.
@@ -433,24 +533,39 @@ func (s *SQLiteService) SetWorkItemStatus(ctx context.Context, workspaceRoot, wo
 	if err != nil {
 		return WorkItemDetail{}, err
 	}
-	var res sql.Result
-	if status == WorkDone || status == WorkCancelled {
-		res, err = db.ExecContext(ctx, `UPDATE work_items SET status = ?, is_active = 0, updated_at = ? WHERE id = ?`, string(status), s.nowISO(), workItemID)
-	} else {
-		res, err = db.ExecContext(ctx, `UPDATE work_items SET status = ?, updated_at = ? WHERE id = ?`, string(status), s.nowISO(), workItemID)
-	}
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return WorkItemDetail{}, err
 	}
-	affected, _ := res.RowsAffected()
-	if affected == 0 {
-		return WorkItemDetail{}, fmt.Errorf("work item not found: %s", workItemID)
+	defer tx.Rollback()
+	if err := setWorkItemStatusTx(ctx, tx, workItemID, status, status == WorkDone || status == WorkCancelled, s.nowISO()); err != nil {
+		return WorkItemDetail{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return WorkItemDetail{}, err
 	}
 	detail, err := s.GetWorkItem(ctx, workspaceRoot, workItemID)
 	if err != nil {
 		return WorkItemDetail{}, err
 	}
 	return *detail, nil
+}
+
+func setWorkItemStatusTx(ctx context.Context, tx *sql.Tx, id string, status WorkItemStatus, clearActive bool, now string) error {
+	res, err := tx.ExecContext(ctx, `UPDATE work_items SET status = ?,
+		is_active = CASE WHEN ? THEN 0 ELSE is_active END, updated_at = ? WHERE id = ?`, status, clearActive, now, id)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return fmt.Errorf("work item not found: %s", id)
+	}
+	if status == WorkDone {
+		return publishCommandRepairsTx(ctx, tx, id, now)
+	}
+	return nil
 }
 
 // SetWorkItemArchived marks a terminal WorkItem (done or cancelled) as archived or unarchived.
@@ -667,16 +782,10 @@ func (s *SQLiteService) submitNodeResult(ctx context.Context, in SubmitNodeResul
 	if status == "needs-input" {
 		return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, NodeBlocked, node.RetryCount, evidence, in.Handoff, DecisionHumanGate, "node requires operator input")
 	}
-	if status == "blocked" || status == "fail" {
-		nextRetry := node.RetryCount + 1
-		if nextRetry <= node.MaxRetries {
-			return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, NodeActive, nextRetry, evidence, in.Handoff, DecisionRetry, "node reported failure within retry budget")
-		}
-		return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, NodeBlocked, nextRetry, evidence, in.Handoff, DecisionHumanGate, "node exhausted retry budget")
-	}
-
-	// If VerifySpec is configured, real execution receipt verification is mandatory.
-	if node.VerifySpec != nil {
+	// An explicit failed execution is authoritative even if the caller
+	// reported "blocked". A passing receipt cannot override a failed agent.
+	reportedFailure := status == "blocked" || status == "fail"
+	if node.VerifySpec != nil && (!reportedFailure || strings.TrimSpace(in.ReceiptID) != "") {
 		receiptID := strings.TrimSpace(in.ReceiptID)
 		if receiptID == "" {
 			for _, ref := range evidence {
@@ -694,13 +803,12 @@ func (s *SQLiteService) submitNodeResult(ctx context.Context, in SubmitNodeResul
 			return AdvanceNodeResult{}, err
 		}
 		if !ver.OK {
-			// Command failed to start (e.g. executable not found, permission denied, invalid cwd) ->
-			// environment/configuration blocker; fail-closed immediately without burning agent retries.
-			if ver.Receipt != nil && strings.TrimSpace(ver.Receipt.ExecError) != "" {
+			// A failed command repair must never consume a business retry.
+			if ver.FailureKind.Repairable() || ver.FailureKind == verifyenv.Start {
 				return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, NodeBlocked, node.RetryCount, evidence, in.Handoff, DecisionBlocked, "verification environment error: "+ver.Reason)
 			}
 			// Command ran validly but failed exit code -> retry within budget, else human-gate.
-			if ver.Receipt != nil && ver.Receipt.Command == node.VerifySpec.Command && ver.Receipt.ExitCode != node.VerifySpec.ExpectedExitCode {
+			if ver.FailureKind == verifyenv.Business || ver.FailureKind == verifyenv.Timeout {
 				nextRetry := node.RetryCount + 1
 				if nextRetry <= node.MaxRetries {
 					return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, NodeActive, nextRetry, evidence, in.Handoff, DecisionRetry, ver.Reason)
@@ -710,6 +818,14 @@ func (s *SQLiteService) submitNodeResult(ctx context.Context, in SubmitNodeResul
 			// Wrong command, missing receipt, or tampered ref -> fail-closed blocked.
 			return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, NodeBlocked, node.RetryCount, evidence, in.Handoff, DecisionBlocked, ver.Reason)
 		}
+	}
+
+	if reportedFailure {
+		nextRetry := node.RetryCount + 1
+		if nextRetry <= node.MaxRetries {
+			return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, NodeActive, nextRetry, evidence, in.Handoff, DecisionRetry, "node reported failure within retry budget")
+		}
+		return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, NodeBlocked, nextRetry, evidence, in.Handoff, DecisionHumanGate, "node exhausted retry budget")
 	}
 
 	return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, NodeDone, node.RetryCount, evidence, in.Handoff, DecisionContinue, "node verified and accepted")
@@ -727,7 +843,12 @@ func (s *SQLiteService) commitNodeTransition(
 	decision AdvanceDecision,
 	reason string,
 ) (AdvanceNodeResult, error) {
+	// Historical receipts are audit-only, never candidates for this seal.
+	preserveRepairEvidence(node.Handoff, handoff)
 	mergedEvidence := mergeUniqueStrings(node.EvidenceRefs, newEvidence)
+	if handoff != nil {
+		mergedEvidence = mergeUniqueStrings(mergedEvidence, handoff.EvidenceRefs)
+	}
 	now := s.nowISO()
 
 	db, _, err := s.openDB(ctx, workspaceRoot)
@@ -769,19 +890,21 @@ func (s *SQLiteService) commitNodeTransition(
 	}
 
 	var nextIDs []string
+	status := WorkExecuting
 	if allDone {
 		decision = DecisionCompleted
 		reason = "all task nodes verified and completed"
-		_, _ = tx.ExecContext(ctx, `UPDATE work_items SET status = ?, updated_at = ? WHERE id = ?`, string(WorkDone), now, detail.ID)
+		status = WorkDone
 	} else {
 		if decision == DecisionBlocked || decision == DecisionHumanGate {
-			_, _ = tx.ExecContext(ctx, `UPDATE work_items SET status = ?, updated_at = ? WHERE id = ?`, string(WorkBlocked), now, detail.ID)
-		} else {
-			_, _ = tx.ExecContext(ctx, `UPDATE work_items SET status = ?, updated_at = ? WHERE id = ?`, string(WorkExecuting), now, detail.ID)
+			status = WorkBlocked
 		}
 		for _, rn := range readyNodesFromDetail(*detail) {
 			nextIDs = append(nextIDs, rn.ID)
 		}
+	}
+	if err := setWorkItemStatusTx(ctx, tx, detail.ID, status, false, now); err != nil {
+		return AdvanceNodeResult{}, err
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -1004,9 +1127,10 @@ func loadNodes(ctx context.Context, db *sql.DB, workItemID string) ([]TaskNode, 
 		n.EvidenceRefs = unmarshalStrings(evJSON)
 		if verifyJSON != "" && verifyJSON != "null" {
 			var spec VerifyCommandSpec
-			if err := json.Unmarshal([]byte(verifyJSON), &spec); err == nil {
-				n.VerifySpec = &spec
+			if err := json.Unmarshal([]byte(verifyJSON), &spec); err != nil {
+				return nil, fmt.Errorf("decode node %s verifySpec: %w", n.ID, err)
 			}
+			n.VerifySpec = &spec
 		}
 		if handoffJSON != "" && handoffJSON != "null" {
 			var h NodeHandoff

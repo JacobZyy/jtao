@@ -474,7 +474,8 @@ func TestSoloVerifyNodeHostPrecheckPassesZeroToken(t *testing.T) {
 			NodeKind: workflow.NodeKindVerify,
 			VerifySpec: &workflow.VerifyCommandSpec{
 				Command: "sh",
-				Args:    []string{"-c", "grep -qx ok ready.txt"},
+				Args:    []string{"-c", `grep -qx "$JTAO_SOLO_EXPECTED" ready.txt`},
+				Env:     map[string]string{"JTAO_SOLO_EXPECTED": "ok"},
 			},
 		}},
 	}); err != nil {

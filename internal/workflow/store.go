@@ -115,7 +115,7 @@ func (s *SQLiteService) openDB(ctx context.Context, workspaceRoot string) (*sql.
 		_ = db.Close()
 		return nil, "", fmt.Errorf("init workflow schema: %w", err)
 	}
-	if err := ensureReceiptExecErrorColumn(ctx, db); err != nil {
+	if err := ensureReceiptColumns(ctx, db); err != nil {
 		_ = db.Close()
 		return nil, "", fmt.Errorf("migrate execution_receipts schema: %w", err)
 	}
@@ -167,8 +167,13 @@ func ensureWorkItemPolicyColumns(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
-func ensureReceiptExecErrorColumn(ctx context.Context, db *sql.DB) error {
-	return ensureTableColumn(ctx, db, "execution_receipts", "exec_error", "TEXT NOT NULL DEFAULT ''")
+func ensureReceiptColumns(ctx context.Context, db *sql.DB) error {
+	for _, column := range []string{"exec_error", "env_sha256", "failure_kind"} {
+		if err := ensureTableColumn(ctx, db, "execution_receipts", column, "TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func ensureRunLeasesOwnerIdentityColumn(ctx context.Context, db *sql.DB) error {
@@ -310,6 +315,7 @@ CREATE TABLE IF NOT EXISTS execution_receipts (
   run_id         TEXT NOT NULL DEFAULT '',
   command        TEXT NOT NULL,
   args_json      TEXT NOT NULL,
+  env_sha256     TEXT NOT NULL DEFAULT '',
   cwd            TEXT NOT NULL,
   exit_code      INTEGER NOT NULL,
   timed_out      INTEGER NOT NULL DEFAULT 0,
@@ -317,10 +323,27 @@ CREATE TABLE IF NOT EXISTS execution_receipts (
   stdout_sha256  TEXT NOT NULL DEFAULT '',
   stderr_sha256  TEXT NOT NULL DEFAULT '',
   output_excerpt TEXT NOT NULL DEFAULT '',
+  failure_kind   TEXT NOT NULL DEFAULT '',
   artifact_ref   TEXT NOT NULL DEFAULT '',
   exec_error     TEXT NOT NULL DEFAULT '',
   created_at     TEXT NOT NULL
 );
+
+-- Only host-accepted repairs enter this ledger. A NULL governance_id means
+-- the source work item has not completed and there is nothing to run.
+CREATE TABLE IF NOT EXISTS command_repairs (
+  failed_receipt_id   TEXT PRIMARY KEY REFERENCES execution_receipts(id),
+  repaired_receipt_id TEXT NOT NULL REFERENCES execution_receipts(id),
+  repository          TEXT NOT NULL,
+  fingerprint         TEXT NOT NULL,
+  failure_kind        TEXT NOT NULL,
+  subject             TEXT NOT NULL,
+  error_summary       TEXT NOT NULL,
+  original_command    TEXT NOT NULL,
+  effective_command   TEXT NOT NULL,
+  governance_id       TEXT REFERENCES work_items(id)
+);
+CREATE INDEX IF NOT EXISTS idx_repairs_governance ON command_repairs(repository, fingerprint, governance_id);
 
 CREATE TABLE IF NOT EXISTS runs (
   id                TEXT PRIMARY KEY,
