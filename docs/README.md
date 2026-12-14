@@ -7,6 +7,7 @@
 | 主题 | 文档 | 状态 |
 | --- | --- | --- |
 | T3 Code + `jtao` + `jtao-bridge` 融合产品演进 | [产品演进路线图（v2）](./product-roadmap.md) | M1 已完成，下一阶段 M2 |
+| M2 极简助理单聊与本地细节会话联动 | [M2 详细设计](./m2-assistant-chat-design.md) | 产品与架构方案定稿 |
 
 ## 架构图
 
