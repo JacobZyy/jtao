@@ -139,6 +139,7 @@ export function App() {
   const [showWebScan, setShowWebScan] = useState(false)
   const [scanInput, setScanInput] = useState('~/Documents/workspace')
   const [scanning, setScanning] = useState(false)
+  const [syncingRemote, setSyncingRemote] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
   const searchInputRef = useRef<HTMLInputElement>(null)
 
@@ -240,7 +241,7 @@ export function App() {
         } else {
           showToast('success', `${item.projectLabel} · ${ACTION_LABELS[action]}`)
         }
-        await refresh()
+        await refresh(action === 'push' ? { syncRemote: true } : undefined)
       } catch (err) {
         showToast('error', err instanceof Error ? err.message : '操作失败')
       } finally {
@@ -274,6 +275,18 @@ export function App() {
     },
     [refresh, showToast]
   )
+
+  const handleSyncRemote = useCallback(async () => {
+    setSyncingRemote(true)
+    try {
+      await refresh({ syncRemote: true })
+      showToast('success', '已同步远端推送状态')
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : '同步远端状态失败')
+    } finally {
+      setSyncingRemote(false)
+    }
+  }, [refresh, showToast])
 
   const handleScanButton = useCallback(async () => {
     if (nativeDesktop) {
@@ -442,6 +455,16 @@ export function App() {
             <span className={`status status-xs ${sseStatusClass}`} aria-hidden="true" />
             <span>{sseLabel}</span>
           </span>
+          <button
+            type="button"
+            className="btn btn-xs btn-ghost"
+            disabled={syncingRemote}
+            title="立即对齐各仓库远端分支真实推送状态"
+            onClick={() => void handleSyncRemote()}
+          >
+            {syncingRemote ? <span className="loading loading-spinner loading-xs" /> : null}
+            <span>同步远端</span>
+          </button>
           <button
             type="button"
             className="btn btn-xs btn-ghost"

@@ -34,6 +34,13 @@ type DependencyEvalResult struct {
 	Items        []WorkItemDependencyStatus `json:"items,omitempty"`
 }
 
+const defaultDependencyRemoteSyncWait = 2 * time.Second
+
+// DependencyEvalOptions configures optional remote git reconciliation when evaluating dependencies.
+type DependencyEvalOptions struct {
+	RemoteSync runner.RemoteSyncOptions
+}
+
 // EvaluateWorkItemDependencies inspects all upstream WorkItem dependencies read-only
 // without modifying or creating files in upstream workspaces.
 func EvaluateWorkItemDependencies(
@@ -41,6 +48,20 @@ func EvaluateWorkItemDependencies(
 	wf *workflow.SQLiteService,
 	workspaceRoot string,
 	deps []workflow.WorkItemDependency,
+) DependencyEvalResult {
+	return EvaluateWorkItemDependenciesWithOptions(ctx, wf, workspaceRoot, deps, DependencyEvalOptions{
+		RemoteSync: runner.RemoteSyncOptions{WaitBudget: defaultDependencyRemoteSyncWait},
+	})
+}
+
+// EvaluateWorkItemDependenciesWithOptions inspects all upstream WorkItem dependencies using
+// the provided remote push-status reconciliation options.
+func EvaluateWorkItemDependenciesWithOptions(
+	ctx context.Context,
+	wf *workflow.SQLiteService,
+	workspaceRoot string,
+	deps []workflow.WorkItemDependency,
+	opts DependencyEvalOptions,
 ) DependencyEvalResult {
 	if len(deps) == 0 {
 		return DependencyEvalResult{AllSatisfied: true}
@@ -125,14 +146,23 @@ func EvaluateWorkItemDependencies(
 			pushed := false
 			if primaryDelivery && upSnap != nil && upSnap.Run.Worktree != nil && upSnap.Run.Worktree.Enabled {
 				integrated = upSnap.Run.Worktree.Integrated
-				if integrated && strings.TrimSpace(upSnap.Run.Worktree.IntegratedCommit) != "" {
-					gitSync := runner.InspectPrimaryGitSync(depWS)
-					pushed = runner.IsCommitPushed(gitSync.PrimaryWorktree, upSnap.Run.Worktree.IntegratedCommit, gitSync.RemoteRef)
+				commitSHA := strings.TrimSpace(upSnap.Run.Worktree.IntegratedCommit)
+				if integrated && commitSHA != "" {
+					gitSync := runner.ApplyCachedRemoteGitSync(runner.InspectBranchGitSync(depWS, upSnap.Run.Worktree.IntegratedBranch))
+					pushed = runner.IsCommitPushed(gitSync.PrimaryWorktree, commitSHA, gitSync.RemoteRef)
+					if req == "pushed" && gitSync.HasRemote && (!pushed || opts.RemoteSync.Force) {
+						gitSync = runner.ReconcilePrimaryGitSync(ctx, gitSync, opts.RemoteSync)
+						pushed = runner.IsCommitPushed(gitSync.PrimaryWorktree, commitSHA, gitSync.RemoteRef)
+					}
 				}
 			} else if primaryDelivery && req == "pushed" {
 				// Non-worktree done item: check primary repo has no unpushed commits.
-				gitSync := runner.InspectPrimaryGitSync(depWS)
+				gitSync := runner.ApplyCachedRemoteGitSync(runner.InspectPrimaryGitSync(depWS))
 				pushed = gitSync.RemoteRef != "" && gitSync.AheadCount == 0
+				if gitSync.HasRemote && (!pushed || opts.RemoteSync.Force) {
+					gitSync = runner.ReconcilePrimaryGitSync(ctx, gitSync, opts.RemoteSync)
+					pushed = gitSync.RemoteRef != "" && gitSync.AheadCount == 0
+				}
 			}
 			itemStatus.Pushed = pushed
 

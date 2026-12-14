@@ -183,10 +183,45 @@ type NodeProgress struct {
 	Attempts         []NodeAttempt       `json:"attempts,omitempty"`
 }
 
+const (
+	defaultOverviewRemoteWait = 1500 * time.Millisecond
+	forcedOverviewRemoteWait  = 8 * time.Second
+)
+
+// OverviewOptions configures optional remote git push-status reconciliation when collecting an overview snapshot.
+type OverviewOptions struct {
+	RemoteSync runner.RemoteSyncOptions
+}
+
 // CollectOverview aggregates read-only WorkItem progress across all given workspaces.
 // Workspaces without an existing .jtao/workflow/workflow.db are skipped without creating files.
 // Linked Git worktrees are attributed to their repository's primary (main) worktree project.
 func CollectOverview(ctx context.Context, wf *workflow.SQLiteService, workspacePaths []string) OverviewSnapshot {
+	return CollectOverviewWithOptions(ctx, wf, workspacePaths, OverviewOptions{
+		RemoteSync: runner.RemoteSyncOptions{WaitBudget: defaultOverviewRemoteWait},
+	})
+}
+
+type overviewBranchSyncKey struct {
+	primaryDir string
+	branch     string
+}
+
+type overviewRemoteTargetKey struct {
+	primaryDir   string
+	remote       string
+	remoteBranch string
+}
+
+type pendingPushReconcileItem struct {
+	itemIndex int
+	isGit     bool
+	commitKey overviewRemoteTargetKey
+}
+
+// CollectOverviewWithOptions aggregates WorkItem progress across all given workspaces
+// with configurable remote push-status reconciliation.
+func CollectOverviewWithOptions(ctx context.Context, wf *workflow.SQLiteService, workspacePaths []string, opts OverviewOptions) OverviewSnapshot {
 	uniquePaths := normalizeUniquePaths(workspacePaths)
 
 	type activeWorkspace struct {
@@ -208,7 +243,7 @@ func CollectOverview(ctx context.Context, wf *workflow.SQLiteService, workspaceP
 		isGit := hasGitMarker(ws)
 		projectPath := ws
 		if isGit {
-			gitSync = runner.InspectPrimaryGitSync(ws)
+			gitSync = runner.ApplyCachedRemoteGitSync(runner.InspectPrimaryGitSync(ws))
 			if primary := strings.TrimSpace(gitSync.PrimaryWorktree); primary != "" {
 				if abs, err := filepath.Abs(primary); err == nil {
 					projectPath = abs
@@ -240,6 +275,27 @@ func CollectOverview(ctx context.Context, wf *workflow.SQLiteService, workspaceP
 		Items:       make([]WorkItemProgress, 0),
 	}
 
+	branchSyncCache := make(map[overviewBranchSyncKey]runner.PrimaryGitSync)
+	reconcileIndex := make(map[overviewRemoteTargetKey]int)
+	reconcileBatch := make([]runner.PrimaryGitSync, 0)
+	reconcileItems := make([]pendingPushReconcileItem, 0)
+
+	addReconcileCandidate := func(sync runner.PrimaryGitSync) (overviewRemoteTargetKey, bool) {
+		if !sync.HasRemote || strings.TrimSpace(sync.PrimaryWorktree) == "" || strings.TrimSpace(sync.Remote) == "" || strings.TrimSpace(sync.RemoteBranch) == "" {
+			return overviewRemoteTargetKey{}, false
+		}
+		key := overviewRemoteTargetKey{
+			primaryDir:   filepath.Clean(sync.PrimaryWorktree),
+			remote:       sync.Remote,
+			remoteBranch: sync.RemoteBranch,
+		}
+		if _, exists := reconcileIndex[key]; !exists {
+			reconcileIndex[key] = len(reconcileBatch)
+			reconcileBatch = append(reconcileBatch, sync)
+		}
+		return key, true
+	}
+
 	for _, entry := range active {
 		summary := summaryByProject[entry.projectPath]
 		if summary == nil {
@@ -261,7 +317,7 @@ func CollectOverview(ctx context.Context, wf *workflow.SQLiteService, workspaceP
 		}
 
 		for _, wi := range items {
-			progress, ok := buildWorkItemProgress(
+			progress, commitSync, ok := buildWorkItemProgress(
 				ctx,
 				wf,
 				entry.path,
@@ -269,11 +325,14 @@ func CollectOverview(ctx context.Context, wf *workflow.SQLiteService, workspaceP
 				labels[entry.projectPath],
 				entry.isGit,
 				entry.gitSync,
+				branchSyncCache,
+				opts,
 				wi,
 			)
 			if !ok {
 				continue
 			}
+			itemIdx := len(snap.Items)
 			snap.Items = append(snap.Items, progress)
 			if progress.Archived {
 				snap.Counts.Archived++
@@ -281,6 +340,47 @@ func CollectOverview(ctx context.Context, wf *workflow.SQLiteService, workspaceP
 				summary.WorkItemCount++
 				incrementCounts(&snap.Counts, progress.State)
 			}
+			needsRemoteCheck := progress.State == StateDone &&
+				progress.DeliveryMode == workflow.DeliveryMergeAndPush &&
+				progress.Commit != nil &&
+				progress.Commit.Integrated &&
+				commitSync.HasRemote &&
+				(!progress.Commit.Pushed || opts.RemoteSync.Force) &&
+				(!progress.Archived || opts.RemoteSync.Force || commitSync.Branch == entry.gitSync.Branch)
+			if needsRemoteCheck {
+				if commitKey, ok := addReconcileCandidate(commitSync); ok {
+					reconcileItems = append(reconcileItems, pendingPushReconcileItem{
+						itemIndex: itemIdx,
+						isGit:     entry.isGit,
+						commitKey: commitKey,
+					})
+				}
+			}
+		}
+	}
+
+	if len(reconcileBatch) > 0 {
+		reconciled := runner.ReconcilePrimaryGitSyncBatch(ctx, reconcileBatch, opts.RemoteSync)
+		reconciledByKey := make(map[overviewRemoteTargetKey]runner.PrimaryGitSync, len(reconciled))
+		for _, sync := range reconciled {
+			key := overviewRemoteTargetKey{
+				primaryDir:   filepath.Clean(sync.PrimaryWorktree),
+				remote:       sync.Remote,
+				remoteBranch: sync.RemoteBranch,
+			}
+			reconciledByKey[key] = sync
+		}
+		for _, ref := range reconcileItems {
+			item := &snap.Items[ref.itemIndex]
+			commitSync, ok := reconciledByKey[ref.commitKey]
+			if !ok || !commitSync.RemoteVerified || item.Commit == nil {
+				continue
+			}
+			if commitSync.Branch == item.PrimaryBranch {
+				item.PrimaryAhead = commitSync.AheadCount
+			}
+			item.Commit.Pushed = item.Commit.Integrated && runner.IsCommitPushed(commitSync.PrimaryWorktree, item.Commit.Hash, commitSync.RemoteRef)
+			item.CanPush = deriveCanPush(item.DeliveryMode, ref.isGit, commitSync.PrimaryWorktree, item.PrimaryBranch, commitSync.HasRemote, item.Commit)
 		}
 	}
 
@@ -310,6 +410,43 @@ func CollectOverview(ctx context.Context, wf *workflow.SQLiteService, workspaceP
 	return snap
 }
 
+func resolveCommitBranchSync(
+	primarySync runner.PrimaryGitSync,
+	integratedBranch string,
+	cache map[overviewBranchSyncKey]runner.PrimaryGitSync,
+) runner.PrimaryGitSync {
+	branch := strings.TrimSpace(integratedBranch)
+	if branch == "" || branch == primarySync.Branch || strings.TrimSpace(primarySync.PrimaryWorktree) == "" {
+		return primarySync
+	}
+	key := overviewBranchSyncKey{
+		primaryDir: filepath.Clean(primarySync.PrimaryWorktree),
+		branch:     branch,
+	}
+	if cached, ok := cache[key]; ok {
+		return cached
+	}
+	resolved := runner.ApplyCachedRemoteGitSync(runner.InspectBranchGitSync(primarySync.PrimaryWorktree, branch))
+	cache[key] = resolved
+	return resolved
+}
+
+func deriveCanPush(
+	deliveryMode workflow.DeliveryMode,
+	isGit bool,
+	primaryWorktree string,
+	primaryBranch string,
+	hasRemote bool,
+	commit *WorkItemCommit,
+) bool {
+	if deliveryMode != workflow.DeliveryMergeAndPush || !isGit || !hasRemote || primaryBranch == "" ||
+		commit == nil || !commit.Integrated || commit.Pushed {
+		return false
+	}
+	branchMatches := commit.Branch == "" || commit.Branch == primaryBranch
+	return branchMatches && runner.IsCommitOnHead(primaryWorktree, commit.Hash)
+}
+
 func buildWorkItemProgress(
 	ctx context.Context,
 	wf *workflow.SQLiteService,
@@ -318,8 +455,10 @@ func buildWorkItemProgress(
 	projectLabel string,
 	isGit bool,
 	gitSync runner.PrimaryGitSync,
+	branchSyncCache map[overviewBranchSyncKey]runner.PrimaryGitSync,
+	opts OverviewOptions,
 	wi workflow.WorkItem,
-) (WorkItemProgress, bool) {
+) (WorkItemProgress, runner.PrimaryGitSync, bool) {
 	runSnap, _ := scheduler.InspectRun(ctx, wf, ws, "", wi.ID)
 
 	var detail *workflow.WorkItemDetail
@@ -329,7 +468,7 @@ func buildWorkItemProgress(
 		detail, _ = wf.GetWorkItem(ctx, ws, wi.ID)
 	}
 	if detail == nil {
-		return WorkItemProgress{}, false
+		return WorkItemProgress{}, runner.PrimaryGitSync{}, false
 	}
 
 	turnTiming := collectTurnTimings(runSnap)
@@ -406,7 +545,9 @@ func buildWorkItemProgress(
 
 	var depProgress []WorkItemDepProgress
 	if len(detail.DependsOn) > 0 {
-		eval := scheduler.EvaluateWorkItemDependencies(ctx, wf, ws, detail.DependsOn)
+		eval := scheduler.EvaluateWorkItemDependenciesWithOptions(ctx, wf, ws, detail.DependsOn, scheduler.DependencyEvalOptions{
+			RemoteSync: opts.RemoteSync,
+		})
 		depProgress = make([]WorkItemDepProgress, 0, len(eval.Items))
 		for _, depItem := range eval.Items {
 			depProjPath := depItem.WorkspaceRoot
@@ -461,6 +602,7 @@ func buildWorkItemProgress(
 		Edges:                edges,
 	}
 
+	commitSync := gitSync
 	if runSnap != nil {
 		out.RunID = runSnap.Run.ID
 		out.Mode = runSnap.Run.Mode
@@ -486,7 +628,8 @@ func buildWorkItemProgress(
 				if len(short) > 8 {
 					short = short[:8]
 				}
-				pushed := wt.Integrated && runner.IsCommitPushed(gitSync.PrimaryWorktree, hash, gitSync.RemoteRef)
+				commitSync = resolveCommitBranchSync(gitSync, wt.IntegratedBranch, branchSyncCache)
+				pushed := wt.Integrated && runner.IsCommitPushed(commitSync.PrimaryWorktree, hash, commitSync.RemoteRef)
 				out.Commit = &WorkItemCommit{
 					Hash:       hash,
 					ShortHash:  short,
@@ -500,13 +643,7 @@ func buildWorkItemProgress(
 		}
 	}
 
-	if out.DeliveryMode == workflow.DeliveryMergeAndPush && isGit && gitSync.HasRemote && gitSync.Branch != "" &&
-		out.Commit != nil && out.Commit.Integrated && !out.Commit.Pushed {
-		branchMatches := out.Commit.Branch == "" || out.Commit.Branch == gitSync.Branch
-		if branchMatches && runner.IsCommitOnHead(gitSync.PrimaryWorktree, out.Commit.Hash) {
-			out.CanPush = true
-		}
-	}
+	out.CanPush = deriveCanPush(out.DeliveryMode, isGit, gitSync.PrimaryWorktree, gitSync.Branch, gitSync.HasRemote, out.Commit)
 
 	if len(activeNodes) > 0 {
 		out.ActiveNodeID = activeNodes[0].ID
@@ -518,7 +655,7 @@ func buildWorkItemProgress(
 	}
 
 	out.StatusLine = deriveStatusLine(state, *detail, runSnap, activeNodes, blockedNodes, out.Integration)
-	return out, true
+	return out, commitSync, true
 }
 
 type nodeTurnTiming struct {

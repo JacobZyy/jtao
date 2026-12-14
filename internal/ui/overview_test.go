@@ -1412,3 +1412,202 @@ func TestServerConcurrencyConfigAPI(t *testing.T) {
 		}
 	}
 }
+
+func TestOverviewReconcilesStaleLocalTrackingRefAndSingleBranchRefspec(t *testing.T) {
+	runner.ResetRemoteGitSyncCacheForTest()
+	defer runner.ResetRemoteGitSyncCacheForTest()
+
+	ctx := context.Background()
+	bare := t.TempDir()
+	repo := t.TempDir()
+
+	runGitCmd := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v in %s failed: %v (%s)", args, dir, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	runGitCmd(bare, "init", "--bare")
+	runGitCmd(repo, "init", "-b", "feature-9")
+	runGitCmd(repo, "config", "user.name", "Test User")
+	runGitCmd(repo, "config", "user.email", "test@example.com")
+	runGitCmd(repo, "remote", "add", "origin", bare)
+	if err := os.WriteFile(filepath.Join(repo, "base.txt"), []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(repo, "add", "base.txt")
+	runGitCmd(repo, "commit", "-m", "chore: init")
+	runGitCmd(repo, "push", "-u", "origin", "feature-9")
+
+	branch := "feature-33"
+	runGitCmd(repo, "checkout", "-b", branch)
+	runGitCmd(repo, "push", "-u", "origin", branch)
+	// Narrow fetch refspec to a different branch so Git never refreshes refs/remotes/origin/feature-33.
+	runGitCmd(repo, "config", "remote.origin.fetch", "+refs/heads/feature-9:refs/remotes/origin/feature-9")
+
+	if err := os.WriteFile(filepath.Join(repo, "es.txt"), []byte("sync fix\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(repo, "add", "es.txt")
+	runGitCmd(repo, "commit", "-m", "fix: es sync")
+	commit1 := runGitCmd(repo, "rev-parse", "HEAD")
+
+	wf := workflow.NewService()
+	defer wf.Close()
+	if _, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+		WorkspaceRoot: repo,
+		ID:            "fix-es-sync",
+		Title:         "Fix ES sync",
+		Objective:     "Verify remote push status under single-branch refspec",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wf.SetWorkItemStatus(ctx, repo, "fix-es-sync", workflow.WorkDone, true); err != nil {
+		t.Fatal(err)
+	}
+	db, err := wf.DB(ctx, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	insertDoneRun := func(runID, workItemID, sha, msg string) {
+		t.Helper()
+		wtJSON, _ := json.Marshal(runner.WorktreeHandle{
+			Enabled:           true,
+			Integrated:        true,
+			IntegratedCommit:  sha,
+			IntegratedMessage: msg,
+			IntegratedBranch:  branch,
+		})
+		now := time.Now().UTC().Format(time.RFC3339Nano)
+		if _, err := db.ExecContext(ctx, `
+			INSERT INTO runs (id, work_item_id, mode, provider, status, worktree_json, created_at, updated_at)
+			VALUES (?, ?, 'solo', 'codex', 'done', ?, ?, ?)
+		`, runID, workItemID, string(wtJSON), now, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insertDoneRun("run:solo:es-1", "fix-es-sync", commit1, "fix: es sync")
+
+	srv := &Server{
+		Workflow: wf,
+		ResolveWorkspaces: func() ([]string, error) {
+			return []string{repo}, nil
+		},
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	fetchSnap := func(path string) OverviewSnapshot {
+		t.Helper()
+		resp, err := http.Get(ts.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status=%d", path, resp.StatusCode)
+		}
+		var snap OverviewSnapshot
+		if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
+			t.Fatal(err)
+		}
+		return snap
+	}
+
+	// 1. Before external push: pending push with canPush=true.
+	before := fetchSnap("/api/overview")
+	if len(before.Items) != 1 || before.Items[0].Commit == nil {
+		t.Fatalf("expected 1 item with commit, got %+v", before.Items)
+	}
+	if before.Items[0].Commit.Pushed || !before.Items[0].CanPush || before.Items[0].PrimaryAhead != 1 {
+		t.Fatalf("expected unpushed before push, got canPush=%v ahead=%d commit=%+v",
+			before.Items[0].CanPush, before.Items[0].PrimaryAhead, before.Items[0].Commit)
+	}
+
+	// 2. External git push updates remote, while local refs/remotes/origin/feature-33 stays stale.
+	runGitCmd(repo, "push", "-u", "origin", branch)
+	if staleRef := runGitCmd(repo, "rev-parse", "refs/remotes/origin/"+branch); staleRef == commit1 {
+		t.Fatalf("expected local tracking ref to remain stale under single-branch fetch refspec")
+	}
+
+	// Even if archived on the current primary branch, remote reconciliation still marks it pushed.
+	if _, err := wf.SetWorkItemArchived(ctx, repo, "fix-es-sync", true); err != nil {
+		t.Fatal(err)
+	}
+	runner.ResetRemoteGitSyncCacheForTest()
+	afterArchivedExternal := fetchSnap("/api/overview")
+	if !afterArchivedExternal.Items[0].Archived || !afterArchivedExternal.Items[0].Commit.Pushed || afterArchivedExternal.Items[0].CanPush || afterArchivedExternal.Items[0].PrimaryAhead != 0 {
+		t.Fatalf("expected archived item on current branch to reconcile as pushed=true, got %+v", afterArchivedExternal.Items[0])
+	}
+	if _, err := wf.SetWorkItemArchived(ctx, repo, "fix-es-sync", false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Forced remote sync via /api/overview?syncRemote=1 immediately detects pushed=true.
+	afterExternal := fetchSnap("/api/overview?syncRemote=1")
+	if !afterExternal.Items[0].Commit.Pushed || afterExternal.Items[0].CanPush || afterExternal.Items[0].PrimaryAhead != 0 {
+		t.Fatalf("expected pushed=true canPush=false ahead=0 after external push + syncRemote=1, got canPush=%v ahead=%d commit=%+v",
+			afterExternal.Items[0].CanPush, afterExternal.Items[0].PrimaryAhead, afterExternal.Items[0].Commit)
+	}
+
+	// 3. Another commit pushed externally (still stale local ref), then user clicks UI Push (/api/workitems/push).
+	if err := os.WriteFile(filepath.Join(repo, "es2.txt"), []byte("sync fix 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(repo, "add", "es2.txt")
+	runGitCmd(repo, "commit", "-m", "fix: es sync 2")
+	commit2 := runGitCmd(repo, "rev-parse", "HEAD")
+	if _, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+		WorkspaceRoot: repo,
+		ID:            "fix-es-sync-2",
+		Title:         "Fix ES sync 2",
+		Objective:     "Verify UI Push reconciles up-to-date single-branch refspec repo",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wf.SetWorkItemStatus(ctx, repo, "fix-es-sync-2", workflow.WorkDone, true); err != nil {
+		t.Fatal(err)
+	}
+	insertDoneRun("run:solo:es-2", "fix-es-sync-2", commit2, "fix: es sync 2")
+	runGitCmd(repo, "push", "-u", "origin", branch)
+
+	pushBody := strings.NewReader(fmt.Sprintf(`{"workspacePath":%q,"workItemId":"fix-es-sync-2"}`, repo))
+	pushResp, err := http.Post(ts.URL+"/api/workitems/push", "application/json", pushBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pushResp.Body.Close()
+	if pushResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/workitems/push status=%d", pushResp.StatusCode)
+	}
+	var pushResult runner.PushWorktreeResult
+	if err := json.NewDecoder(pushResp.Body).Decode(&pushResult); err != nil {
+		t.Fatal(err)
+	}
+	if !pushResult.AlreadyUpToDate {
+		t.Fatalf("expected AlreadyUpToDate=true after external push, got %+v", pushResult)
+	}
+
+	afterUIPush := fetchSnap("/api/overview")
+	for _, item := range afterUIPush.Items {
+		if item.Commit == nil || !item.Commit.Pushed || item.CanPush {
+			t.Fatalf("expected item %s pushed=true canPush=false after UI push, got canPush=%v commit=%+v",
+				item.ID, item.CanPush, item.Commit)
+		}
+	}
+
+	// 4. Switching primary worktree to another unpushed branch keeps already-pushed items on feature-33 as pushed=true.
+	runGitCmd(repo, "checkout", "-b", "other-local-branch")
+	afterSwitch := fetchSnap("/api/overview")
+	for _, item := range afterSwitch.Items {
+		if item.Commit == nil || !item.Commit.Pushed || item.CanPush {
+			t.Fatalf("expected item %s on %s to stay pushed=true after switching primary branch, got canPush=%v commit=%+v",
+				item.ID, branch, item.CanPush, item.Commit)
+		}
+	}
+}

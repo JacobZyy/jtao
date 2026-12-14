@@ -104,18 +104,22 @@ type PushWorktreeResult struct {
 	Output              string `json:"output,omitempty"`
 }
 
-// PrimaryGitSync describes the local push/sync status of a repository's primary worktree
-// using only local Git refs (zero network I/O).
+// PrimaryGitSync describes the push/sync status of a repository's primary worktree
+// (or a specific branch in that primary worktree).
 type PrimaryGitSync struct {
 	PrimaryWorktree string
 	Branch          string
+	Remote          string
+	RemoteBranch    string
 	RemoteRef       string
+	RemoteHead      string
 	HasRemote       bool
+	RemoteVerified  bool
 	AheadCount      int
 }
 
-// InspectPrimaryGitSync inspects the primary worktree's branch and local remote-tracking ref
-// to determine whether commits are pending push without making any network calls.
+// InspectPrimaryGitSync inspects the primary worktree's current branch and local
+// remote-tracking ref without making any network calls.
 func InspectPrimaryGitSync(workspacePath string) PrimaryGitSync {
 	primaryDir, err := ResolvePrimaryWorktree(workspacePath)
 	if err != nil {
@@ -125,42 +129,124 @@ func InspectPrimaryGitSync(workspacePath string) PrimaryGitSync {
 	if err != nil || strings.TrimSpace(branch) == "" {
 		return PrimaryGitSync{PrimaryWorktree: primaryDir}
 	}
+	return inspectPrimaryGitSyncForBranch(primaryDir, strings.TrimSpace(branch), "HEAD")
+}
 
+// InspectBranchGitSync inspects a specific branch in the repository's primary worktree
+// using only local Git refs (zero network I/O). When branch is empty, it inspects HEAD.
+func InspectBranchGitSync(workspacePath, branch string) PrimaryGitSync {
+	branch = strings.TrimSpace(branch)
+	if branch == "" {
+		return InspectPrimaryGitSync(workspacePath)
+	}
+	primaryDir, err := ResolvePrimaryWorktree(workspacePath)
+	if err != nil {
+		return PrimaryGitSync{}
+	}
+	localRev := ""
+	if headBranch, err := runGit(primaryDir, "symbolic-ref", "--quiet", "--short", "HEAD"); err == nil && strings.TrimSpace(headBranch) == branch {
+		localRev = "HEAD"
+	} else if _, err := runGit(primaryDir, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch+"^{commit}"); err == nil {
+		localRev = "refs/heads/" + branch
+	}
+	return inspectPrimaryGitSyncForBranch(primaryDir, branch, localRev)
+}
+
+func inspectPrimaryGitSyncForBranch(primaryDir, branch, localRev string) PrimaryGitSync {
+	target := resolvePrimaryRemoteTarget(primaryDir, branch)
 	sync := PrimaryGitSync{
 		PrimaryWorktree: primaryDir,
 		Branch:          branch,
+		Remote:          target.Remote,
+		RemoteBranch:    target.RemoteBranch,
+		RemoteRef:       target.LocalRef,
+		HasRemote:       target.Remote != "",
 	}
-
-	if upstream, uErr := runGit(primaryDir, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"); uErr == nil && strings.TrimSpace(upstream) != "" {
-		sync.RemoteRef = strings.TrimSpace(upstream)
-		sync.HasRemote = true
-	} else {
-		originRef := "refs/remotes/origin/" + branch
-		if _, vErr := runGit(primaryDir, "rev-parse", "--verify", "--quiet", originRef); vErr == nil {
-			sync.RemoteRef = originRef
-			sync.HasRemote = true
-		} else if _, rErr := runGit(primaryDir, "remote", "get-url", "origin"); rErr == nil {
-			sync.HasRemote = true
-		}
+	if localRev != "" && (sync.RemoteRef != "" || sync.HasRemote) {
+		sync.AheadCount = countRevAhead(primaryDir, localRev, sync.RemoteRef)
 	}
-
-	if sync.RemoteRef != "" {
-		if countOut, cErr := runGit(primaryDir, "rev-list", "--count", sync.RemoteRef+"..HEAD"); cErr == nil {
-			var count int
-			if _, scanErr := fmt.Sscanf(strings.TrimSpace(countOut), "%d", &count); scanErr == nil && count >= 0 {
-				sync.AheadCount = count
-			}
-		}
-	} else if sync.HasRemote {
-		if countOut, cErr := runGit(primaryDir, "rev-list", "--count", "HEAD"); cErr == nil {
-			var count int
-			if _, scanErr := fmt.Sscanf(strings.TrimSpace(countOut), "%d", &count); scanErr == nil && count >= 0 {
-				sync.AheadCount = count
-			}
-		}
-	}
-
 	return sync
+}
+
+type primaryRemoteTarget struct {
+	Remote          string
+	RemoteBranch    string
+	LocalRef        string
+	HasUpstreamRef  bool
+	HasBranchConfig bool
+}
+
+func resolvePrimaryRemoteTarget(primaryDir, branch string) primaryRemoteTarget {
+	branch = strings.TrimSpace(branch)
+	if strings.TrimSpace(primaryDir) == "" || branch == "" {
+		return primaryRemoteTarget{}
+	}
+
+	var target primaryRemoteTarget
+	cfgRemote, _ := runGit(primaryDir, "config", "--get", "branch."+branch+".remote")
+	cfgRemote = strings.TrimSpace(cfgRemote)
+	cfgMerge, _ := runGit(primaryDir, "config", "--get", "branch."+branch+".merge")
+	cfgMerge = strings.TrimSpace(cfgMerge)
+	if cfgRemote != "" && cfgRemote != "." {
+		target.HasBranchConfig = true
+		target.Remote = cfgRemote
+		target.RemoteBranch = strings.TrimPrefix(cfgMerge, "refs/heads/")
+		if target.RemoteBranch == "" {
+			target.RemoteBranch = branch
+		}
+	}
+
+	if upstream, uErr := runGit(primaryDir, "rev-parse", "--abbrev-ref", "--symbolic-full-name", branch+"@{u}"); uErr == nil && strings.TrimSpace(upstream) != "" {
+		upstream = strings.TrimSpace(upstream)
+		target.HasUpstreamRef = true
+		target.LocalRef = upstream
+		if target.Remote == "" {
+			if slash := strings.IndexByte(upstream, '/'); slash > 0 && slash+1 < len(upstream) {
+				target.Remote = upstream[:slash]
+				target.RemoteBranch = upstream[slash+1:]
+			}
+		}
+		return target
+	}
+
+	if target.Remote == "" {
+		if _, rErr := runGit(primaryDir, "remote", "get-url", "origin"); rErr == nil {
+			target.Remote = "origin"
+			target.RemoteBranch = branch
+		}
+	}
+
+	if target.Remote != "" && target.RemoteBranch != "" {
+		candidateRef := remoteTrackingRef(target.Remote, target.RemoteBranch)
+		if _, vErr := runGit(primaryDir, "rev-parse", "--verify", "--quiet", candidateRef+"^{commit}"); vErr == nil {
+			target.LocalRef = candidateRef
+		}
+	}
+	return target
+}
+
+func remoteTrackingRef(remote, remoteBranch string) string {
+	remote = strings.TrimSpace(remote)
+	remoteBranch = strings.TrimSpace(remoteBranch)
+	if remote == "" || remoteBranch == "" {
+		return ""
+	}
+	return "refs/remotes/" + remote + "/" + remoteBranch
+}
+
+func fetchRemoteBranchRefspec(remote, remoteBranch string) string {
+	return "+refs/heads/" + strings.TrimSpace(remoteBranch) + ":" + remoteTrackingRef(remote, remoteBranch)
+}
+
+func countRevAhead(primaryDir, localRev, remoteRef string) int {
+	revRange := localRev
+	if strings.TrimSpace(remoteRef) != "" {
+		revRange = strings.TrimSpace(remoteRef) + ".." + localRev
+	}
+	if count, ok := readGitRevCount(primaryDir, revRange); ok {
+		return count
+	}
+	return 0
 }
 
 // IsCommitPushed reports whether commitSHA (or a patch-equivalent commit produced by
@@ -269,36 +355,26 @@ func FetchPrimaryUpstream(ctx context.Context, workspacePath string) PrimaryUpst
 		PrimaryHead: primaryHead,
 	}
 
-	if upstream, uErr := runGit(primaryDir, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"); uErr == nil && strings.TrimSpace(upstream) != "" {
-		upstream = strings.TrimSpace(upstream)
-		state.UpstreamRef = upstream
-		if slash := strings.IndexByte(upstream, '/'); slash > 0 && slash+1 < len(upstream) {
-			state.Remote = upstream[:slash]
-			state.RemoteBranch = upstream[slash+1:]
-		}
-	} else {
-		originRef := "refs/remotes/origin/" + branch
-		if _, vErr := runGit(primaryDir, "rev-parse", "--verify", "--quiet", originRef); vErr == nil {
-			state.Remote = "origin"
-			state.RemoteBranch = branch
-			state.UpstreamRef = originRef
-		}
-	}
-
-	if state.UpstreamRef == "" {
+	target := resolvePrimaryRemoteTarget(primaryDir, branch)
+	if target.Remote == "" || target.RemoteBranch == "" || (!target.HasUpstreamRef && !target.HasBranchConfig && target.LocalRef == "") {
 		return state
 	}
+	state.Remote = target.Remote
+	state.RemoteBranch = target.RemoteBranch
+	state.UpstreamRef = target.LocalRef
+	if state.UpstreamRef == "" {
+		state.UpstreamRef = remoteTrackingRef(state.Remote, state.RemoteBranch)
+	}
 
-	if state.Remote != "" && state.RemoteBranch != "" {
-		env := append(BuildAugmentedEnv(os.Environ(), ""), "GIT_TERMINAL_PROMPT=0")
-		proc := ExecProcessGroup(ctx, "git", []string{"fetch", "--no-tags", "--quiet", state.Remote, state.RemoteBranch}, primaryDir, env, defaultGitFetchTimeout)
-		if proc.StartFailed || proc.TimedOut || proc.Aborted || proc.ExitCode != 0 {
-			detail := strings.TrimSpace(strings.TrimSpace(proc.Stdout) + "\n" + strings.TrimSpace(proc.Stderr))
-			if detail == "" && proc.Err != nil {
-				detail = proc.Err.Error()
-			}
-			state.FetchError = detail
+	env := append(BuildAugmentedEnv(os.Environ(), ""), "GIT_TERMINAL_PROMPT=0")
+	refspec := fetchRemoteBranchRefspec(state.Remote, state.RemoteBranch)
+	proc := ExecProcessGroup(ctx, "git", []string{"fetch", "--no-tags", "--quiet", state.Remote, refspec}, primaryDir, env, defaultGitFetchTimeout)
+	if proc.StartFailed || proc.TimedOut || proc.Aborted || proc.ExitCode != 0 {
+		detail := strings.TrimSpace(strings.TrimSpace(proc.Stdout) + "\n" + strings.TrimSpace(proc.Stderr))
+		if detail == "" && proc.Err != nil {
+			detail = proc.Err.Error()
 		}
+		state.FetchError = detail
 	}
 
 	upstreamHead, err := runGit(primaryDir, "rev-parse", "--verify", "--quiet", state.UpstreamRef+"^{commit}")
@@ -306,6 +382,9 @@ func FetchPrimaryUpstream(ctx context.Context, workspacePath string) PrimaryUpst
 		return state
 	}
 	state.UpstreamHead = strings.TrimSpace(upstreamHead)
+	if state.FetchError == "" {
+		RecordVerifiedRemoteHead(primaryDir, state.Remote, state.RemoteBranch, state.UpstreamHead)
+	}
 
 	if count, ok := readGitRevCount(primaryDir, primaryHead+".."+state.UpstreamHead); ok {
 		state.BehindCount = count
@@ -359,28 +438,28 @@ func PushPrimaryWorktree(ctx context.Context, workspacePath string) (PushWorktre
 	}
 	defer releaseLock()
 
-	var pushArgs []string
-	remote := ""
-	remoteBranch := ""
-	upstreamRef := ""
-	if upstream, uErr := runGit(primaryDir, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"); uErr == nil && strings.TrimSpace(upstream) != "" {
-		upstream = strings.TrimSpace(upstream)
-		pushArgs = []string{"push"}
-		upstreamRef = upstream
-		if slash := strings.IndexByte(upstream, '/'); slash > 0 {
-			remote = upstream[:slash]
-			if slash+1 < len(upstream) {
-				remoteBranch = upstream[slash+1:]
-			}
-		}
-	} else {
-		if _, rErr := runGit(primaryDir, "remote", "get-url", "origin"); rErr != nil {
-			return PushWorktreeResult{}, fmt.Errorf("branch %s has no upstream tracking branch and no origin remote is configured", branch)
-		}
-		remote = "origin"
+	target := resolvePrimaryRemoteTarget(primaryDir, branch)
+	if target.Remote == "" {
+		return PushWorktreeResult{}, fmt.Errorf("branch %s has no upstream tracking branch and no origin remote is configured", branch)
+	}
+	remote := target.Remote
+	remoteBranch := target.RemoteBranch
+	if remoteBranch == "" {
 		remoteBranch = branch
-		upstreamRef = "refs/remotes/origin/" + branch
-		pushArgs = []string{"push", "-u", "origin", branch}
+	}
+	upstreamRef := target.LocalRef
+	if upstreamRef == "" {
+		upstreamRef = remoteTrackingRef(remote, remoteBranch)
+	}
+
+	var pushArgs []string
+	switch {
+	case target.HasUpstreamRef:
+		pushArgs = []string{"push"}
+	case remoteBranch == branch:
+		pushArgs = []string{"push", "-u", remote, branch}
+	default:
+		pushArgs = []string{"push", "-u", remote, "HEAD:refs/heads/" + remoteBranch}
 	}
 
 	env := append(BuildAugmentedEnv(os.Environ(), ""), "GIT_TERMINAL_PROMPT=0")
@@ -403,7 +482,8 @@ func PushPrimaryWorktree(ctx context.Context, workspacePath string) (PushWorktre
 		if hasTrackedDirtyChanges(primaryDir) {
 			return PushWorktreeResult{}, fmt.Errorf("git push rejected (remote %s is ahead) and primary worktree %s has uncommitted tracked changes; commit or stash them before pushing", upstreamRef, primaryDir)
 		}
-		fetchProc := ExecProcessGroup(ctx, "git", []string{"fetch", "--no-tags", "--quiet", remote, remoteBranch}, primaryDir, env, defaultGitFetchTimeout)
+		refspec := fetchRemoteBranchRefspec(remote, remoteBranch)
+		fetchProc := ExecProcessGroup(ctx, "git", []string{"fetch", "--no-tags", "--quiet", remote, refspec}, primaryDir, env, defaultGitFetchTimeout)
 		if fetchProc.StartFailed || fetchProc.TimedOut || fetchProc.Aborted || fetchProc.ExitCode != 0 {
 			fetchDetail := strings.TrimSpace(strings.TrimSpace(fetchProc.Stdout) + "\n" + strings.TrimSpace(fetchProc.Stderr))
 			if fetchDetail == "" && fetchProc.Err != nil {
@@ -435,6 +515,15 @@ func PushPrimaryWorktree(ctx context.Context, workspacePath string) (PushWorktre
 		rebasedOntoUpstream = true
 	} else if pushErr != nil {
 		return PushWorktreeResult{}, pushErr
+	}
+
+	if pushedHead, hErr := runGit(primaryDir, "rev-parse", "--verify", "HEAD"); hErr == nil && strings.TrimSpace(pushedHead) != "" && remote != "" && remoteBranch != "" {
+		pushedHead = strings.TrimSpace(pushedHead)
+		trackingRef := remoteTrackingRef(remote, remoteBranch)
+		if currentTracked, _ := runGit(primaryDir, "rev-parse", "--verify", "--quiet", trackingRef+"^{commit}"); strings.TrimSpace(currentTracked) != pushedHead {
+			_, _ = runGit(primaryDir, "update-ref", trackingRef, pushedHead)
+		}
+		RecordVerifiedRemoteHead(primaryDir, remote, remoteBranch, pushedHead)
 	}
 
 	upToDate := strings.Contains(strings.ToLower(combined), "everything up-to-date")

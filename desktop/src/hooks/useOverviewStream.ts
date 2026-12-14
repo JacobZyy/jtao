@@ -8,7 +8,7 @@ export interface OverviewStreamState {
   snapshot: OverviewSnapshot | null
   connection: ConnectionState
   bootstrapError: string | null
-  refresh: () => Promise<void>
+  refresh: (options?: { syncRemote?: boolean }) => Promise<void>
 }
 
 export function useOverviewStream(): OverviewStreamState {
@@ -16,8 +16,8 @@ export function useOverviewStream(): OverviewStreamState {
   const [connection, setConnection] = useState<ConnectionState>('connecting')
   const [bootstrapError, setBootstrapError] = useState<string | null>(null)
 
-  const refresh = useCallback(async () => {
-    const next = await fetchOverview()
+  const refresh = useCallback(async (options?: { syncRemote?: boolean }) => {
+    const next = await fetchOverview(options)
     setBootstrapError(null)
     startTransition(() => {
       setSnapshot(next)

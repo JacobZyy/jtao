@@ -153,7 +153,7 @@ func (s *Server) Handler() http.Handler {
 	return withLoopbackCORS(mux)
 }
 
-func (s *Server) snapshot(ctx context.Context) (OverviewSnapshot, error) {
+func (s *Server) snapshotWithOptions(ctx context.Context, opts OverviewOptions) (OverviewSnapshot, error) {
 	resolve := s.ResolveWorkspaces
 	if resolve == nil {
 		resolve = workflow.ListRegisteredWorkspaces
@@ -165,7 +165,16 @@ func (s *Server) snapshot(ctx context.Context) (OverviewSnapshot, error) {
 	all := make([]string, 0, len(registered)+len(s.ExtraWorkspaces))
 	all = append(all, registered...)
 	all = append(all, s.ExtraWorkspaces...)
-	return CollectOverview(ctx, s.Workflow, all), nil
+	return CollectOverviewWithOptions(ctx, s.Workflow, all, opts), nil
+}
+
+func parseTruthyQueryParam(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
@@ -173,7 +182,17 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	snap, err := s.snapshot(r.Context())
+	syncRemote := parseTruthyQueryParam(r.URL.Query().Get("syncRemote")) || parseTruthyQueryParam(r.URL.Query().Get("refresh"))
+	opts := OverviewOptions{
+		RemoteSync: runner.RemoteSyncOptions{
+			WaitBudget: defaultOverviewRemoteWait,
+			Force:      syncRemote,
+		},
+	}
+	if syncRemote {
+		opts.RemoteSync.WaitBudget = forcedOverviewRemoteWait
+	}
+	snap, err := s.snapshotWithOptions(r.Context(), opts)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -592,8 +611,11 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 
 	lastDigest := ""
+	sseOpts := OverviewOptions{
+		RemoteSync: runner.RemoteSyncOptions{WaitBudget: 0},
+	}
 	emit := func(force bool) bool {
-		snap, err := s.snapshot(r.Context())
+		snap, err := s.snapshotWithOptions(r.Context(), sseOpts)
 		if err != nil {
 			return false
 		}

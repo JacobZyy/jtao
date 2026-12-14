@@ -103,8 +103,9 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   return payload as T
 }
 
-export function fetchOverview(): Promise<OverviewSnapshot> {
-  return requestJson<OverviewSnapshot>('/api/overview')
+export function fetchOverview(options?: { syncRemote?: boolean }): Promise<OverviewSnapshot> {
+  const path = options?.syncRemote ? '/api/overview?syncRemote=1' : '/api/overview'
+  return requestJson<OverviewSnapshot>(path)
 }
 
 export function fetchWorkItemLog(
