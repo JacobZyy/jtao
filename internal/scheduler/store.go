@@ -36,21 +36,22 @@ type BackoffState struct {
 
 // RunRecord mirrors a row in workflow.db's runs table.
 type RunRecord struct {
-	ID               string                 `json:"id"`
-	WorkItemID       string                 `json:"workItemId"`
-	Mode             string                 `json:"mode"` // solo | team
-	Provider         string                 `json:"provider"`
-	Status           string                 `json:"status"`
-	CurrentIteration int                    `json:"currentIteration"`
-	MaxIterations    int                    `json:"maxIterations"`
-	Worktree         *runner.WorktreeHandle `json:"worktree,omitempty"`
-	Pacing           PacingState            `json:"pacing"`
-	Backoff          BackoffState           `json:"backoff"`
-	StopRequested    bool                   `json:"stopRequested"`
-	StopReason       string                 `json:"stopReason,omitempty"`
-	SummaryText      string                 `json:"summaryText,omitempty"`
-	CreatedAt        string                 `json:"createdAt"`
-	UpdatedAt        string                 `json:"updatedAt"`
+	ID               string                            `json:"id"`
+	WorkItemID       string                            `json:"workItemId"`
+	Mode             string                            `json:"mode"` // solo | team
+	Provider         string                            `json:"provider"`
+	Status           string                            `json:"status"`
+	CurrentIteration int                               `json:"currentIteration"`
+	MaxIterations    int                               `json:"maxIterations"`
+	TeamWorktrees    map[string]*runner.WorktreeHandle `json:"teamWorktrees,omitempty"`
+	Worktree         *runner.WorktreeHandle            `json:"worktree,omitempty"`
+	Pacing           PacingState                       `json:"pacing"`
+	Backoff          BackoffState                      `json:"backoff"`
+	StopRequested    bool                              `json:"stopRequested"`
+	StopReason       string                            `json:"stopReason,omitempty"`
+	SummaryText      string                            `json:"summaryText,omitempty"`
+	CreatedAt        string                            `json:"createdAt"`
+	UpdatedAt        string                            `json:"updatedAt"`
 }
 
 // TurnRecord mirrors a row in workflow.db's run_turns table.
@@ -120,7 +121,7 @@ func updateRun(ctx context.Context, db *sql.DB, r RunRecord) error {
 	_, err := db.ExecContext(ctx, `
 		UPDATE runs SET
 			status = ?, current_iteration = ?, max_iterations = ?,
-			worktree_json = ?, pacing_json = ?, backoff_json = ?, stop_requested = ?,
+			worktree_json = CASE WHEN mode='team' THEN worktree_json ELSE ? END, pacing_json = ?, backoff_json = ?, stop_requested = ?,
 			stop_reason = ?, summary_text = ?, updated_at = ?
 		WHERE id = ?
 	`, r.Status, r.CurrentIteration, r.MaxIterations,
@@ -148,7 +149,9 @@ func loadRun(ctx context.Context, db *sql.DB, runID string) (*RunRecord, error) 
 		return nil, err
 	}
 	r.StopRequested = stopInt != 0
-	if wtJSON != "" && wtJSON != "null" {
+	if r.Mode == "team" {
+		_ = json.Unmarshal([]byte(wtJSON), &r.TeamWorktrees)
+	} else if wtJSON != "" && wtJSON != "null" {
 		var wt runner.WorktreeHandle
 		if err := json.Unmarshal([]byte(wtJSON), &wt); err == nil {
 			r.Worktree = &wt
@@ -448,7 +451,7 @@ func RequestStop(ctx context.Context, wf *workflow.SQLiteService, workspaceRoot,
 	run.StopRequested = true
 	run.StopReason = reason
 	run.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
-	if err := updateRun(ctx, db, *run); err != nil {
+	if _, err := db.ExecContext(ctx, `UPDATE runs SET stop_requested=1,stop_reason=?,updated_at=? WHERE id=?`, reason, run.UpdatedAt, run.ID); err != nil {
 		return nil, err
 	}
 
@@ -456,7 +459,7 @@ func RequestStop(ctx context.Context, wf *workflow.SQLiteService, workspaceRoot,
 	if immediate || run.Mode == "team" {
 		lease, _ := loadLeaseByRunID(ctx, db, run.ID)
 		host, _ := os.Hostname()
-		if lease != nil && lease.Alive && lease.Hostname == host && lease.OwnerPID > 0 {
+		if lease != nil && lease.Alive && lease.Hostname == host && lease.OwnerPID > 0 && lease.OwnerPID != os.Getpid() {
 			// Signal the detached worker process group cleanly; jtao traps SIGTERM via signal.NotifyContext.
 			if err := syscall.Kill(-lease.OwnerPID, syscall.SIGTERM); err == nil {
 				signaledPID = lease.OwnerPID
@@ -498,6 +501,9 @@ func CancelWorkItem(ctx context.Context, wf *workflow.SQLiteService, workspaceRo
 
 	updated, err := wf.SetWorkItemStatus(ctx, ws, detail.ID, workflow.WorkCancelled, true)
 	if err != nil {
+		return nil, err
+	}
+	if err := CleanupWorkItemWorktrees(ctx, wf, ws, detail.ID, "cancelled"); err != nil {
 		return nil, err
 	}
 	return &CancelWorkItemResult{

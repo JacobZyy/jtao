@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -217,7 +218,7 @@ func (s *SoloService) Run(ctx context.Context, in SoloRunInput) (SoloRunResult, 
 	if err != nil {
 		return SoloRunResult{}, err
 	}
-	defer lease.Release()
+	defer releaseWorkerLease(lease, in.WorkspaceRoot, strings.TrimSpace(in.WorkItemID))
 
 	detail, err := s.Workflow.GetWorkItem(ctx, in.WorkspaceRoot, in.WorkItemID)
 	if err != nil {
@@ -317,7 +318,7 @@ func (s *SoloService) ResumeWithOptions(ctx context.Context, in SoloResumeInput)
 	if err != nil {
 		return SoloRunResult{Run: *run}, err
 	}
-	defer lease.Release()
+	defer releaseWorkerLease(lease, workspaceRoot, run.WorkItemID)
 
 	detail, err := s.Workflow.GetWorkItem(ctx, workspaceRoot, run.WorkItemID)
 	if err != nil {
@@ -330,7 +331,7 @@ func (s *SoloService) ResumeWithOptions(ctx context.Context, in SoloResumeInput)
 		return SoloRunResult{}, fmt.Errorf("work item %s is cancelled and cannot be resumed", run.WorkItemID)
 	}
 	if run.Status == "done" && detail.Status == workflow.WorkDone && run.Worktree != nil &&
-		run.Worktree.Integrated && run.Worktree.Path == "" && run.Worktree.WorkspacePath == "" {
+		(run.Worktree.Integrated || detail.DeliveryState == workflow.DeliveryReadyForRelease) && run.Worktree.Path == "" && run.Worktree.WorkspacePath == "" {
 		return SoloRunResult{Run: *run, WorkItem: detail.WorkItem, FinalNote: run.SummaryText}, nil
 	}
 	policy, err := selectSoloPolicy(detail.WorkItem, SoloRunInput{
@@ -561,6 +562,26 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 
 	if opts.PrepareWorktree && (run.Worktree == nil || !run.Worktree.Enabled ||
 		run.Worktree.CleanupReason == "setup-failed" || run.Worktree.CleanupReason == "prepare-failed") {
+		if old := run.Worktree; old != nil && old.Enabled && old.Path != "" {
+			if old.OwnerRunID != run.ID {
+				return SoloRunResult{Run: run}, fmt.Errorf("unexpected worktree owner for %s", run.ID)
+			}
+			// No agent ran in this checkout. Only release it if it still has no output.
+			final, err := s.Worktree.FinalizeWithOptions(workspaceRoot, *old, runner.WorktreeCleanupOptions{Status: "done", AllowNoOutput: true})
+			if err != nil || final.Path != "" {
+				run.Status = "failed"
+				run.SummaryText = fmt.Sprintf("cannot clean failed preparation at %s (%s)", old.Path, final.CleanupReason)
+				if err != nil {
+					run.SummaryText += ": " + err.Error()
+				}
+				_ = updateRun(context.WithoutCancel(ctx), db, run)
+				return SoloRunResult{Run: run}, errors.New(run.SummaryText)
+			}
+			run.Worktree = nil
+			if err := updateRun(context.WithoutCancel(ctx), db, run); err != nil {
+				return SoloRunResult{Run: run}, err
+			}
+		}
 		wt, wtErr := s.Worktree.PrepareWithOptions(ctx, runner.WorktreePrepareOptions{
 			WorkspaceRoot: workspaceRoot,
 			RunID:         run.ID,
@@ -580,7 +601,7 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 		}
 		run.Worktree = &wt
 		run.UpdatedAt = s.now().UTC().Format(time.RFC3339Nano)
-		if err := updateRun(ctx, db, run); err != nil {
+		if err := updateRun(context.WithoutCancel(ctx), db, run); err != nil {
 			return SoloRunResult{Run: run}, err
 		}
 	}
@@ -1225,19 +1246,21 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 			return SoloRunResult{Run: run, Turns: turnsExecuted}, fmt.Errorf("persist merge pending status: %w", err)
 		}
 	}
+	var releaseRef string
 	if run.Status == "done" && branchRelease {
 		branch, err := s.finishSoloBranchRelease(persistCtx, workspaceRoot, run, item.Title)
 		if err != nil {
 			run.Status = "blocked"
 			finalNote = fmt.Sprintf("prepare release branch: %v", err)
 		} else {
+			releaseRef = branch
 			finalNote = "branch ready for release: " + branch
 		}
 	}
 	if isolated {
-		finalWT, cleanupErr := s.finalizeSoloWorktree(ctx, db, workspaceRoot, run, activeProcess)
+		finalWT, cleanupErr := s.finalizeSoloWorktree(ctx, db, workspaceRoot, run, activeProcess, releaseRef)
 		run.Worktree = &finalWT
-		if run.Status == "done" && finalWT.Preserved && finalWT.Integrated {
+		if run.Status == "done" && finalWT.Preserved && (finalWT.Integrated || releaseRef != "") {
 			finalNote += fmt.Sprintf(". Worktree preserved at %s (%s)", finalWT.Path, finalWT.CleanupReason)
 		}
 		if cleanupErr != nil {

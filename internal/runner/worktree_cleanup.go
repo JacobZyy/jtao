@@ -17,30 +17,64 @@ func (h WorktreeHandle) preserve(reason string) WorktreeHandle {
 	return h
 }
 
-func (h WorktreeHandle) removed() WorktreeHandle {
+func (h WorktreeHandle) removed(reason string) WorktreeHandle {
 	h.Path, h.WorkspacePath, h.Preserved = "", "", false
-	h.CleanupReason = "no-output"
-	if h.Integrated {
-		h.CleanupReason = "integrated"
-	}
+	h.CleanupReason = reason
 	return h
 }
 
+// WorktreeCleanupOptions describes the terminal work item that owns a checkout.
+// The caller must establish that the run and its workers have stopped before
+// requesting Discard. A run status alone never authorizes forced removal.
+type WorktreeCleanupOptions struct {
+	Status        string
+	DeliveryState string
+	DeliveryRef   string
+	Discard       bool
+	AllowNoOutput bool
+}
+
 // Finalize only considers the checkout handed to it by the caller. The legacy
-// preserveOnChange flag can no longer bypass checks. Solo requires a completed
-// integration gate. Team can also release a clean checkout with no output.
-func (WorktreeManager) Finalize(workspaceRoot string, h WorktreeHandle, finalStatus string, _ bool, requireIntegration bool) (WorktreeHandle, error) {
+// preserveOnChange flag cannot bypass checks. Team can also release a clean
+// checkout with no output.
+func (m WorktreeManager) Finalize(workspaceRoot string, h WorktreeHandle, finalStatus string, _ bool, requireIntegration bool) (WorktreeHandle, error) {
+	return m.FinalizeWithOptions(workspaceRoot, h, WorktreeCleanupOptions{
+		Status: finalStatus, AllowNoOutput: !requireIntegration,
+	})
+}
+
+// FinalizeWithOptions removes a delivered checkout or explicitly discards a
+// cancelled or archived work item. All modes share the same ownership checks.
+func (WorktreeManager) FinalizeWithOptions(workspaceRoot string, h WorktreeHandle, opts WorktreeCleanupOptions) (WorktreeHandle, error) {
 	if !h.Enabled || h.Path == "" {
 		return h, nil
 	}
-	if status := strings.ToLower(strings.TrimSpace(finalStatus)); status != "done" {
+	status := strings.ToLower(strings.TrimSpace(opts.Status))
+	var removalReason string
+	switch {
+	case opts.Discard:
+		if status != "cancelled" && status != "archived" {
+			return h.preserve("status-" + status), nil
+		}
+		removalReason = status
+	case status != "done":
 		return h.preserve("status-" + status), nil
-	}
-	if h.IntegrationError != "" || (!h.Integrated && (requireIntegration || h.IntegrationNodeID != "" || h.IntegratedCommit != "")) {
+	case h.IntegrationError != "":
+		return h.preserve("not-integrated"), nil
+	case opts.DeliveryState == "ready_for_release" && strings.TrimSpace(opts.DeliveryRef) != "":
+		removalReason = "branch-released"
+	case opts.DeliveryState != "" || opts.DeliveryRef != "":
+		return h.preserve("not-integrated"), nil
+	case h.Integrated:
+		removalReason = "integrated"
+	case opts.AllowNoOutput && h.IntegrationNodeID == "" && h.IntegratedCommit == "":
+		removalReason = "no-output"
+	default:
 		return h.preserve("not-integrated"), nil
 	}
 	if !filepath.IsAbs(h.Path) || filepath.Clean(h.Path) != h.Path || filepath.Dir(h.Path) != h.WorkspacePath ||
-		!strings.HasPrefix(filepath.Base(h.WorkspacePath), "jtao-wt-"+sanitizeDirToken(h.OwnerRunID)+"-") || h.InitialHead == "" {
+		strings.TrimSpace(h.OwnerRunID) == "" || h.InitialHead == "" ||
+		!strings.HasPrefix(filepath.Base(h.WorkspacePath), "jtao-wt-"+sanitizeDirToken(h.OwnerRunID)+"-") {
 		return h.preserve("unowned-worktree"), nil
 	}
 
@@ -59,56 +93,88 @@ func (WorktreeManager) Finalize(workspaceRoot string, h WorktreeHandle, finalSta
 
 	if _, err := os.Lstat(h.WorkspacePath); os.IsNotExist(err) {
 		// A previous call may have finished before the cleared handle was persisted.
-		return h.removed(), nil
-	}
-	gitDir, reason, err := h.checkRegistration(common, workspaceRoot)
-	if reason != "" {
-		return h.preserve(reason), err
+		return h.removed(removalReason), nil
 	}
 	primary, err := ResolvePrimaryWorktree(workspaceRoot)
 	if err != nil {
 		return h.preserve("primary-check-failed"), err
 	}
-	branch, target, err := readPrimaryWorktreeHead(primary)
-	if err != nil {
-		return h.preserve("primary-check-failed"), err
-	}
-	if h.IntegratedBranch != "" && h.IntegratedBranch != branch {
-		return h.preserve("primary-branch-changed"), nil
-	}
-	head, err := runGit(h.Path, "rev-parse", "--verify", "HEAD")
-	if err != nil {
-		return h.preserve("head-check-failed"), err
-	}
-	if !h.Integrated && head != h.InitialHead {
-		return h.preserve("not-integrated"), nil
-	}
-	if !worktreeHistoryIntegrated(primary, head, target) {
-		return h.preserve("unique-commits"), nil
-	}
-	if h.IntegratedCommit != "" && h.IntegratedCommit != head && !IsCommitOnHead(primary, h.IntegratedCommit) {
-		return h.preserve("not-integrated"), nil
-	}
-	if reason, err := checkWorktreeFiles(h.Path); reason != "" {
+	gitDir, reason, err := h.checkRegistration(common, workspaceRoot, primary, opts.Discard)
+	if reason != "" {
 		return h.preserve(reason), err
 	}
-	if reason, err := checkWorktreeActivity(gitDir, head); reason != "" {
+	args := []string{"worktree", "remove"}
+	removeParent := os.Remove
+	if opts.Discard {
+		if reason, err := checkWorktreeActivity(gitDir, ""); reason != "" {
+			return h.preserve(reason), err
+		}
+		args = append(args, "--force")
+		removeParent = os.RemoveAll
+	} else if reason, err := h.checkDelivery(primary, gitDir, opts.DeliveryRef); reason != "" {
 		return h.preserve(reason), err
 	}
 
-	// Git makes the final decision, including any late lock or untracked
-	// files. Never fall back to deleting the checkout behind Git's back.
-	if _, err := runGit(primary, "worktree", "remove", "--", h.Path); err != nil {
+	// Never delete the workspace behind Git's back if it refuses removal.
+	if _, err := runGit(primary, append(args, "--", h.Path)...); err != nil {
 		return h.preserve("remove-failed"), err
 	}
-	if err := os.Remove(h.WorkspacePath); err != nil && !os.IsNotExist(err) {
+	if err := removeParent(h.WorkspacePath); err != nil && !os.IsNotExist(err) {
 		h.Path = ""
 		return h.preserve("parent-remove-failed"), err
 	}
-	return h.removed(), nil
+	if opts.Discard {
+		_, _ = runGit(primary, "worktree", "prune")
+	}
+	return h.removed(removalReason), nil
 }
 
-func (h WorktreeHandle) checkRegistration(common, workspaceRoot string) (string, string, error) {
+func (h WorktreeHandle) checkDelivery(primary, gitDir, deliveryRef string) (string, error) {
+	head, err := runGit(h.Path, "rev-parse", "--verify", "HEAD")
+	if err != nil {
+		return "head-check-failed", err
+	}
+	if deliveryRef == "" {
+		if reason, err := h.checkIntegration(primary, head); reason != "" {
+			return reason, err
+		}
+	}
+	if reason, err := checkWorktreeFiles(h.Path); reason != "" {
+		return reason, err
+	}
+	if deliveryRef != "" {
+		// A symbolic HEAD stays unchanged when the branch tip moves.
+		ref := "refs/heads/" + deliveryRef
+		tip, err := runGit(primary, "show-ref", "--verify", "--hash", ref)
+		if err != nil || tip != head {
+			return "delivery-ref-mismatch", err
+		}
+		return checkWorktreeActivity(gitDir, "ref: "+ref)
+	}
+	return checkWorktreeActivity(gitDir, head)
+}
+
+func (h WorktreeHandle) checkIntegration(primary, head string) (string, error) {
+	branch, target, err := readPrimaryWorktreeHead(primary)
+	if err != nil {
+		return "primary-check-failed", err
+	}
+	if h.IntegratedBranch != "" && h.IntegratedBranch != branch {
+		return "primary-branch-changed", nil
+	}
+	if !h.Integrated && head != h.InitialHead {
+		return "not-integrated", nil
+	}
+	if !worktreeHistoryIntegrated(primary, head, target) {
+		return "unique-commits", nil
+	}
+	if h.IntegratedCommit != "" && h.IntegratedCommit != head && !IsCommitOnHead(primary, h.IntegratedCommit) {
+		return "not-integrated", nil
+	}
+	return "", nil
+}
+
+func (h WorktreeHandle) checkRegistration(common, workspaceRoot, primary string, discard bool) (string, string, error) {
 	for _, path := range []string{h.WorkspacePath, h.Path} {
 		info, err := os.Lstat(path)
 		if err != nil || !info.IsDir() {
@@ -129,15 +195,30 @@ func (h WorktreeHandle) checkRegistration(common, workspaceRoot string) (string,
 	if err != nil || !marker.IsDir() {
 		return "", "unowned-worktree", nil
 	}
-	entries, err := os.ReadDir(h.WorkspacePath)
-	if err != nil || len(entries) != 1 || entries[0].Name() != filepath.Base(h.Path) {
-		return "", "local-workspace-files", err
+	if !discard {
+		entries, err := os.ReadDir(h.WorkspacePath)
+		if err != nil || len(entries) != 1 || entries[0].Name() != filepath.Base(h.Path) {
+			return "", "local-workspace-files", err
+		}
 	}
 	parent, err := filepath.EvalSymlinks(h.WorkspacePath)
 	if err != nil {
 		return "", "invalid-worktree", err
 	}
-	for _, dir := range []string{workspaceRoot, "."} {
+	// Git locates a worktree for removal by its registration's back-pointer.
+	// Require it to point back at the exact checkout whose marker we verified.
+	raw, err := os.ReadFile(filepath.Join(gitDir, "gitdir"))
+	if err != nil {
+		return "", "registration-check-failed", err
+	}
+	link := strings.TrimSpace(string(raw))
+	if !filepath.IsAbs(link) {
+		link = filepath.Join(gitDir, link)
+	}
+	if registered, err := filepath.EvalSymlinks(link); err != nil || registered != filepath.Join(parent, filepath.Base(h.Path), ".git") {
+		return "", "unowned-worktree", nil
+	}
+	for _, dir := range []string{workspaceRoot, primary, common, "."} {
 		current, err := filepath.Abs(dir)
 		if err == nil {
 			current, err = filepath.EvalSymlinks(current)
@@ -161,8 +242,11 @@ func checkWorktreeActivity(gitDir, expectedHead string) (string, error) {
 			return "git-operation-in-progress", err
 		}
 	}
-	// Require the same detached SHA we checked, even if a branch was
-	// checked out at that exact commit while we were checking history.
+	// Only explicit discard is independent of the checkout's HEAD. For a
+	// delivery, even a switch to another branch at the same SHA is unsafe.
+	if expectedHead == "" {
+		return "", nil
+	}
 	head, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
 	if err != nil || strings.TrimSpace(string(head)) != expectedHead {
 		return "active-worktree", err
@@ -171,8 +255,8 @@ func checkWorktreeActivity(gitDir, expectedHead string) (string, error) {
 }
 
 func checkWorktreeFiles(dir string) (string, error) {
-	// Git will remove ignored files too. Only discard generated dependencies
-	// and ignored JTAO runtime state. Check tracked paths even under .jtao/.
+	// Git removes ignored files too. Only allow known caches and runtime
+	// markers, and check tracked paths even under .jtao/ or a cache directory.
 	raw, err := runGitRaw(dir, "--no-optional-locks", "status", "--porcelain=v1", "-z",
 		"--no-renames", "--untracked-files=normal", "--ignored=matching", "--ignore-submodules=none")
 	if err != nil {
@@ -186,7 +270,7 @@ func checkWorktreeFiles(dir string) (string, error) {
 		if !ignored {
 			return "changes-detected", nil
 		}
-		if strings.HasSuffix("/"+path, "/node_modules/") {
+		if isIgnoredCache(path) {
 			continue
 		}
 		// Git collapses an ignored .jtao/ into one entry. It can contain
@@ -215,12 +299,37 @@ func checkWorktreeFiles(dir string) (string, error) {
 		if entry != "" && !strings.HasPrefix(entry, "H ") {
 			return "hidden-index-changes", nil
 		}
+		// Clean tracked databases and their SQLite sidecars do not appear in status.
+		if path, ok := strings.CutPrefix(entry, "H .jtao/workflow/"); ok &&
+			(strings.HasSuffix(path, ".db") || strings.Contains(path, ".db-")) {
+			return "workflow-database", nil
+		}
 	}
 	return "", nil
 }
 
 func isRuntimeMarker(path string) bool {
 	return path == ".jtao/runtime.txt" || path == ".jtao/verified"
+}
+
+func isIgnoredCache(path string) bool {
+	// --ignored=matching can report either a whole directory or individual
+	// entries (e.g. dist/*). Match directory components, never name prefixes.
+	for {
+		name, rest, dir := strings.Cut(path, "/")
+		if !dir {
+			return name == ".eslintcache" || name == ".stylelintcache" || strings.HasSuffix(name, ".tsbuildinfo")
+		}
+		switch name {
+		case ".jtao":
+			return false
+		case "node_modules", ".astro", ".generated", "__pycache__", ".nlab",
+			"dist", "build", "target", "coverage", ".cache", ".next", ".nuxt",
+			".turbo", ".vite", ".pytest_cache", ".mypy_cache", ".ruff_cache":
+			return true
+		}
+		path = rest
+	}
 }
 
 // A rebase can rewrite every SHA. Never infer containment of a whole range

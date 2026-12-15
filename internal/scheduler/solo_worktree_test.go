@@ -742,12 +742,14 @@ func TestSoloBranchReleaseCommitsWithoutIntegrating(t *testing.T) {
 	}
 
 	svc := &SoloService{Workflow: wf}
+	var source string
 	res, err := svc.Run(ctx, SoloRunInput{
 		WorkspaceRoot: repo, WorkItemID: item.ID, DeliveryMode: workflow.DeliveryBranchRelease,
 		RunnerOverride: stubAgentRunner{fn: func(_ context.Context, in runner.RunTurnInput) (runner.RunTurnResult, error) {
 			if in.ExecutionCwd == repo || !strings.Contains(in.UserPrompt, "release branch") {
 				t.Fatalf("expected branch-release worktree execution, got %+v", in)
 			}
+			source = in.ExecutionCwd
 			writeSoloFile(t, in.ExecutionCwd, "deliver.txt", "release output")
 			return soloSuccess("built release branch contents")
 		}},
@@ -756,7 +758,7 @@ func TestSoloBranchReleaseCommitsWithoutIntegrating(t *testing.T) {
 		t.Fatalf("branch release did not complete: %+v, %v", res, err)
 	}
 	wt := res.Run.Worktree
-	if wt == nil || !wt.Preserved || wt.Integrated || wt.IntegrationNodeID != "" || wt.CleanupReason != "not-integrated" {
+	if wt == nil || wt.Preserved || wt.Path != "" || wt.WorkspacePath != "" || wt.Integrated || wt.IntegrationNodeID != "" || wt.CleanupReason != "branch-released" {
 		t.Fatalf("unexpected release worktree: %+v", wt)
 	}
 	detail, err := wf.GetWorkItem(ctx, repo, item.ID)
@@ -764,8 +766,11 @@ func TestSoloBranchReleaseCommitsWithoutIntegrating(t *testing.T) {
 		detail.DeliveryState != workflow.DeliveryReadyForRelease || detail.DeliveryRef == "" {
 		t.Fatalf("unexpected persisted branch delivery: %+v, %v", detail, err)
 	}
-	if branch := soloGit(t, wt.Path, "branch", "--show-current"); branch != detail.DeliveryRef {
-		t.Fatalf("release ref %q does not match checked-out branch %q", detail.DeliveryRef, branch)
+	if _, err := os.Stat(filepath.Dir(source)); !os.IsNotExist(err) {
+		t.Fatalf("release worktree still exists: %s (%v)", source, err)
+	}
+	if tip := soloGit(t, repo, "rev-parse", "refs/heads/"+detail.DeliveryRef); tip == initialHead {
+		t.Fatal("release branch lacks a new commit")
 	}
 	if output := soloGit(t, repo, "show", detail.DeliveryRef+":deliver.txt"); output != "release output" {
 		t.Fatalf("release branch does not contain the verified change: %q", output)

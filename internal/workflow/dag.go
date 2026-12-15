@@ -552,15 +552,17 @@ func (s *SQLiteService) SetWorkItemStatus(ctx context.Context, workspaceRoot, wo
 }
 
 func setWorkItemStatusTx(ctx context.Context, tx *sql.Tx, id string, status WorkItemStatus, clearActive bool, now string) error {
+	// A late worker result must not reopen an item after cancellation.
 	res, err := tx.ExecContext(ctx, `UPDATE work_items SET status = ?,
-		is_active = CASE WHEN ? THEN 0 ELSE is_active END, updated_at = ? WHERE id = ?`, status, clearActive, now, id)
+		is_active = CASE WHEN ? THEN 0 ELSE is_active END, updated_at = ? WHERE id = ?
+		AND (status != 'cancelled' OR ? = 'cancelled')`, status, clearActive, now, id, status)
 	if err != nil {
 		return err
 	}
 	if n, err := res.RowsAffected(); err != nil {
 		return err
 	} else if n == 0 {
-		return fmt.Errorf("work item not found: %s", id)
+		return fmt.Errorf("work item not found or cancelled: %s", id)
 	}
 	if status == WorkDone {
 		return publishCommandRepairsTx(ctx, tx, id, now)
@@ -660,6 +662,9 @@ func (s *SQLiteService) ClaimNode(ctx context.Context, workspaceRoot, workItemID
 		return nil, fmt.Errorf("work item not found: %s", workItemID)
 	}
 
+	if detail.Status == WorkCancelled {
+		return nil, fmt.Errorf("work item %s is cancelled", workItemID)
+	}
 	ready := readyNodesFromDetail(*detail)
 	if len(ready) == 0 {
 		return nil, nil
@@ -709,7 +714,7 @@ func (s *SQLiteService) ClaimNode(ctx context.Context, workspaceRoot, workItemID
 		return nil, err
 	}
 	if detail.Status == WorkActive {
-		_, _ = tx.ExecContext(ctx, `UPDATE work_items SET status = ?, updated_at = ? WHERE id = ?`, string(WorkExecuting), now, workItemID)
+		_, _ = tx.ExecContext(ctx, `UPDATE work_items SET status = ?, updated_at = ? WHERE id = ? AND status='active'`, string(WorkExecuting), now, workItemID)
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err

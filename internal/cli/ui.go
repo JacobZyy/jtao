@@ -17,6 +17,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/JacobZyy/jtao/internal/scheduler"
 	"github.com/JacobZyy/jtao/internal/ui"
 	"github.com/JacobZyy/jtao/internal/workflow"
 )
@@ -73,7 +74,19 @@ func newUICmd(app *App) *cobra.Command {
 			}
 
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
-			defer stop()
+			sweepDone := make(chan struct{})
+			defer func() { stop(); <-sweepDone }()
+			go func() {
+				defer close(sweepDone)
+				for _, root := range registered {
+					if ctx.Err() != nil {
+						return
+					}
+					if _, err := scheduler.SweepTerminalWorktrees(ctx, app.Workflow, root, false); err != nil && ctx.Err() == nil {
+						fmt.Fprintf(cmd.ErrOrStderr(), "worktree cleanup %s: %v\n", root, err)
+					}
+				}
+			}()
 
 			errCh := make(chan error, 1)
 			go func() {

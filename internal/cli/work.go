@@ -22,6 +22,22 @@ func newWorkCmd(app *App) *cobra.Command {
 		Short: "Manage unified WorkItem task DAGs, tokens, and real verification receipts",
 	}
 
+	var dryRun bool
+	prune := &cobra.Command{
+		Use: "prune-worktrees", Short: "Clean leftover worktrees for terminal work items in this workspace", Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			result, err := scheduler.SweepTerminalWorktrees(cmd.Context(), app.Workflow, app.Workspace, dryRun)
+			if err != nil {
+				return err
+			}
+			return app.printResult(cmd, result, func() string {
+				return strings.TrimSpace(fmt.Sprintf("dry-run=%t candidates=%d removed=%d\n%s", dryRun, len(result.Candidates), result.Removed, strings.Join(result.Candidates, "\n")))
+			})
+		},
+	}
+	prune.Flags().BoolVar(&dryRun, "dry-run", false, "List candidate paths without removing worktrees or pruning Git registrations")
+	workCmd.AddCommand(prune)
+
 	// jtao work create
 	var id, title, objective, blueprint, graphFile, originClient, originSessionID string
 	var isolationMode, deliveryMode string

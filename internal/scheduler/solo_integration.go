@@ -243,11 +243,11 @@ func (s *SoloService) finishHostIntegration(
 
 // Both host-only and agent-assisted integration finish here, while this run
 // still holds the work-item lease and after the last verification has exited.
-func (s *SoloService) finalizeSoloWorktree(ctx context.Context, db *sql.DB, workspaceRoot string, run RunRecord, activeProcess bool) (runner.WorktreeHandle, error) {
+func (s *SoloService) finalizeSoloWorktree(ctx context.Context, db *sql.DB, workspaceRoot string, run RunRecord, activeProcess bool, releaseRef string) (runner.WorktreeHandle, error) {
 	wt := *run.Worktree
-	if run.Status == "done" && wt.Integrated {
+	if run.Status == "done" && (wt.Integrated || releaseRef != "") {
 		wt.Preserved = true
-		if run.Mode != "solo" || wt.OwnerRunID != run.ID || wt.IntegrationNodeID == "" {
+		if run.Mode != "solo" || wt.OwnerRunID != run.ID || (wt.IntegrationNodeID == "" && releaseRef == "") {
 			wt.CleanupReason = "unowned-worktree"
 			return wt, nil
 		}
@@ -275,6 +275,9 @@ func (s *SoloService) finalizeSoloWorktree(ctx context.Context, db *sql.DB, work
 			wt.CleanupReason = "completion-check-failed"
 			return wt, err
 		}
+	}
+	if releaseRef != "" {
+		return s.Worktree.FinalizeWithOptions(workspaceRoot, wt, runner.WorktreeCleanupOptions{Status: run.Status, DeliveryState: string(workflow.DeliveryReadyForRelease), DeliveryRef: releaseRef})
 	}
 	return s.Worktree.Finalize(workspaceRoot, wt, run.Status, true, true)
 }

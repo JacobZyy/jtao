@@ -1,0 +1,210 @@
+package scheduler
+
+import (
+	"context"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/JacobZyy/jtao/internal/runner"
+	"github.com/JacobZyy/jtao/internal/workflow"
+)
+
+func cleanupFixture(t *testing.T) (string, *workflow.SQLiteService, string) {
+	t.Helper()
+	repo := initSoloGitRepo(t)
+	wf := workflow.NewService()
+	t.Cleanup(func() { _ = wf.Close() })
+	item, err := wf.CreateWorkItem(t.Context(), workflow.CreateWorkItemInput{WorkspaceRoot: repo, Title: "cleanup", Nodes: []workflow.TaskNode{{ID: "build", CanEditFiles: true}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return repo, wf, item.ID
+}
+
+func recordCheckout(t *testing.T, root string, wf *workflow.SQLiteService, id, status string) RunRecord {
+	t.Helper()
+	run := RunRecord{ID: newRunID("run:solo"), Mode: "solo", WorkItemID: id, Status: status, MaxIterations: 5}
+	h, err := (runner.WorktreeManager{}).Prepare(root, run.ID, "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run.Worktree = &h
+	db, err := wf.DB(t.Context(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := insertRun(t.Context(), db, run); err != nil {
+		t.Fatal(err)
+	}
+	return run
+}
+
+func TestTerminalWorktreeCleanup(t *testing.T) {
+	for _, action := range []string{"cancelled", "archived"} {
+		t.Run(action, func(t *testing.T) {
+			root, wf, id := cleanupFixture(t)
+			ctx := t.Context()
+			runs := []RunRecord{recordCheckout(t, root, wf, id, "blocked"), recordCheckout(t, root, wf, id, "failed")}
+			for _, r := range runs {
+				writeSoloFile(t, r.Worktree.Path, "dirty", "changes")
+			}
+			if action == "archived" {
+				if _, err := wf.SetWorkItemStatus(ctx, root, id, workflow.WorkDone, true); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := ArchiveWorkItem(ctx, wf, root, id, true); err != nil {
+					t.Fatal(err)
+				}
+			} else if _, err := CancelWorkItem(ctx, wf, root, id, "", ""); err != nil {
+				t.Fatal(err)
+			}
+			db, _ := wf.DB(ctx, root)
+			for _, r := range runs {
+				stored, err := loadRun(ctx, db, r.ID)
+				if err != nil || stored.Worktree.Path != "" || stored.Worktree.CleanupReason != action {
+					t.Fatalf("persisted run %+v, %v", stored, err)
+				}
+				if _, err := os.Stat(r.Worktree.WorkspacePath); !os.IsNotExist(err) {
+					t.Fatalf("checkout retained: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestSweepTerminalWorktrees(t *testing.T) {
+	root, wf, id := cleanupFixture(t)
+	ctx := t.Context()
+	r := recordCheckout(t, root, wf, id, "done")
+	db, _ := wf.DB(ctx, root)
+	sweep := func(dry bool, candidates, removed int) {
+		t.Helper()
+		result, err := SweepTerminalWorktrees(ctx, wf, root, dry)
+		if err != nil || len(result.Candidates) != candidates || result.Removed != removed {
+			t.Fatalf("sweep %+v, %v", result, err)
+		}
+	}
+	for _, state := range []workflow.WorkItemStatus{workflow.WorkBlocked, workflow.WorkMergePending, workflow.WorkDone} {
+		if _, err := wf.SetWorkItemStatus(ctx, root, id, state, true); err != nil {
+			t.Fatal(err)
+		}
+		sweep(false, 0, 0)
+	}
+	r.Worktree.Integrated = true
+	if err := updateRun(ctx, db, r); err != nil {
+		t.Fatal(err)
+	}
+	for _, status := range []string{"blocked", "failed", "merge_pending", "stopped"} {
+		r.Status = status
+		if err := updateRun(ctx, db, r); err != nil {
+			t.Fatal(err)
+		}
+		sweep(false, 0, 0)
+	}
+	r.Status = "done"
+	if err := updateRun(ctx, db, r); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := AcquireLease(ctx, db, "workitem:"+id, r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sweep(false, 0, 0)
+	lease.Release()
+	sweep(true, 1, 0)
+	if _, err := os.Stat(r.Worktree.Path); err != nil {
+		t.Fatal(err)
+	}
+	sweep(false, 1, 1)
+	sweep(false, 0, 0)
+}
+
+func TestLiveWorkerCancelCleanup(t *testing.T) {
+	for _, mode := range []string{"solo", "team"} {
+		t.Run(mode, func(t *testing.T) {
+			root, wf, id := cleanupFixture(t)
+			ctx := t.Context()
+			var path string
+			agent := stubAgentRunner{fn: func(_ context.Context, in runner.RunTurnInput) (runner.RunTurnResult, error) {
+				path = in.ExecutionCwd
+				if path == root || path == "" {
+					t.Errorf("no isolated checkout")
+					return soloSuccess("no checkout")
+				}
+				writeSoloFile(t, path, "dirty", "partial")
+				// Keep the lease held beyond the operator's wait window.
+				if _, err := CancelWorkItem(ctx, wf, root, id, "", ""); err != nil {
+					t.Error(err)
+				}
+				if _, err := os.Stat(path); err != nil {
+					t.Errorf("premature cleanup: %v", err)
+				}
+				return soloSuccess("late response")
+			}}
+			if mode == "solo" {
+				_, err := (&SoloService{Workflow: wf}).Run(ctx, SoloRunInput{WorkspaceRoot: root, WorkItemID: id, UseWorktree: true, RunnerOverride: agent})
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				_, err := (&TeamService{Workflow: wf}).Run(ctx, TeamRunInput{WorkspaceRoot: root, WorkItemID: id, UseWorktree: true, RunnerOverride: agent})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			item, err := wf.GetWorkItem(ctx, root, id)
+			if err != nil || item.Status != workflow.WorkCancelled || path == "" {
+				t.Fatalf("item %+v, %v", item, err)
+			}
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatalf("worker left %s: %v", path, err)
+			}
+		})
+	}
+}
+
+func TestRetryFailedPreparationCleanup(t *testing.T) {
+	for _, reason := range []string{"setup-failed", "prepare-failed"} {
+		t.Run(reason, func(t *testing.T) {
+			root, wf, id := cleanupFixture(t)
+			ctx := t.Context()
+			r := recordCheckout(t, root, wf, id, "failed")
+			r.Worktree.CleanupReason = reason
+			db, _ := wf.DB(ctx, root)
+			if err := updateRun(ctx, db, r); err != nil {
+				t.Fatal(err)
+			}
+			called := false
+			_, err := (&SoloService{Workflow: wf}).Resume(ctx, root, r.ID, 5, time.Minute, PacingConfig{}, stubAgentRunner{fn: func(_ context.Context, in runner.RunTurnInput) (runner.RunTurnResult, error) {
+				called = true
+				if _, err := os.Stat(r.Worktree.Path); !os.IsNotExist(err) {
+					t.Fatal("old checkout retained")
+				}
+				return soloSuccess("retry")
+			}})
+			if err != nil || !called {
+				t.Fatalf("resume: %v, called=%t", err, called)
+			}
+		})
+	}
+}
+
+func TestTeamWorktreeTerminalExit(t *testing.T) {
+	root, wf, id := cleanupFixture(t)
+	ctx := t.Context()
+	res, err := (&TeamService{Workflow: wf}).Run(ctx, TeamRunInput{WorkspaceRoot: root, WorkItemID: id, UseWorktree: true, RunnerOverride: stubAgentRunner{fn: func(_ context.Context, in runner.RunTurnInput) (runner.RunTurnResult, error) {
+		current, err := LatestRun(ctx, wf, root, "", id)
+		if err != nil || current == nil || current.TeamWorktrees["build"] == nil || current.TeamWorktrees["build"].Path != in.ExecutionCwd {
+			t.Errorf("missing active checkout: %+v %v", current, err)
+		}
+		return runner.RunTurnResult{ParsedJSON: map[string]any{"status": "pass", "summary": "verified"}}, nil
+	}}})
+	if err != nil || !res.OK {
+		t.Fatalf("team: %+v %v", res, err)
+	}
+	stored, err := LatestRun(ctx, wf, root, res.Run.ID, id)
+	if err != nil || stored.TeamWorktrees["build"] == nil || stored.TeamWorktrees["build"].Path != "" || stored.TeamWorktrees["build"].CleanupReason != "no-output" {
+		t.Fatalf("team checkout: %+v %v", stored, err)
+	}
+}

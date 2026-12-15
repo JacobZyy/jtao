@@ -285,6 +285,9 @@ func (s *TeamService) runWithSeeds(ctx context.Context, in TeamRunInput, seeds m
 	if detail == nil {
 		return TeamRunResult{}, fmt.Errorf("work item not found: %s", in.WorkItemID)
 	}
+	if detail.Status == workflow.WorkCancelled {
+		return TeamRunResult{}, fmt.Errorf("work item %s is cancelled", detail.ID)
+	}
 	if err := AssertEditableParallelOwnership(*detail); err != nil {
 		return TeamRunResult{}, err
 	}
@@ -335,7 +338,7 @@ func (s *TeamService) runWithSeeds(ctx context.Context, in TeamRunInput, seeds m
 		_ = updateRun(ctx, db, run)
 		return TeamRunResult{Run: run, WorkItem: detail.WorkItem}, err
 	}
-	defer lease.Release()
+	defer releaseWorkerLease(lease, in.WorkspaceRoot, detail.ID)
 
 	slot, proceed, waitNote := waitForExecutionSlot(ctx, db, &run, in.WorkspaceRoot, in.IgnoreConcurrency, nil, nil)
 	if !proceed {
@@ -529,6 +532,26 @@ func (s *TeamService) runWithSeeds(ctx context.Context, in TeamRunInput, seeds m
 		run.Status = "blocked"
 		run.SummaryText = fmt.Sprintf("team DAG blocked on node(s): %s", strings.Join(details, "; "))
 	}
+	// All workers have returned. Serialize removals (they share Git's integration
+	// lock) and keep every checkout when the DAG is resumable.
+	for i := range nodeRuns {
+		node := &nodeRuns[i]
+		if node.Seeded || node.Worktree == nil {
+			continue
+		}
+		wt := *node.Worktree
+		if wt.CleanupReason != "setup-failed" && wt.CleanupReason != "prepare-failed" {
+			wt, _ = s.Worktree.Finalize(in.WorkspaceRoot, wt, run.Status, true, false)
+		}
+		node.Worktree = &wt
+		if run.TeamWorktrees == nil {
+			run.TeamWorktrees = make(map[string]*runner.WorktreeHandle)
+		}
+		run.TeamWorktrees[node.NodeID] = &wt
+		if err := saveTeamWorktree(persistCtx, db, run.ID, node.NodeID, &wt); err != nil {
+			return TeamRunResult{Run: run}, err
+		}
+	}
 	run.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	_ = updateRun(persistCtx, db, run)
 
@@ -710,10 +733,6 @@ func (s *TeamService) executeTeamNode(
 			finalStatus = "blocked"
 			outcome = OutcomeBlocked
 		}
-		if wtHandle != nil {
-			finalWT, _ := s.Worktree.Finalize(in.WorkspaceRoot, *wtHandle, finalStatus, true, false)
-			base.Worktree = &finalWT
-		}
 		return finishAndSubmit(finalStatus, submitStatus, reason, handoff, filesTouched, receiptIDs, outcome, failureClass)
 	}
 
@@ -761,10 +780,21 @@ func (s *TeamService) executeTeamNode(
 			base.SnapshotRef = capturePreMutationSnapshot(in.WorkspaceRoot)
 		}
 		if useWorktreeForEditable {
-			if wt, err := s.Worktree.Prepare(in.WorkspaceRoot, runID+"-"+node.ID, in.BaseRef); err == nil {
+			wt, err := s.Worktree.Prepare(in.WorkspaceRoot, runID+"-"+node.ID, in.BaseRef)
+			if wt.Path != "" {
+				persistCtx := context.WithoutCancel(ctx)
+				base.Worktree = &wt
+				if saveErr := saveTeamWorktree(persistCtx, db, runID, node.ID, &wt); saveErr != nil {
+					err = saveErr
+				}
+			}
+			if err != nil && wt.Path != "" {
+				reason := fmt.Sprintf("prepare team worktree: %v", err)
+				return finishAndSubmit("blocked", "blocked", reason, &workflow.NodeHandoff{Status: "blocked", Summary: reason}, nil, nil, OutcomeBlocked, "runtime-error")
+			}
+			if err == nil {
 				wtHandle = &wt
 				execCwd = wt.Path
-				base.Worktree = wtHandle
 			}
 		}
 	}
@@ -792,10 +822,6 @@ func (s *TeamService) executeTeamNode(
 
 	if runErr != nil || (turnRes.TimedOut && turnRes.TreeAlive) || turnRes.Aborted {
 		reason := fmt.Sprintf("agent execution error: err=%v timedOut=%v treeAlive=%v aborted=%v", runErr, turnRes.TimedOut, turnRes.TreeAlive, turnRes.Aborted)
-		if wtHandle != nil {
-			finalWT, _ := s.Worktree.Finalize(in.WorkspaceRoot, *wtHandle, "blocked", true, false)
-			base.Worktree = &finalWT
-		}
 		handoff := &workflow.NodeHandoff{Status: "blocked", Summary: reason, Blockers: []string{reason}}
 		return finishAndSubmit("blocked", "blocked", reason, handoff, realTouched, nil, OutcomeBlocked, "runtime-error")
 	}
@@ -821,10 +847,6 @@ func (s *TeamService) executeTeamNode(
 			msg := fmt.Sprintf("node %s violated ownedPathPrefixes %v by editing: %s", node.ID, node.OwnedPathPrefixes, strings.Join(violated, ", "))
 			handoff.Status = "blocked"
 			handoff.Blockers = append(handoff.Blockers, msg)
-			if wtHandle != nil {
-				finalWT, _ := s.Worktree.Finalize(in.WorkspaceRoot, *wtHandle, "blocked", true, false)
-				base.Worktree = &finalWT
-			}
 			return finishAndSubmit("blocked", "blocked", msg, handoff, filesTouched, nil, OutcomeBlocked, "ownership-gate")
 		}
 	}

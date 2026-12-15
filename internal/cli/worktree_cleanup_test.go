@@ -1,0 +1,101 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"os/exec"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/JacobZyy/jtao/internal/runner"
+	"github.com/JacobZyy/jtao/internal/scheduler"
+	"github.com/JacobZyy/jtao/internal/workflow"
+)
+
+// Simulate a crash between removing a checkout and persisting its cleared path.
+func TestWorktreePruneCommandAndUIStartup(t *testing.T) {
+	t.Setenv("JTAO_STATE_DIR", "")
+	t.Setenv("JTAO_REGISTRY_PATH", filepath.Join(t.TempDir(), "registry.json"))
+	wf := workflow.NewService()
+	defer wf.Close()
+	ctx := t.Context()
+	fixture := func() string {
+		root := t.TempDir()
+		if err := exec.Command("git", "init", root).Run(); err != nil {
+			t.Fatal(err)
+		}
+		item, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{WorkspaceRoot: root, Title: "orphan"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := wf.SetWorkItemStatus(ctx, root, item.ID, workflow.WorkCancelled, true); err != nil {
+			t.Fatal(err)
+		}
+		parent := filepath.Join(root, "jtao-wt-orphan-gone")
+		data, err := json.Marshal(runner.WorktreeHandle{Enabled: true, OwnerRunID: "orphan", Path: filepath.Join(parent, "repo"), WorkspacePath: parent, InitialHead: "initial"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		db, err := wf.DB(ctx, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO runs(id,work_item_id,mode,worktree_json,created_at,updated_at) VALUES('orphan',?,'solo',?,'','')`, item.ID, string(data)); err != nil {
+			t.Fatal(err)
+		}
+		if err := workflow.RegisterWorkspace(root); err != nil {
+			t.Fatal(err)
+		}
+		return root
+	}
+	root := fixture()
+	for _, dry := range []bool{true, false} {
+		cmd := NewRootCmd()
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		args := []string{"work", "prune-worktrees", "--workspace", root, "--json"}
+		if dry {
+			args = append(args, "--dry-run")
+		}
+		cmd.SetArgs(args)
+		if err := cmd.Execute(); err != nil {
+			t.Fatal(err)
+		}
+		var result scheduler.WorktreeSweepResult
+		if err := json.Unmarshal(out.Bytes(), &result); err != nil || result.DryRun != dry || len(result.Candidates) != 1 || (dry && result.Removed != 0) || (!dry && result.Removed != 1) {
+			t.Fatalf("prune: %s %v", out.String(), err)
+		}
+	}
+	roots := []string{fixture(), fixture()}
+	ui, cancel := context.WithCancel(ctx)
+	cmd := NewRootCmd()
+	cmd.SetOut(io.Discard)
+	cmd.SetArgs([]string{"ui", "--no-open", "--addr", "127.0.0.1:0", "--workspace", root})
+	done := make(chan error, 1)
+	go func() { done <- cmd.ExecuteContext(ui) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	for _, ws := range roots {
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			r, err := scheduler.LatestRun(ctx, wf, ws, "orphan", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r != nil && r.Worktree != nil && r.Worktree.Path == "" {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("startup skipped %s", ws)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+}

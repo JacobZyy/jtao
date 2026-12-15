@@ -109,7 +109,7 @@ func (s *SQLiteService) EnsureIntegrationNode(ctx context.Context, workspaceRoot
 	if (addGate || reopen) && status == WorkDone {
 		status = WorkExecuting
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE work_items SET status = ?, updated_at = ? WHERE id = ?`, status, now, detail.ID); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE work_items SET status = ?, updated_at = ? WHERE id = ? AND status != 'cancelled'`, status, now, detail.ID); err != nil {
 		return "", err
 	}
 	if err := tx.Commit(); err != nil {

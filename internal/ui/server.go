@@ -448,7 +448,7 @@ func (s *Server) handleArchive(w http.ResponseWriter, r *http.Request) {
 	if s.ArchiveFunc != nil {
 		res, err = s.ArchiveFunc(r.Context(), req)
 	} else {
-		res, err = s.Workflow.SetWorkItemArchived(r.Context(), req.WorkspacePath, req.WorkItemID, req.Archived)
+		res, err = scheduler.ArchiveWorkItem(r.Context(), s.Workflow, req.WorkspacePath, req.WorkItemID, req.Archived)
 	}
 	if err != nil {
 		writeJSONError(w, http.StatusConflict, err.Error())
