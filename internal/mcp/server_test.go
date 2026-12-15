@@ -63,13 +63,39 @@ func TestMCPServerToolDiscoveryAndRoundTrip(t *testing.T) {
 	if len(toolsRes.Tools) != 18 {
 		t.Fatalf("expected 18 MCP tools, got %d", len(toolsRes.Tools))
 	}
+	properties := make(map[string]map[string]any)
 	for _, tool := range toolsRes.Tools {
+		input, _ := tool.InputSchema.(map[string]any)
+		properties[tool.Name], _ = input["properties"].(map[string]any)
 		if tool.Name == "workflow_work_create" {
 			schema, err := json.Marshal(tool.InputSchema)
 			if err != nil || !strings.Contains(string(schema), "command + args + env") || !strings.Contains(string(schema), "/bin/zsh -c") {
 				t.Fatalf("missing verify_spec guidance in schema %s, %v", schema, err)
 			}
 		}
+	}
+	checkDescription := func(tool, field string, phrases ...string) {
+		t.Helper()
+		property, _ := properties[tool][field].(map[string]any)
+		description, _ := property["description"].(string)
+		for _, phrase := range phrases {
+			if !strings.Contains(description, phrase) {
+				t.Errorf("%s.%s description %q is missing %q", tool, field, description, phrase)
+				return
+			}
+		}
+	}
+	for _, tool := range []string{"workflow_work_create", "scheduler_solo_start"} {
+		checkDescription(tool, "delivery_mode",
+			"merge_and_push integrates into the primary worktree's currently checked-out branch",
+			"tracks remote status", "manual UI Push button", "NEVER automatically runs git push",
+			"local_only integrates into the primary checkout", "no remote fetch or push",
+			"branch_release commits to a dedicated release branch", "without modifying the primary checkout",
+			"report_only is read-only")
+	}
+	for _, tool := range []string{"scheduler_solo_start", "scheduler_team_start"} {
+		checkDescription(tool, "base_ref", "sets only the starting commit", "default: HEAD",
+			"merge_and_push and local_only still integrate into primary HEAD")
 	}
 
 	// 2. Call memory_write then memory_recall and verify eventId is returned (fixes AIOS MCP gap).
