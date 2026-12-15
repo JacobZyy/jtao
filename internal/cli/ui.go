@@ -99,9 +99,19 @@ func newUICmd(app *App) *cobra.Command {
 
 			select {
 			case <-ctx.Done():
-				shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
-				_ = httpServer.Shutdown(shutdownCtx)
+				httpCtx, cancelHTTP := context.WithTimeout(shutdownCtx, 3*time.Second)
+				defer cancelHTTP()
+				httpDone := make(chan struct{})
+				go func() {
+					defer close(httpDone)
+					_ = httpServer.Shutdown(httpCtx)
+				}()
+				if err := uiServer.Deploy.Jobs.Shutdown(shutdownCtx); err != nil {
+					fmt.Fprintf(cmd.ErrOrStderr(), "deploy shutdown: %v\n", err)
+				}
+				<-httpDone
 				return <-errCh
 			case serveErr := <-errCh:
 				return serveErr

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -51,8 +52,12 @@ type JobManager struct {
 	RestartSelf   RestartFunc
 	RestartBridge RestartFunc
 
-	mu   sync.Mutex
-	jobs map[string]*jobRun
+	mu        sync.Mutex
+	jobs      map[string]*jobRun
+	lifecycle context.Context
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
+	drained   chan struct{}
 }
 
 func NewJobManager() *JobManager { return &JobManager{} }
@@ -60,22 +65,66 @@ func NewJobManager() *JobManager { return &JobManager{} }
 type jobRun struct {
 	mu   sync.Mutex
 	job  DeployJob
-	tail []byte
+	path string
 }
 
-func (r *jobRun) Write(p []byte) (int, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	n := len(p)
-	if n >= logTailBytes {
-		r.tail = append(r.tail[:0], p[n-logTailBytes:]...)
-	} else {
-		r.tail = append(r.tail, p...)
-		if len(r.tail) > logTailBytes {
-			r.tail = r.tail[len(r.tail)-logTailBytes:]
+// Shutdown closes admission before waiting so no Add can race with Wait.
+func (m *JobManager) Shutdown(ctx context.Context) error {
+	m.mu.Lock()
+	if m.drained == nil {
+		m.drained = make(chan struct{})
+		if m.cancel != nil {
+			m.cancel()
+		}
+		go func() {
+			m.wg.Wait()
+			close(m.drained)
+		}()
+	}
+	done := m.drained
+	m.mu.Unlock()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func openJobLog(dir, id, jobID string) (*os.File, error) {
+	dir = filepath.Join(dir, "deploy-logs")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	// Best-effort retention. The target lock protects this target's logs.
+	entries, _ := os.ReadDir(dir)
+	cutoff := time.Now().Add(-7 * 24 * time.Hour)
+	for _, entry := range entries {
+		name := entry.Name()
+		split := strings.LastIndexByte(name, '-')
+		if split < 0 || name[:split] != id || !strings.HasSuffix(name, ".log") {
+			continue
+		}
+		if info, err := entry.Info(); err == nil && info.Mode().IsRegular() && info.ModTime().Before(cutoff) {
+			_ = os.Remove(filepath.Join(dir, entry.Name()))
 		}
 	}
-	return n, nil
+	return os.OpenFile(filepath.Join(dir, id+"-"+jobID+".log"), os.O_CREATE|os.O_EXCL|os.O_WRONLY|os.O_APPEND, 0600)
+}
+
+func logTail(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return ""
+	}
+	buf := make([]byte, min(info.Size(), logTailBytes))
+	n, _ := f.ReadAt(buf, info.Size()-int64(len(buf)))
+	return string(buf[:n])
 }
 
 // ActiveJob returns a snapshot, retaining the terminal outcome until the next
@@ -93,7 +142,9 @@ func (m *JobManager) ActiveJob(targetID string) *DeployJob {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	job := r.job
-	job.LogTail = string(r.tail)
+	if job.Status == JobRunning {
+		job.LogTail = logTail(r.path)
+	}
 	return &job
 }
 
@@ -118,7 +169,7 @@ func shellAction(command string) RestartFunc {
 	return func(ctx context.Context, t DeployTargetConfig, log io.Writer) error {
 		cmd := exec.CommandContext(ctx, "sh", "-c", command)
 		cmd.Dir = t.WorkspacePath
-		return runCommand(cmd, log, log)
+		return runCommand(cmd, log, log, 8*time.Second)
 	}
 }
 
@@ -188,7 +239,25 @@ func (m *JobManager) run(ctx context.Context, id, action string, async bool) (De
 		return DeployJob{}, fmt.Errorf("%w: %s", ErrJobRunning, id)
 	}
 	job := DeployJob{JobID: rand.Text(), Action: action, Status: JobRunning, StartedAt: time.Now().UTC()}
-	r := &jobRun{job: job}
+	m.mu.Lock()
+	if m.drained != nil {
+		m.mu.Unlock()
+		lock.Close()
+		return DeployJob{}, context.Canceled
+	}
+	if m.lifecycle == nil {
+		m.lifecycle, m.cancel = context.WithCancel(context.Background())
+	}
+	m.wg.Add(1)
+	m.mu.Unlock()
+
+	log, err := openJobLog(dir, id, job.JobID)
+	if err != nil {
+		lock.Close()
+		m.wg.Done()
+		return DeployJob{}, fmt.Errorf("open deploy log: %w", err)
+	}
+	r := &jobRun{job: job, path: log.Name()}
 	m.mu.Lock()
 	if m.jobs == nil {
 		m.jobs = make(map[string]*jobRun)
@@ -197,7 +266,23 @@ func (m *JobManager) run(ctx context.Context, id, action string, async bool) (De
 	m.mu.Unlock()
 
 	finish := func() (DeployJob, error) {
-		err := execute(ctx, t, action, run, r)
+		defer m.wg.Done()
+		jobCtx := m.lifecycle
+		if !async {
+			// Preserve CLI deadlines and values alongside manager cancellation.
+			var cancel context.CancelFunc
+			jobCtx, cancel = context.WithCancel(ctx)
+			defer cancel()
+			stop := context.AfterFunc(m.lifecycle, cancel)
+			defer stop()
+			if m.lifecycle.Err() != nil {
+				cancel()
+			}
+		}
+		// Pass the actual file through to os/exec so children inherit a
+		// regular descriptor even if the UI exits unexpectedly.
+		err := execute(jobCtx, t, action, run, log)
+		log.Close()
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		defer lock.Close()
@@ -206,9 +291,8 @@ func (m *JobManager) run(ctx context.Context, id, action string, async bool) (De
 		if err != nil {
 			r.job.Status, r.job.Error = JobFailed, err.Error()
 		}
-		result := r.job
-		result.LogTail = string(r.tail)
-		return result, err
+		r.job.LogTail = logTail(r.path)
+		return r.job, err
 	}
 	if !async {
 		return finish()

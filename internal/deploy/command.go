@@ -13,15 +13,30 @@ import (
 
 const probeTimeout = 5 * time.Second
 
-// A shell command can leave children holding the output pipe. Kill its whole
-// group on cancellation and bound the wait for inherited descriptors.
-func runCommand(cmd *exec.Cmd, stdout, stderr io.Writer) error {
+func runCommand(cmd *exec.Cmd, stdout, stderr io.Writer, grace time.Duration) error {
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
-		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		group := -cmd.Process.Pid
+		err := syscall.Kill(group, syscall.SIGTERM)
 		if errors.Is(err, syscall.ESRCH) {
 			return os.ErrProcessDone
+		}
+		if err != nil {
+			return err
+		}
+		// Wait reaps the leader concurrently. Its children may still be
+		// cleaning up, so check the group until it disappears.
+		deadline := time.Now().Add(grace)
+		for time.Now().Before(deadline) {
+			if errors.Is(syscall.Kill(group, 0), syscall.ESRCH) {
+				return nil
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		err = syscall.Kill(group, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return nil
 		}
 		return err
 	}
@@ -50,7 +65,7 @@ func probe(ctx context.Context, dir string, limit int, name string, args ...stri
 		cmd.Env = append(cmd.Environ(), "LC_ALL=C", "TZ=UTC0")
 	}
 	out := limitedOutput{limit: limit}
-	err := runCommand(cmd, &out, nil)
+	err := runCommand(cmd, &out, nil, time.Second)
 	if ctx.Err() != nil {
 		return "", ctx.Err()
 	}
