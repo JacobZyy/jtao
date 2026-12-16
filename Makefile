@@ -1,4 +1,5 @@
 BINARY := bin/jtao
+COMMIT := $(shell git rev-parse HEAD 2>/dev/null || echo unknown)
 
 .PHONY: build test test-race clean install ui-embed desktop-dev desktop-build desktop-install plugin-reinstall agy-plugin-install
 
@@ -19,7 +20,7 @@ desktop-install: desktop-build
 	/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f /Applications/jtao.app || true
 
 build:
-	CGO_ENABLED=0 go build -buildvcs=false -trimpath -ldflags="-s -w" -o $(BINARY) ./cmd/jtao
+	CGO_ENABLED=0 go build -buildvcs=false -trimpath -ldflags="-s -w -X github.com/JacobZyy/jtao/internal/cli.Commit=$(COMMIT)" -o $(BINARY) ./cmd/jtao
 
 test:
 	go test ./...

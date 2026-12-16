@@ -29,8 +29,10 @@ func NewRootCmd() *cobra.Command {
 		Workflow: workflow.NewService(),
 	}
 
+	version := buildVersion(Commit, readBuildSettings())
 	root := &cobra.Command{
 		Use:           "jtao",
+		Version:       version.Commit,
 		Short:         "Local engineering Harness for Coding Agents (Memory · Workflow · Solo/Team · MCP)",
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -59,6 +61,7 @@ func NewRootCmd() *cobra.Command {
 	root.PersistentFlags().BoolVar(&app.JSONOutput, "json", false, "Emit machine-readable JSON output")
 
 	root.AddCommand(
+		newVersionCmd(app, version),
 		newMemoCmd(app),
 		newRecallCmd(app),
 		newSessionCmd(app),

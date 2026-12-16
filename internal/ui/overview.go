@@ -241,13 +241,15 @@ type OverviewOptions struct {
 	Deploy     *deploy.Monitor
 }
 
+func defaultOverviewOptions() OverviewOptions {
+	return OverviewOptions{RemoteSync: runner.RemoteSyncOptions{WaitBudget: defaultOverviewRemoteWait}}
+}
+
 // CollectOverview aggregates read-only WorkItem progress across all given workspaces.
 // Workspaces without an existing .jtao/workflow/workflow.db are skipped without creating files.
 // Linked Git worktrees are attributed to their repository's primary (main) worktree project.
 func CollectOverview(ctx context.Context, wf *workflow.SQLiteService, workspacePaths []string) OverviewSnapshot {
-	return CollectOverviewWithOptions(ctx, wf, workspacePaths, OverviewOptions{
-		RemoteSync: runner.RemoteSyncOptions{WaitBudget: defaultOverviewRemoteWait},
-	})
+	return CollectOverviewWithOptions(ctx, wf, workspacePaths, defaultOverviewOptions())
 }
 
 type overviewBranchSyncKey struct {
@@ -284,6 +286,9 @@ func CollectOverviewWithOptions(ctx context.Context, wf *workflow.SQLiteService,
 	projectPaths := make([]string, 0, len(uniquePaths))
 
 	for _, ws := range uniquePaths {
+		if ctx.Err() != nil {
+			return OverviewSnapshot{}
+		}
 		if !workflow.HasWorkflowDB(ws) {
 			continue
 		}
@@ -345,6 +350,9 @@ func CollectOverviewWithOptions(ctx context.Context, wf *workflow.SQLiteService,
 	}
 
 	for _, entry := range active {
+		if ctx.Err() != nil {
+			return OverviewSnapshot{}
+		}
 		summary := summaryByProject[entry.projectPath]
 		if summary == nil {
 			summary = &WorkspaceSummary{
@@ -365,6 +373,9 @@ func CollectOverviewWithOptions(ctx context.Context, wf *workflow.SQLiteService,
 		}
 
 		for _, wi := range items {
+			if ctx.Err() != nil {
+				return OverviewSnapshot{}
+			}
 			progress, commitSync, ok := buildWorkItemProgress(
 				ctx,
 				wf,

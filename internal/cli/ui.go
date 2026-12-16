@@ -74,6 +74,8 @@ func newUICmd(app *App) *cobra.Command {
 			}
 
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+			// Shutdown alone waits for active SSE streams without canceling them.
+			httpServer.BaseContext = func(net.Listener) context.Context { return ctx }
 			sweepDone := make(chan struct{})
 			defer func() { stop(); <-sweepDone }()
 			go func() {

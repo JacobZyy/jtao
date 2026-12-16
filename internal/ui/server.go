@@ -107,6 +107,7 @@ type ConcurrencyConfigRequest = scheduler.ConcurrencyConfigUpdate
 
 // Server serves the embedded WorkItem progress overview UI, SSE stream, and local control APIs.
 type Server struct {
+	snapshots         snapshotCache
 	Workflow          *workflow.SQLiteService
 	Deploy            deploy.Monitor
 	BinaryPath        string
@@ -156,7 +157,12 @@ func (s *Server) Handler() http.Handler {
 		w.Header().Set("Cache-Control", "no-cache")
 		fileServer.ServeHTTP(w, r)
 	}))
-	return withLoopbackCORS(mux)
+	return withLoopbackCORS(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			defer s.snapshots.invalidate()
+		}
+		mux.ServeHTTP(w, r)
+	}))
 }
 
 func (s *Server) snapshotWithOptions(ctx context.Context, opts OverviewOptions) (OverviewSnapshot, error) {
@@ -166,6 +172,9 @@ func (s *Server) snapshotWithOptions(ctx context.Context, opts OverviewOptions) 
 	}
 	registered, err := resolve()
 	if err != nil {
+		return OverviewSnapshot{}, err
+	}
+	if err := ctx.Err(); err != nil {
 		return OverviewSnapshot{}, err
 	}
 	all := make([]string, 0, len(registered)+len(s.ExtraWorkspaces))
@@ -190,16 +199,12 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	syncRemote := parseTruthyQueryParam(r.URL.Query().Get("syncRemote")) || parseTruthyQueryParam(r.URL.Query().Get("refresh"))
-	opts := OverviewOptions{
-		RemoteSync: runner.RemoteSyncOptions{
-			WaitBudget: defaultOverviewRemoteWait,
-			Force:      syncRemote,
-		},
-	}
+	opts := defaultOverviewOptions()
 	if syncRemote {
+		opts.RemoteSync.Force = true
 		opts.RemoteSync.WaitBudget = forcedOverviewRemoteWait
 	}
-	snap, err := s.snapshotWithOptions(r.Context(), opts)
+	snap, err := s.snapshot(r.Context(), opts, 0)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -607,6 +612,11 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	if _, err := io.WriteString(w, ": connected\n\n"); err != nil {
+		return
+	}
+	flusher.Flush()
 
 	pollInterval := s.PollInterval
 	if pollInterval <= 0 {
@@ -618,34 +628,32 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 
 	lastDigest := ""
-	sseOpts := OverviewOptions{
-		RemoteSync: runner.RemoteSyncOptions{WaitBudget: 0},
-	}
-	emit := func(force bool) bool {
-		snap, err := s.snapshotWithOptions(r.Context(), sseOpts)
+	sseOpts := defaultOverviewOptions()
+	// Retry collection failures on the next poll, but stop on a broken stream.
+	emit := func(force bool) error {
+		snap, err := s.snapshot(r.Context(), sseOpts, min(pollInterval, defaultPollInterval))
 		if err != nil {
-			return false
+			return nil
 		}
 		digest, payload, err := marshalAndDigest(snap)
-		if err != nil {
-			return false
-		}
-		if !force && digest == lastDigest {
-			return false
+		if err != nil || (!force && digest == lastDigest) {
+			return nil
 		}
 		lastDigest = digest
 		_, writeErr := fmt.Fprintf(w, "event: overview\ndata: %s\n\n", payload)
 		if writeErr != nil {
-			return false
+			return writeErr
 		}
 		flusher.Flush()
-		return true
+		return nil
 	}
 
-	emit(true)
+	if err := emit(true); err != nil {
+		return
+	}
 
-	pollTicker := time.NewTicker(pollInterval)
-	defer pollTicker.Stop()
+	pollTimer := time.NewTimer(pollInterval)
+	defer pollTimer.Stop()
 	keepaliveTicker := time.NewTicker(keepaliveInterval)
 	defer keepaliveTicker.Stop()
 
@@ -653,8 +661,11 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
-		case <-pollTicker.C:
-			emit(false)
+		case <-pollTimer.C:
+			if err := emit(false); err != nil {
+				return
+			}
+			pollTimer.Reset(pollInterval)
 		case <-keepaliveTicker.C:
 			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
 				return
