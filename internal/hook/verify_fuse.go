@@ -102,7 +102,28 @@ func isFullTestInvocation(args []string) bool {
 	}
 	program, args := path.Base(args[0]), args[1:]
 	switch program {
-	case "pnpm", "npm", "yarn":
+	case "go", "cargo", "node", "pytest":
+		if slices.Contains(args, "--help") || slices.Contains(args, "-h") {
+			return false
+		}
+		switch program {
+		case "go", "cargo":
+			if len(args) == 0 || args[0] != "test" {
+				return false
+			}
+		case "node":
+			if !slices.Contains(args, "--test") {
+				return false
+			}
+		}
+		for _, arg := range args {
+			flag, _, _ := strings.Cut(arg, "=")
+			if flag == "-run" || flag == "-k" || flag == "--test-name-pattern" || strings.HasSuffix(arg, ".py") || strings.HasSuffix(arg, "_test.go") {
+				return false
+			}
+		}
+		return !hasTargetedTestArgs(args)
+	case "pnpm", "npm", "yarn", "vp":
 		if len(args) > 0 && (args[0] == "-s" || args[0] == "--silent") {
 			args = args[1:]
 		}
@@ -112,6 +133,9 @@ func isFullTestInvocation(args []string) bool {
 		}
 		if len(args) == 0 {
 			return false
+		}
+		if program == "vp" && runScript {
+			return !hasTargetedTestArgs(args)
 		}
 		if args[0] == "test" || (program == "pnpm" && args[0] == "test:coverage") {
 			return !hasTargetedTestArgs(args[1:])

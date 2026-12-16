@@ -3,6 +3,7 @@ package standards
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -34,16 +35,16 @@ func repository(ctx context.Context, dir string) (string, error) {
 	return strings.TrimSuffix(root, "\n"), err
 }
 
-func changedFiles(ctx context.Context, root string) (map[string]bool, error) {
+func changedFiles(ctx context.Context, root string, exclude []string) (map[string]bool, error) {
 	changed := map[string]bool{}
 	// Separate index and worktree diffs also work before the initial commit.
-	for _, args := range [][]string{{"diff", "--cached", "--no-renames", "--name-only", "-z"}, {"diff", "--no-renames", "--name-only", "-z"}} {
+	for _, args := range [][]string{{"diff", "--cached", "--diff-filter=d", "--no-renames", "--name-only", "-z"}, {"diff", "--diff-filter=d", "--no-renames", "--name-only", "-z"}} {
 		out, err := git(ctx, root, args...)
 		if err != nil {
 			return nil, err
 		}
 		for _, file := range strings.Split(out, "\x00") {
-			if file == "" {
+			if file == "" || excluded(file, exclude) {
 				continue
 			}
 			changed[file] = true
@@ -66,14 +67,48 @@ func source(file string) bool {
 	return false
 }
 
-func measure(ctx context.Context, root string, layers []string, changed bool) (snapshot, error) {
+// Match repository-relative patterns against the file or any ancestor.
+// A ** component consumes zero or more directory levels.
+func matchesExclude(pattern, file string) bool {
+	part, rest, more := strings.Cut(pattern, "/")
+	for {
+		name, tail, hasTail := strings.Cut(file, "/")
+		if part != "**" {
+			ok, _ := path.Match(part, name)
+			return ok && (!more || (hasTail && matchesExclude(rest, tail)))
+		}
+		if !more || matchesExclude(rest, file) {
+			return true
+		}
+		if !hasTail {
+			return false
+		}
+		file = tail
+	}
+}
+
+func excluded(file string, patterns []string) bool {
+	for part := range strings.SplitSeq(file, "/") {
+		if part == ".git" || part == "node_modules" {
+			return true
+		}
+	}
+	for _, pattern := range patterns {
+		if matchesExclude(strings.TrimSuffix(strings.TrimPrefix(pattern, "./"), "/"), file) {
+			return true
+		}
+	}
+	return false
+}
+
+func measure(ctx context.Context, root string, layers, exclude []string, changed bool) (snapshot, error) {
 	out, err := git(ctx, root, "ls-files", "-z")
 	if err != nil {
 		return nil, err
 	}
 	var scope map[string]bool
 	if changed {
-		scope, err = changedFiles(ctx, root)
+		scope, err = changedFiles(ctx, root, exclude)
 		if err != nil {
 			return nil, err
 		}
@@ -83,7 +118,17 @@ func measure(ctx context.Context, root string, layers []string, changed bool) (s
 	var files []string
 	targets := map[string]bool{}
 	for _, file := range strings.Split(out, "\x00") {
-		if file == "" {
+		if file == "" || excluded(file, exclude) {
+			continue
+		}
+		info, err := os.Lstat(filepath.Join(root, file))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !info.Mode().IsRegular() {
 			continue
 		}
 		for child := file; child != "." && !entries[child]; child = path.Dir(child) {
@@ -113,7 +158,10 @@ func measure(ctx context.Context, root string, layers []string, changed bool) (s
 		if !targets[file] {
 			continue
 		}
-		body, err := read(root, file)
+		body, err := os.ReadFile(filepath.Join(root, file))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -136,7 +184,10 @@ func measure(ctx context.Context, root string, layers []string, changed bool) (s
 			if targets[file] {
 				continue
 			}
-			body, err := read(root, file)
+			body, err := os.ReadFile(filepath.Join(root, file))
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -145,16 +196,4 @@ func measure(ctx context.Context, root string, layers []string, changed bool) (s
 	}
 	data[duplicates] = index.counts()
 	return data, nil
-}
-
-func read(root, file string) ([]byte, error) {
-	name := filepath.Join(root, file)
-	info, err := os.Lstat(name)
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%q is not a regular source file", file)
-	}
-	return os.ReadFile(name)
 }

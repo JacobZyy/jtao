@@ -59,14 +59,17 @@ func TestFreezeRatchet(t *testing.T) {
 	check(t, root, freeze, "FROZEN")
 	check(t, root, Options{}, "PASS")
 	set(406)
-	check(t, root, freeze, "FAIL")
+	check(t, root, freeze, "FROZEN")
 	check(t, root, Options{}, "FAIL")
 	set(402)
 	check(t, root, freeze, "FROZEN")
 	set(403)
 	check(t, root, Options{}, "FAIL")
 	set(400)
-	check(t, root, freeze, "FROZEN")
+	r = check(t, root, freeze, "FROZEN")
+	if len(r.Recovered) != 1 || r.Recovered[0] != "a.py" {
+		t.Fatal(r)
+	}
 	set(401)
 	check(t, root, Options{}, "FAIL")
 }
@@ -158,7 +161,7 @@ func TestInvalidPolicy(t *testing.T) {
 	}
 }
 
-func TestNoRepoAndUnreadable(t *testing.T) {
+func TestNoRepoAndDeleted(t *testing.T) {
 	check(t, t.TempDir(), Options{Strict: true}, "SKIP")
 	root := repo(t)
 	check(t, root, Options{}, "STOCK")
@@ -167,10 +170,8 @@ func TestNoRepoAndUnreadable(t *testing.T) {
 	if err := os.Remove(filepath.Join(root, "missing.rs")); err != nil {
 		t.Fatal(err)
 	}
-	check(t, root, Options{Freeze: true}, "measure-error")
-	if _, err := os.Stat(filepath.Join(root, ".jtao", "standards.json")); !os.IsNotExist(err) {
-		t.Fatal(err)
-	}
+	check(t, root, Options{Changed: true, Strict: true}, "PASS")
+	check(t, root, Options{Freeze: true}, "FROZEN")
 }
 
 func TestDirectoryAndLanguageBudgets(t *testing.T) {
@@ -187,5 +188,29 @@ func TestDirectoryAndLanguageBudgets(t *testing.T) {
 		if f.Rule != lines || f.Actual != 401 {
 			t.Fatal(f)
 		}
+	}
+}
+
+func TestSkippedEntriesAndExclude(t *testing.T) {
+	root := repo(t)
+	put(t, root, ".jtao/standards.json", `{"exclude":["deps/","**/*.generated.ts","packages/*/vendor"]}`)
+	for _, file := range []string{"deps/deep/a.ts", "src/a.generated.ts", "packages/x/vendor/b.ts", "src/node_modules/c.ts"} {
+		put(t, root, file, strings.Repeat("x\n", 401))
+	}
+	put(t, root, "deps-extra/a.ts", "ok")
+	if err := os.Symlink("deps/deep/a.ts", filepath.Join(root, "link.ts")); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, root, "add", ".")
+	if err := os.Symlink("absent", filepath.Join(root, "untracked.ts")); err != nil {
+		t.Fatal(err)
+	}
+	check(t, root, Options{Strict: true, Changed: true}, "PASS")
+	check(t, root, Options{Freeze: true}, "FROZEN")
+	check(t, root, Options{}, "PASS")
+	put(t, root, "deps-extra/a.ts", strings.Repeat("x\n", 401))
+	r := check(t, root, Options{}, "FAIL")
+	if len(r.Findings) != 1 || r.Findings[0].Path != "deps-extra/a.ts" {
+		t.Fatal(r)
 	}
 }

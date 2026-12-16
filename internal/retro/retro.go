@@ -67,7 +67,11 @@ func Analyze(ctx context.Context, ws string) (Report, error) {
 		{"Standards", "SELECT id AS ref FROM execution_receipts WHERE output_excerpt LIKE '%VIOLATION %' OR (args_json LIKE '%\"standards\",\"check\"%' AND exit_code=1)", "Fix violations before tightening frozen budgets."},
 		{"Command failures", "SELECT id AS ref FROM execution_receipts WHERE failure_kind='business' AND exit_code<>0", "Reproduce failing commands and add regression tests."},
 		{"Timeouts", "SELECT id AS ref FROM execution_receipts WHERE timed_out=1", "Shard slow verification commands."},
-		{"Review", "SELECT work_item_id||'/'||id AS ref FROM task_nodes WHERE json_valid(handoff_json) AND json_extract(handoff_json,'$.reviewVerdict.verdict')='changes-requested'", "Move repeated review findings into acceptance checks."},
+		{"Review", `SELECT work_item_id||'/'||id AS ref FROM task_nodes
+ WHERE json_valid(handoff_json) AND (
+  json_extract(handoff_json,'$.reviewVerdict.verdict')='changes-requested'
+  OR json_array_length(handoff_json,'$.rejectedTreeHashes')>0
+ )`, "Move repeated review findings into acceptance checks."},
 	} {
 		p := Proposal{Category: q.category, Evidence: "no workflow.db", Action: "—"}
 		if db != nil {

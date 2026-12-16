@@ -11,7 +11,7 @@
       "responsibility": "Own code changes inside the agreed file scope and produce verifiable receipts.",
       "ownership": "Production code, tests, and local verification for explicitly assigned owned files.",
       "canEditFiles": true,
-      "ownedPathPrefixes": ["cmd/", "internal/", "src/", "scripts/", "docs/"]
+      "ownedPathPrefixes": []
     },
     "verifier": {
       "responsibility": "Run repository-wide acceptance checks and record verification evidence.",
@@ -73,7 +73,7 @@
         { "id": "security-assessment", "role": "security-reviewer", "mode": "sequential" },
         { "id": "plan", "role": "planner", "mode": "sequential" },
         { "id": "implement", "role": "implementer", "mode": "sequential" },
-        { "id": "review", "role": "reviewer", "mode": "parallel", "group": "final-checks" }
+        { "id": "review", "kind": "review", "role": "reviewer", "mode": "parallel", "group": "final-checks" }
       ]
     }
   }

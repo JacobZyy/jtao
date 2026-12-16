@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -34,6 +35,7 @@ type counts map[string]int
 type snapshot map[string]counts
 type config struct {
 	Rules     map[string]policy `json:"rules,omitempty"`
+	Exclude   []string          `json:"exclude,omitempty"`
 	Layers    []string          `json:"layers,omitempty"`
 	Baselines snapshot          `json:"baselines"`
 }
@@ -73,6 +75,11 @@ func load(file string, optional bool) (config, error) {
 			if path == "" || n < 0 {
 				return c, fmt.Errorf("invalid baseline for %s %q", name, path)
 			}
+		}
+	}
+	for _, pattern := range c.Exclude {
+		if _, err := path.Match(pattern, ""); err != nil || !filepath.IsLocal(pattern) || strings.TrimSpace(pattern) == "" {
+			return c, fmt.Errorf("invalid exclude %q", pattern)
 		}
 	}
 	seen := map[string]bool{}
@@ -120,9 +127,10 @@ type Finding struct {
 	Status string `json:"status"`
 }
 type Report struct {
-	Status   string    `json:"status"`
-	Skipped  []string  `json:"skipped,omitempty"`
-	Findings []Finding `json:"findings"`
+	Status    string    `json:"status"`
+	Skipped   []string  `json:"skipped,omitempty"`
+	Recovered []string  `json:"recovered,omitempty"`
+	Findings  []Finding `json:"findings"`
 }
 
 func (r Report) Text() string {
@@ -138,6 +146,16 @@ func (r Report) Text() string {
 			break
 		}
 		fmt.Fprintf(&b, "\n%s %s %q actual=%d budget=%d limit=%d", f.Status, f.Rule, f.Path, f.Actual, f.Budget, f.Limit)
+	}
+	if len(r.Recovered) > 0 {
+		fmt.Fprintf(&b, "\nRECOVERED %d", len(r.Recovered))
+		for i, file := range r.Recovered {
+			if i == maxLines-1 {
+				fmt.Fprint(&b, " ... (--json for all)")
+				break
+			}
+			fmt.Fprintf(&b, " %q", file)
+		}
 	}
 	return b.String()
 }
@@ -163,12 +181,12 @@ func Check(ctx context.Context, workspace string, o Options) (Report, error) {
 	if err != nil {
 		return Report{}, err
 	}
-	data, err := measure(ctx, root, c.Layers, o.Changed)
+	data, err := measure(ctx, root, c.Layers, c.Exclude, o.Changed)
 	if err != nil {
 		return Report{Status: "measure-error"}, fmt.Errorf("measure-error: %w", err)
 	}
 	r, next := evaluate(c, data, o.Strict)
-	if r.Status == "FAIL" {
+	if r.Status == "FAIL" && !o.Freeze {
 		return r, fmt.Errorf("standards violation")
 	}
 	if o.Freeze {
@@ -199,12 +217,23 @@ func evaluate(c config, data snapshot, strict bool) (Report, snapshot) {
 		if p.Budget != nil {
 			budget = *p.Budget
 		}
+		for file := range c.Baselines[name] {
+			n, measured := data[name][file]
+			if name == duplicates {
+				// The duplicate index omits zero counts.
+				_, measured = data[lines][file]
+			}
+			if measured && n <= budget && p.Exempt[file] == "" {
+				r.Recovered = append(r.Recovered, file)
+			}
+		}
 		for _, path := range sortedKeys(data[name]) {
 			n := data[name][path]
+			prior, exists := c.Baselines[name][path]
 			if n <= budget || p.Exempt[path] != "" {
 				continue
 			}
-			limit := max(budget, c.Baselines[name][path])
+			limit := max(budget, prior)
 			status := "BASELINE"
 			if discovery {
 				status = "STOCK"
@@ -216,9 +245,14 @@ func evaluate(c config, data snapshot, strict bool) (Report, snapshot) {
 			if next[name] == nil {
 				next[name] = counts{}
 			}
+			if exists {
+				n = min(prior, n)
+			}
 			next[name][path] = n
 		}
 	}
+	slices.Sort(r.Recovered)
+	r.Recovered = slices.Compact(r.Recovered)
 	// Keep regressions visible even when the text report is truncated.
 	if r.Status == "FAIL" {
 		slices.SortStableFunc(r.Findings, func(a, b Finding) int {

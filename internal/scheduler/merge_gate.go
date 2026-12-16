@@ -40,18 +40,42 @@ type MergeGateResult struct {
 	NextAction          string               `json:"nextAction,omitempty"`
 }
 
-// AssertEditableParallelOwnership validates that no editable node uses an empty wildcard prefix.
+// AssertEditableParallelOwnership requires disjoint scopes for unordered writers.
 func AssertEditableParallelOwnership(detail workflow.WorkItemDetail) error {
+	downstream := map[string]map[string]bool{}
+	var writers []workflow.TaskNode
 	for _, n := range detail.Nodes {
 		if !n.CanEditFiles {
 			continue
 		}
+		prefixes := make([]string, 0, len(n.OwnedPathPrefixes))
 		for _, raw := range n.OwnedPathPrefixes {
-			norm := normalizeRelPath(raw)
-			if norm == "" || norm == "." || norm == "*" {
+			norm := filepath.ToSlash(filepath.Clean(normalizeRelPath(raw)))
+			if !filepath.IsLocal(norm) || norm == "." || norm == "*" {
 				return fmt.Errorf("editable node %q cannot declare wildcard ownedPathPrefix %q", n.ID, raw)
 			}
+			prefixes = append(prefixes, norm)
 		}
+		n.OwnedPathPrefixes = prefixes
+		reachable := map[string]bool{n.ID: true}
+		expandDownstream(detail.Edges, reachable)
+		downstream[n.ID] = reachable
+		for _, other := range writers {
+			if reachable[other.ID] || downstream[other.ID][n.ID] {
+				continue
+			}
+			if len(prefixes) == 0 || len(other.OwnedPathPrefixes) == 0 {
+				return fmt.Errorf("parallel editable nodes %q and %q require non-empty ownedPathPrefixes", other.ID, n.ID)
+			}
+			for _, a := range prefixes {
+				for _, b := range other.OwnedPathPrefixes {
+					if strings.HasPrefix(a+"/", b+"/") || strings.HasPrefix(b+"/", a+"/") {
+						return fmt.Errorf("parallel editable nodes %q and %q have overlapping ownedPathPrefixes %q and %q", other.ID, n.ID, b, a)
+					}
+				}
+			}
+		}
+		writers = append(writers, n)
 	}
 	return nil
 }

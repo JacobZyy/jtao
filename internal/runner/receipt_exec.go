@@ -93,9 +93,9 @@ func (e ReceiptExecutor) RunAndRecord(ctx context.Context, in ReceiptExecInput) 
 	if err != nil {
 		return ReceiptExecOutput{}, fmt.Errorf("resolve execution cwd: %w", err)
 	}
-	var tree string
-	if IsGitRepo(absCwd) {
-		tree, err = ScopedTree(absCwd, "")
+	var beforeTree string
+	if inside, probeErr := snapshotGit(absCwd, "", nil, "rev-parse", "--is-inside-work-tree"); probeErr == nil && strings.TrimSpace(string(inside)) == "true" {
+		beforeTree, err = ScopedTree(absCwd, "")
 		if err != nil {
 			return ReceiptExecOutput{}, err
 		}
@@ -154,6 +154,16 @@ func (e ReceiptExecutor) RunAndRecord(ctx context.Context, in ReceiptExecInput) 
 			stderr = execError
 			procRes.Stderr = stderr
 		}
+	} else if beforeTree != "" {
+		afterTree, snapshotErr := ScopedTree(absCwd, "")
+		if snapshotErr != nil {
+			execError = fmt.Sprintf("post-command tree snapshot failed: %v", snapshotErr)
+		} else if afterTree != beforeTree {
+			execError = fmt.Sprintf("working tree drift during verification: %s -> %s", beforeTree, afterTree)
+		}
+		if execError != "" {
+			beforeTree = ""
+		}
 	}
 	combined := verifyenv.Redact(strings.TrimSpace(procRes.Stdout+"\n"+stderr), env)
 	execError = verifyenv.Redact(execError, env)
@@ -171,7 +181,7 @@ func (e ReceiptExecutor) RunAndRecord(ctx context.Context, in ReceiptExecInput) 
 	}
 
 	rec := ReceiptRecord{
-		TreeHash:      tree,
+		TreeHash:      beforeTree,
 		WorkItemID:    in.WorkItemID,
 		NodeID:        in.NodeID,
 		RunID:         in.RunID,

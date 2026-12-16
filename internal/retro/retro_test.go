@@ -51,3 +51,30 @@ func TestReadOnlyRetro(t *testing.T) {
 		}
 	}
 }
+
+func TestRemediatedReview(t *testing.T) {
+	t.Setenv("JTAO_STATE_DIR", "")
+	ws := t.TempDir()
+	wf := workflow.NewService()
+	defer wf.Close()
+	_, err := wf.CreateWorkItem(t.Context(), workflow.CreateWorkItemInput{WorkspaceRoot: ws, Title: "reviews", Nodes: []workflow.TaskNode{{ID: "fixed"}, {ID: "both"}, {ID: "clean"}, {ID: "pending"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := wf.DB(t.Context(), ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`UPDATE task_nodes SET handoff_json=CASE id
+ WHEN 'fixed' THEN '{"reviewVerdict":{"verdict":"approved"},"rejectedTreeHashes":["old"]}'
+ WHEN 'both' THEN '{"reviewVerdict":{"verdict":"changes-requested"},"rejectedTreeHashes":["old"]}'
+ WHEN 'pending' THEN '{"reviewVerdict":{"verdict":"changes-requested"}}'
+ ELSE '{"rejectedTreeHashes":[]}' END`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := Analyze(t.Context(), ws)
+	if err != nil || !strings.HasPrefix(report[5].Evidence, "3 (") {
+		t.Fatal(report, err)
+	}
+}

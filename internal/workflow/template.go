@@ -151,6 +151,10 @@ func (s *SQLiteService) expandBlueprint(name, objective string, dualAxis bool) (
 		if ph.Kind != "" && (ph.Kind != NodeKindReview || dualAxis) {
 			node.NodeKind = ph.Kind
 		}
+		if ph.Kind == NodeKindReview {
+			// WorkItem has no separate acceptance field. Ownership describes the reviewer.
+			node.Acceptance = strings.TrimSpace(objective)
+		}
 		if ph.Mode == "parallel" && ph.Group != "" {
 			if openGroup != ph.Group {
 				flushGroup()

@@ -26,6 +26,6 @@ func TestOverviewQualityJSON(t *testing.T) {
 		}
 	}
 	check(nil, "", "")
-	review := &workflow.ReviewVerdict{TreeHash: "abc", Verdict: "changes-requested", Standards: []workflow.ReviewFinding{{Severity: "hard", Evidence: "dup", Location: "a", Fix: "extract"}}, Spec: []workflow.ReviewFinding{}}
+	review := &workflow.ReviewVerdict{TreeHash: "abc", Verdict: "changes-requested", Standards: []workflow.ReviewFinding{{Severity: "hard", Evidence: "dup", Location: "a.go:1", Fix: "extract"}}, Spec: []workflow.ReviewFinding{}}
 	check([]workflow.TaskNode{{NodeKind: workflow.NodeKindReview, Handoff: &workflow.NodeHandoff{ReviewVerdict: review}}, {Status: workflow.NodeDone, VerifySpec: &workflow.VerifyCommandSpec{Command: "jtao", Args: []string{"standards", "check"}}}}, `{"hard":1,"judgement":0,"checkStatus":"done"}`, `"changes-requested"`)
 }
