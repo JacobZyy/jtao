@@ -29,6 +29,7 @@ type OffloadHook func(ctx context.Context, workspaceRoot, sessionID, workItemID,
 
 // ReceiptRecord is the runner-owned execution proof payload passed to a ReceiptSink.
 type ReceiptRecord struct {
+	TreeHash      string
 	WorkItemID    string
 	NodeID        string
 	RunID         string
@@ -91,6 +92,13 @@ func (e ReceiptExecutor) RunAndRecord(ctx context.Context, in ReceiptExecInput) 
 	absCwd, err := filepath.Abs(cwd)
 	if err != nil {
 		return ReceiptExecOutput{}, fmt.Errorf("resolve execution cwd: %w", err)
+	}
+	var tree string
+	if IsGitRepo(absCwd) {
+		tree, err = ScopedTree(absCwd, "")
+		if err != nil {
+			return ReceiptExecOutput{}, err
+		}
 	}
 	timeout := in.Timeout
 	if timeout <= 0 {
@@ -163,6 +171,7 @@ func (e ReceiptExecutor) RunAndRecord(ctx context.Context, in ReceiptExecInput) 
 	}
 
 	rec := ReceiptRecord{
+		TreeHash:      tree,
 		WorkItemID:    in.WorkItemID,
 		NodeID:        in.NodeID,
 		RunID:         in.RunID,
@@ -175,7 +184,7 @@ func (e ReceiptExecutor) RunAndRecord(ctx context.Context, in ReceiptExecInput) 
 		DurationMs:    procRes.ElapsedMs,
 		StdoutSHA256:  hashText(procRes.Stdout),
 		StderrSHA256:  hashText(stderr),
-		OutputExcerpt: verifyenv.Excerpt(combined, pos),
+		OutputExcerpt: verifyenv.FailureExcerpt(combined, pos),
 		FailureKind:   kind,
 		ArtifactRef:   artifactRef,
 		ExecError:     execError,

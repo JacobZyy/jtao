@@ -69,7 +69,7 @@ func TestDAGCycleValidationAndBlueprintExpansion(t *testing.T) {
 		t.Fatalf("expected path traversal rejection")
 	}
 
-	// Feature blueprint expands into plan -> implement -> [review, security] -> merge.final-checks.
+	// Feature blueprint expands into plan -> implement -> verify -> [review, security] -> merge.final-checks.
 	nodes, edges, err := svc.ExpandBlueprint("feature", "Build payment gateway")
 	if err != nil {
 		t.Fatalf("ExpandBlueprint feature failed: %v", err)
@@ -413,5 +413,23 @@ func TestReceiptExecErrorMigrationAndImmediateBlock(t *testing.T) {
 	}
 	if !strings.Contains(adv.Reason, "not found") {
 		t.Fatalf("expected SubmitNodeResult reason to include not found detail, got %q", adv.Reason)
+	}
+}
+
+func TestBlueprintQualityPhases(t *testing.T) {
+	for _, name := range []string{"single", "feature", "bugfix", "refactor"} {
+		nodes, edges, err := NewService().expandBlueprint(name, "scope", true)
+		if err != nil || ValidateGraph(nodes, edges) != nil {
+			t.Fatal(name, err)
+		}
+		if name == "single" {
+			if len(nodes) != 1 {
+				t.Fatal(nodes)
+			}
+			continue
+		}
+		if len(nodes) < 4 || nodes[2].NodeKind != NodeKindVerify || nodes[3].NodeKind != NodeKindReview || nodes[3].CanEditFiles {
+			t.Fatal(name, nodes)
+		}
 	}
 }

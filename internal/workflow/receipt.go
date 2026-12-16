@@ -56,12 +56,12 @@ func (s *SQLiteService) RecordReceipt(ctx context.Context, workspaceRoot string,
 		INSERT INTO execution_receipts (
 			id, work_item_id, node_id, run_id, command, args_json, env_sha256, cwd,
 			exit_code, timed_out, duration_ms, stdout_sha256, stderr_sha256,
-			output_excerpt, failure_kind, artifact_ref, exec_error, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			output_excerpt, failure_kind, artifact_ref, exec_error, tree_hash, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		r.ID, r.WorkItemID, r.NodeID, r.RunID, r.Command, marshalJSON(r.Args, "[]"), r.EnvSHA256, r.Cwd,
 		r.ExitCode, timedOutInt, r.DurationMs, r.StdoutSHA256, r.StderrSHA256,
-		r.OutputExcerpt, r.FailureKind, r.ArtifactRef, r.ExecError, r.CreatedAt,
+		r.OutputExcerpt, r.FailureKind, r.ArtifactRef, r.ExecError, r.TreeHash, r.CreatedAt,
 	)
 	if err != nil {
 		return ExecutionReceipt{}, fmt.Errorf("insert execution_receipts: %w", err)
@@ -88,12 +88,12 @@ func (s *SQLiteService) GetReceipt(ctx context.Context, workspaceRoot, receiptID
 	err = db.QueryRowContext(ctx, `
 		SELECT id, work_item_id, node_id, run_id, command, args_json, env_sha256, cwd,
 		       exit_code, timed_out, duration_ms, stdout_sha256, stderr_sha256,
-		       output_excerpt, failure_kind, artifact_ref, exec_error, created_at
+		       output_excerpt, failure_kind, artifact_ref, exec_error, tree_hash, created_at
 		FROM execution_receipts WHERE id = ?
 	`, strings.TrimSpace(receiptID)).Scan(
 		&r.ID, &r.WorkItemID, &r.NodeID, &r.RunID, &r.Command, &argsJSON, &r.EnvSHA256, &r.Cwd,
 		&r.ExitCode, &timedOutInt, &r.DurationMs, &r.StdoutSHA256, &r.StderrSHA256,
-		&r.OutputExcerpt, &r.FailureKind, &r.ArtifactRef, &r.ExecError, &r.CreatedAt,
+		&r.OutputExcerpt, &r.FailureKind, &r.ArtifactRef, &r.ExecError, &r.TreeHash, &r.CreatedAt,
 	)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -155,4 +155,33 @@ func (s *SQLiteService) VerifyReceipt(ctx context.Context, workspaceRoot, receip
 		reason += "\nOutputExcerpt: " + excerpt
 	}
 	return ReceiptVerifyResult{Reason: fmt.Sprintf("[%s] %s", kind, reason), FailureKind: kind, Receipt: r}, nil
+}
+
+// CompareBaseline applies only to a verified final command. Keep the original
+// failed receipt immutable so standalone receipt checks still report its exit.
+func (s *SQLiteService) CompareBaseline(ctx context.Context, ws, baseline string, spec VerifyCommandSpec, result ReceiptVerifyResult) ReceiptVerifyResult {
+	if baseline == "" || result.FailureKind != verifyenv.Business || spec.ExpectedExitCode != 0 || result.Receipt == nil || result.Receipt.ID == baseline || result.Receipt.ExitCode != 1 {
+		return result
+	}
+	base, err := s.VerifyReceipt(ctx, ws, baseline, spec)
+	if err != nil || base.Receipt == nil || (!base.OK && (base.FailureKind != verifyenv.Business || base.Receipt.ExitCode != 1)) {
+		return result
+	}
+	before := base.Receipt.OutputExcerpt
+	if !base.OK && before == "" {
+		return result
+	}
+	if base.OK {
+		// A successful baseline cannot excuse any failure, even if its output
+		// contains failed attempts followed by successful retries.
+		before = ""
+	}
+	if pass, msg := verifyenv.RegressionDiff(before, result.Receipt.OutputExcerpt, base.Receipt.Cwd, result.Receipt.Cwd); msg != "" {
+		result.OK = pass
+		result.Reason = msg
+		if pass {
+			result.FailureKind = ""
+		}
+	}
+	return result
 }

@@ -630,6 +630,13 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 	}
 
 	execCwd := runner.ResolveExecutionCwd(workspaceRoot, run.Worktree)
+	baseTree, err := freezeBase(ctx, db, execCwd, item.ID, run.Worktree)
+	if err != nil {
+		run.Status, run.SummaryText = "blocked", err.Error()
+		_ = updateRun(context.WithoutCancel(ctx), db, run)
+		return SoloRunResult{Run: run}, fmt.Errorf("freeze Git baseline: %w", err)
+	}
+	scope := reviewScope{root: execCwd, base: baseTree, objective: item.Objective}
 	var activeProcess bool
 	verify := &hostVerification{
 		workflow: s.Workflow, agent: ag, timeout: turnTimeout, offload: s.offloadHook(),
@@ -731,7 +738,12 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 			run.Status = "stopped"
 			break
 		}
-		if !bypassTurnActive && integrationNodeID == "" && claimed.Node.NodeKind == workflow.NodeKindMergeGate &&
+		if !bypassTurnActive && claimed.Node.NodeKind == workflow.NodeKindMergeGate && (!integrating || hostResult.status == "skipped") && baseTree != "" {
+			if err := s.checkSoloApprovals(ctx, workspaceRoot, item.ID, execCwd, ""); err != nil {
+				hostResult = soloIntegrationResult{status: "needs-input", reason: err.Error()}
+			}
+		}
+		if hostResult.status == "" && !bypassTurnActive && integrationNodeID == "" && claimed.Node.NodeKind == workflow.NodeKindMergeGate &&
 			(claimed.Node.Role == workflow.IntegratorRole || (isolated && claimed.Node.ID == run.Worktree.IntegrationNodeID)) {
 			hostResult = soloIntegrationResult{status: "skipped", reason: "primary integration is disabled by the Solo policy"}
 		}
@@ -767,10 +779,54 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 			break
 		}
 
+		var review *workflow.NodeHandoff
+		var reviewPrompt, verifyTree string
+		if !bypassTurnActive && claimed.Node.NodeKind == workflow.NodeKindReview {
+			review, reviewPrompt, err = scope.prepare(claimed.Node)
+			if err != nil {
+				run.Status, finalNote = "blocked", err.Error()
+				break
+			}
+			if review.Status == "skipped" {
+				in := workflow.SubmitNodeResultInput{
+					WorkspaceRoot: workspaceRoot, WorkItemID: item.ID, NodeID: claimed.Node.ID,
+					ExecutionToken: claimed.ExecutionToken, Status: "pass", Handoff: review, Summary: review.Summary,
+				}
+				if claimed.Node.VerifySpec != nil {
+					check, e := verify.run(ctx, &claimed.Node)
+					if e != nil {
+						run.Status, finalNote = "blocked", e.Error()
+						break
+					}
+					in.ReceiptID = check.ids[0]
+					in.EvidenceRefs = check.ids
+				}
+				adv, e := s.Workflow.SkipReviewNode(ctx, in, scope.base)
+				if e != nil {
+					run.Status, finalNote = "blocked", e.Error()
+					break
+				}
+				if adv.Decision == workflow.DecisionContinue || adv.Decision == workflow.DecisionRetry {
+					continue
+				}
+				run.Status, finalNote = "blocked", adv.Reason
+				if adv.Decision == workflow.DecisionCompleted {
+					run.Status, finalNote = "done", review.Summary
+				}
+				break
+			}
+		}
+		if claimed.Node.NodeKind == workflow.NodeKindVerify && claimed.Node.VerifySpec == nil && baseTree != "" {
+			verifyTree, err = scope.current()
+			if err != nil {
+				run.Status, finalNote = "blocked", err.Error()
+				break
+			}
+		}
 		// For pure verify nodes, use host verification before spending a model turn.
 		verifyPrecheckFeedback := ""
 		var precheckIDs []string
-		if !bypassTurnActive && !integrating && isHostPrecheckVerifyNode(claimed.Node) {
+		if !bypassTurnActive && !integrating && review == nil && isHostPrecheckVerifyNode(claimed.Node) {
 			check, err := verify.run(ctx, &claimed.Node)
 			if stopRequested() {
 				run.Status = "stopped"
@@ -787,6 +843,8 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 				if !check.OK {
 					status = "blocked"
 					summary = "verification environment error: " + check.Reason
+				} else if check.Reason != "" {
+					summary = check.Reason
 				} else if len(verify.findings) > 0 {
 					summary = "host verification passed after command repair: " + displayCommand(*claimed.Node.VerifySpec)
 				}
@@ -797,7 +855,7 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 					ExecutionToken: claimed.ExecutionToken, Status: status, Summary: summary,
 					ReceiptID: check.ids[0], EvidenceRefs: check.ids,
 					Handoff: &workflow.NodeHandoff{
-						Status: status, Summary: summary, EvidenceRefs: check.ids, Findings: verify.findings,
+						TreeHash: check.Receipt.TreeHash, Status: status, Summary: summary, EvidenceRefs: check.ids, Findings: verify.findings,
 					},
 				})
 				if err != nil {
@@ -910,7 +968,7 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 		}
 		var turnEnv []string
 		var projectHooks runner.ProjectHookSummary
-		if !integrating && !readOnly && !bypassWasActive {
+		if review == nil && !integrating && !readOnly && !bypassWasActive {
 			turnEnv = append(os.Environ(), "JTAO_SOLO_NODE_KIND="+string(claimed.Node.NodeKind))
 			if claimed.Node.NodeKind != workflow.NodeKindVerify {
 				turnEnv = append(turnEnv, "JTAO_SOLO_TASK_NODE=1")
@@ -931,7 +989,7 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 			// which Codex's workspace-write sandbox forcibly mounts read-only even with --add-dir.
 			sandboxMode = "danger-full-access"
 		}
-		turnRes, runErr := ag.RunTurn(ctx, runner.RunTurnInput{
+		turnInput := runner.RunTurnInput{
 			WorkspaceRoot: workspaceRoot,
 			ExecutionCwd:  execCwd,
 			SessionID:     sessionID,
@@ -942,7 +1000,15 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 			Timeout:       turnTimeout,
 			Env:           turnEnv,
 			Offload:       s.offloadHook(),
-		})
+		}
+		var turnRes runner.RunTurnResult
+		var runErr error
+		if review != nil {
+			turnInput.UserPrompt = reviewPrompt
+			turnRes, runErr = runReviewer(ctx, ag, turnInput, review)
+		} else {
+			turnRes, runErr = ag.RunTurn(ctx, turnInput)
+		}
 		activeProcess = activeProcess || turnRes.TreeAlive
 
 		// 4. Evaluate process safety guards first (fail-closed on surviving process trees).
@@ -972,6 +1038,9 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 				integrationResult = soloIntegrationResult{status: "rejected", reason: fmt.Sprintf("inspect integration worktree: %v", err)}
 			case state.Status == "noop":
 				integrationResult = soloIntegrationResult{status: "skipped", reason: state.Reason, receiptIDs: run.Worktree.IntegrationReceiptIDs}
+				if err := s.checkSoloApprovals(ctx, workspaceRoot, item.ID, execCwd, state.SourceHead); err != nil {
+					integrationResult.status, integrationResult.reason = "needs-input", err.Error()
+				}
 			case state.Status != "ready":
 				integrationResult = soloIntegrationResult{status: "rejected", reason: state.Reason}
 			default:
@@ -1067,6 +1136,12 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 				Blockers:     blockers,
 				NextSteps:    nextSteps,
 				EvidenceRefs: sanitized.Refs,
+			}
+			turnHandoff.TreeHash = verifyTree
+			if review != nil {
+				turnHandoff.TreeHash = review.TreeHash
+				turnHandoff.ReviewVerdict = review.ReviewVerdict
+				turnHandoff.EvidenceRefs = append(turnHandoff.EvidenceRefs, review.EvidenceRefs...)
 			}
 			submitIn := workflow.SubmitNodeResultInput{
 				WorkspaceRoot:  workspaceRoot,

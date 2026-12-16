@@ -13,6 +13,12 @@
       "canEditFiles": true,
       "ownedPathPrefixes": ["cmd/", "internal/", "src/", "scripts/", "docs/"]
     },
+    "verifier": {
+      "responsibility": "Run repository-wide acceptance checks and record verification evidence.",
+      "ownership": "Verification only.",
+      "canEditFiles": false,
+      "ownedPathPrefixes": []
+    },
     "reviewer": {
       "responsibility": "Review correctness, regressions, maintainability, and test coverage.",
       "ownership": "Findings only; does not own source edits.",
@@ -34,28 +40,31 @@
       ]
     },
     "feature": {
-      "description": "Plan implementation first, then execute, then review quality and security in parallel.",
+      "description": "Plan implementation first, then execute, then review quality and security in parallel. Includes verification and dual-axis review (standards and specification).",
       "phases": [
         { "id": "plan", "role": "planner", "mode": "sequential" },
         { "id": "implement", "role": "implementer", "mode": "sequential" },
-        { "id": "review", "role": "reviewer", "mode": "parallel", "group": "final-checks" },
+        { "id": "verify", "kind": "verify", "role": "verifier", "mode": "sequential" },
+        { "id": "review", "kind": "review", "role": "reviewer", "mode": "parallel", "group": "final-checks" },
         { "id": "security", "role": "security-reviewer", "mode": "parallel", "group": "final-checks" }
       ]
     },
     "bugfix": {
-      "description": "Reproduce and scope the bug first, implement the fix, then review correctness.",
+      "description": "Reproduce and scope the bug first, implement the fix, then review correctness. Includes verification and dual-axis review (standards and specification).",
       "phases": [
         { "id": "plan", "role": "planner", "mode": "sequential" },
         { "id": "implement", "role": "implementer", "mode": "sequential" },
-        { "id": "review", "role": "reviewer", "mode": "parallel", "group": "final-checks" }
+        { "id": "verify", "kind": "verify", "role": "verifier", "mode": "sequential" },
+        { "id": "review", "kind": "review", "role": "reviewer", "mode": "parallel", "group": "final-checks" }
       ]
     },
     "refactor": {
-      "description": "Plan safe refactor boundaries, implement small changes, then review design and regressions.",
+      "description": "Plan safe refactor boundaries, implement small changes, then review design and regressions. Includes verification and dual-axis review (standards and specification).",
       "phases": [
         { "id": "plan", "role": "planner", "mode": "sequential" },
         { "id": "implement", "role": "implementer", "mode": "sequential" },
-        { "id": "review", "role": "reviewer", "mode": "parallel", "group": "final-checks" }
+        { "id": "verify", "kind": "verify", "role": "verifier", "mode": "sequential" },
+        { "id": "review", "kind": "review", "role": "reviewer", "mode": "parallel", "group": "final-checks" }
       ]
     },
     "security": {

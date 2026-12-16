@@ -150,8 +150,10 @@ type parallelTeamRunner struct {
 	handler func(ctx context.Context, in runner.RunTurnInput) (runner.RunTurnResult, error)
 }
 
-func (p parallelTeamRunner) ID() string                          { return "mock-team" }
-func (p parallelTeamRunner) CheckReadiness() runner.ReadinessCheck { return runner.ReadinessCheck{OK: true, Provider: "mock-team"} }
+func (p parallelTeamRunner) ID() string { return "mock-team" }
+func (p parallelTeamRunner) CheckReadiness() runner.ReadinessCheck {
+	return runner.ReadinessCheck{OK: true, Provider: "mock-team"}
+}
 func (p parallelTeamRunner) RunTurn(ctx context.Context, in runner.RunTurnInput) (runner.RunTurnResult, error) {
 	return p.handler(ctx, in)
 }
@@ -180,8 +182,8 @@ func TestTeamParallelDAGAndMergeGateSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Team Plan failed: %v", err)
 	}
-	if len(preview.Waves) != 4 || len(preview.Waves[2]) != 2 {
-		t.Fatalf("expected 4 waves with 2 parallel review nodes in wave 3, got %+v", preview.Waves)
+	if len(preview.Waves) != 5 || len(preview.Waves[2]) != 1 || preview.Waves[2][0] != "verify" || len(preview.Waves[3]) != 2 {
+		t.Fatalf("expected 5 waves with verify then 2 parallel review nodes in wave 4, got %+v", preview.Waves)
 	}
 
 	res, err := team.Run(ctx, TeamRunInput{
@@ -338,6 +340,9 @@ func TestTeamAutoSkipReadOnlyReviewAndRetryBlockedWithInstabilityGuard(t *testin
 					return runner.RunTurnResult{ParsedJSON: map[string]any{"status": "blocked", "summary": "missing spec", "blockers": []string{"need spec"}}}, nil
 				}
 				return runner.RunTurnResult{ParsedJSON: map[string]any{"status": "pass", "summary": "fixed", "filesTouched": []string{"internal/fix.go"}}}, nil
+			case strings.HasPrefix(in.UserPrompt, "## jtao Team Node `verify`"):
+				calls["verify"]++
+				return runner.RunTurnResult{ParsedJSON: map[string]any{"status": "pass", "summary": "verified"}}, nil
 			default:
 				calls["review"]++
 				return runner.RunTurnResult{ParsedJSON: map[string]any{"status": "pass", "summary": "review ok"}}, nil
@@ -374,7 +379,7 @@ func TestTeamAutoSkipReadOnlyReviewAndRetryBlockedWithInstabilityGuard(t *testin
 	if err != nil || !r3.OK || r3.WorkItem.Status != workflow.WorkDone {
 		t.Fatalf("expected forced retry to complete, got err=%v ok=%v status=%s note=%s", err, r3.OK, r3.WorkItem.Status, r3.FinalNote)
 	}
-	if calls["plan"] != 1 || calls["implement"] != 3 || calls["review"] != 1 {
+	if calls["plan"] != 1 || calls["implement"] != 3 || calls["verify"] != 1 || calls["review"] != 1 {
 		t.Fatalf("unexpected final call counts: %+v", calls)
 	}
 }

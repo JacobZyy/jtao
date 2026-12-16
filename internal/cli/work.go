@@ -42,7 +42,7 @@ func newWorkCmd(app *App) *cobra.Command {
 	var id, title, objective, blueprint, graphFile, originClient, originSessionID string
 	var isolationMode, deliveryMode string
 	var dependsOnFlags []string
-	var setActive, exportMD bool
+	var setActive, exportMD, dualAxis bool
 	createCmd := &cobra.Command{
 		Use:   "create",
 		Short: "Create a WorkItem from a blueprint or custom DAG JSON",
@@ -87,6 +87,7 @@ func newWorkCmd(app *App) *cobra.Command {
 				Title:           title,
 				Objective:       objective,
 				Blueprint:       blueprint,
+				DualAxisReview:  dualAxis,
 				IsolationMode:   policy.IsolationMode,
 				DeliveryMode:    policy.DeliveryMode,
 				OriginClient:    originClient,
@@ -112,6 +113,7 @@ func newWorkCmd(app *App) *cobra.Command {
 	createCmd.Flags().StringVar(&id, "id", "", "Canonical WorkItem ID")
 	createCmd.Flags().StringVar(&title, "title", "", "WorkItem title")
 	createCmd.Flags().StringVar(&objective, "objective", "", "WorkItem objective")
+	createCmd.Flags().BoolVar(&dualAxis, "dual-axis-review", false, "Enable standards and specification review for feature, bugfix or refactor")
 	createCmd.Flags().StringVar(&blueprint, "blueprint", "single", "single|feature|bugfix|refactor|security")
 	createCmd.Flags().StringVar(&isolationMode, "isolation-mode", "", "worktree|direct|readonly (defaults to workspace policy)")
 	createCmd.Flags().StringVar(&deliveryMode, "delivery-mode", "", "merge_and_push|branch_release|local_only|report_only (defaults to workspace policy)")
@@ -276,6 +278,7 @@ func newWorkCmd(app *App) *cobra.Command {
 			exec := runner.ReceiptExecutor{
 				Sink: func(rctx context.Context, root string, rec runner.ReceiptRecord) (string, error) {
 					stored, err := app.Workflow.RecordReceipt(rctx, root, workflow.ExecutionReceipt{
+						TreeHash:      rec.TreeHash,
 						WorkItemID:    rec.WorkItemID,
 						NodeID:        rec.NodeID,
 						RunID:         rec.RunID,
@@ -629,8 +632,8 @@ func newTeamCmd(app *App) *cobra.Command {
 				Concurrency:       retryConc,
 				IgnoreConcurrency: retryIgnoreConc,
 				UseWorktree:       retryWorktree,
-				Force:         retryForce,
-				DryRun:        retryDryRun,
+				Force:             retryForce,
+				DryRun:            retryDryRun,
 			})
 			if err != nil {
 				return err

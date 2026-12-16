@@ -256,7 +256,7 @@ func (s *SQLiteService) CreateWorkItem(ctx context.Context, in CreateWorkItemInp
 		if err != nil {
 			return WorkItemDetail{}, err
 		}
-		if !ver.OK {
+		if !ver.OK && ver.FailureKind != verifyenv.Business {
 			return WorkItemDetail{}, fmt.Errorf("baseline receipt verification failed: %s", ver.Reason)
 		}
 	}
@@ -268,7 +268,7 @@ func (s *SQLiteService) CreateWorkItem(ctx context.Context, in CreateWorkItemInp
 		if blueprint == "" {
 			blueprint = "single"
 		}
-		nodes, edges, err = s.ExpandBlueprint(blueprint, objective)
+		nodes, edges, err = s.expandBlueprint(blueprint, objective, in.DualAxisReview)
 		if err != nil {
 			return WorkItemDetail{}, err
 		}
@@ -733,15 +733,23 @@ func (s *SQLiteService) ClaimNode(ctx context.Context, workspaceRoot, workItemID
 // SubmitNodeResult validates the one-time execution token, evidence refs, and optional
 // real command receipt, then transitions the DAG cleanly.
 func (s *SQLiteService) SubmitNodeResult(ctx context.Context, in SubmitNodeResultInput) (AdvanceNodeResult, error) {
-	return s.submitNodeResult(ctx, in, false)
+	return s.submitNodeResult(ctx, in, "")
 }
 
 // SkipIntegrationNode completes a claimed integration gate when the host finds no work to integrate.
 func (s *SQLiteService) SkipIntegrationNode(ctx context.Context, in SubmitNodeResultInput) (AdvanceNodeResult, error) {
-	return s.submitNodeResult(ctx, in, true)
+	return s.submitNodeResult(ctx, in, NodeKindMergeGate)
 }
 
-func (s *SQLiteService) submitNodeResult(ctx context.Context, in SubmitNodeResultInput, skipIntegration bool) (AdvanceNodeResult, error) {
+// SkipReviewNode is host-only. Ordinary submissions cannot self-report a skip.
+func (s *SQLiteService) SkipReviewNode(ctx context.Context, in SubmitNodeResultInput, base string) (AdvanceNodeResult, error) {
+	if base == "" || in.Handoff == nil || in.Handoff.TreeHash != base {
+		return AdvanceNodeResult{}, fmt.Errorf("review requires unchanged scoped tree")
+	}
+	return s.submitNodeResult(ctx, in, NodeKindReview)
+}
+
+func (s *SQLiteService) submitNodeResult(ctx context.Context, in SubmitNodeResultInput, skip NodeKind) (AdvanceNodeResult, error) {
 	detail, err := s.GetWorkItem(ctx, in.WorkspaceRoot, in.WorkItemID)
 	if err != nil {
 		return AdvanceNodeResult{}, err
@@ -771,7 +779,10 @@ func (s *SQLiteService) submitNodeResult(ctx context.Context, in SubmitNodeResul
 		}
 	}
 
-	if skipIntegration {
+	if skip == NodeKindReview && skip != node.NodeKind {
+		return AdvanceNodeResult{}, fmt.Errorf("cannot skip %s as %s", node.ID, skip)
+	}
+	if skip == NodeKindMergeGate {
 		if node.NodeKind != NodeKindMergeGate {
 			return AdvanceNodeResult{}, fmt.Errorf("node %s is not an integration gate", node.ID)
 		}
@@ -807,6 +818,15 @@ func (s *SQLiteService) submitNodeResult(ctx context.Context, in SubmitNodeResul
 		if err != nil {
 			return AdvanceNodeResult{}, err
 		}
+		if node.NodeKind == NodeKindVerify {
+			ver = s.CompareBaseline(ctx, in.WorkspaceRoot, detail.BaselineReceiptID, *node.VerifySpec, ver)
+		}
+		if ver.OK && ver.Receipt != nil && in.Handoff != nil {
+			if node.NodeKind == NodeKindReview && in.Handoff.TreeHash != ver.Receipt.TreeHash {
+				return AdvanceNodeResult{}, fmt.Errorf("review and receipt trees differ")
+			}
+			in.Handoff.TreeHash = ver.Receipt.TreeHash
+		}
 		if !ver.OK {
 			// A failed command repair must never consume a business retry.
 			if ver.FailureKind.Repairable() || ver.FailureKind == verifyenv.Start {
@@ -825,6 +845,18 @@ func (s *SQLiteService) submitNodeResult(ctx context.Context, in SubmitNodeResul
 		}
 	}
 
+	if node.NodeKind == NodeKindReview && !reportedFailure {
+		h := in.Handoff
+		if skip == NodeKindReview && h != nil && h.Status == "skipped" && h.TreeHash != "" && h.ReviewVerdict == nil {
+			return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, NodeSkipped, node.RetryCount, evidence, h, DecisionContinue, h.Summary)
+		}
+		if h == nil || h.ReviewVerdict.Validate() != nil || h.TreeHash != h.ReviewVerdict.TreeHash || h.ReviewVerdict.Verdict != "pass" {
+			if h != nil {
+				h.Status = "blocked"
+			}
+			return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, NodeBlocked, node.RetryCount, evidence, h, DecisionBlocked, "review missing, invalid or requires changes")
+		}
+	}
 	if reportedFailure {
 		nextRetry := node.RetryCount + 1
 		if nextRetry <= node.MaxRetries {
@@ -1048,6 +1080,10 @@ func insertGraphTx(ctx context.Context, tx *sql.Tx, workItemID string, nodes []T
 		kind := n.NodeKind
 		if kind == "" {
 			kind = NodeKindTask
+		}
+		if kind == NodeKindReview {
+			n.CanEditFiles = false
+			n.Role = "reviewer"
 		}
 		role := strings.TrimSpace(n.Role)
 		if role == "" {

@@ -102,6 +102,9 @@ func (s *SoloService) fastForwardSoloIntegration(
 				return soloIntegrationResult{status: "rejected", reason: checked.Reason, primaryHead: state.PrimaryHead, receiptIDs: receiptIDs}
 			}
 		}
+		if err := s.checkSoloApprovals(ctx, verify.input.WorkspaceRoot, run.WorkItemID, wt.Path, state.SourceHead); err != nil {
+			return soloIntegrationResult{status: "needs-input", reason: err.Error(), primaryHead: state.PrimaryHead, receiptIDs: receiptIDs}
+		}
 		wt.IntegrationVerifiedHead = state.SourceHead
 		wt.IntegrationReceiptIDs = receiptIDs
 		if err := updateRun(ctx, db, *run); err != nil {
@@ -283,6 +286,10 @@ func (s *SoloService) finalizeSoloWorktree(ctx context.Context, db *sql.DB, work
 }
 
 func (s *SoloService) finishSoloBranchRelease(ctx context.Context, workspaceRoot string, run RunRecord, title string) (string, error) {
+	cwd := runner.ResolveExecutionCwd(workspaceRoot, run.Worktree)
+	if err := s.checkSoloApprovals(ctx, workspaceRoot, run.WorkItemID, cwd, ""); err != nil {
+		return "", err
+	}
 	var branch string
 	var err error
 	if run.Worktree != nil && run.Worktree.Enabled {
@@ -291,6 +298,9 @@ func (s *SoloService) finishSoloBranchRelease(ctx context.Context, workspaceRoot
 		branch, err = runner.CurrentGitBranch(workspaceRoot)
 	}
 	if err != nil {
+		return "", err
+	}
+	if err := s.checkSoloApprovals(ctx, workspaceRoot, run.WorkItemID, cwd, "HEAD"); err != nil {
 		return "", err
 	}
 	return branch, s.Workflow.MarkWorkItemReadyForRelease(ctx, workspaceRoot, run.WorkItemID, branch)

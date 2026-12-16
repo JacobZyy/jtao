@@ -74,6 +74,8 @@ func NewRootCmd() *cobra.Command {
 		newHookCmd(app),
 		newInitCmd(app),
 		newDoctorCmd(app),
+		newStandardsCmd(app),
+		newRetroCmd(app),
 	)
 
 	return root

@@ -1,11 +1,13 @@
 package scheduler
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"sort"
 	"strings"
 
+	"github.com/JacobZyy/jtao/internal/runner"
 	"github.com/JacobZyy/jtao/internal/workflow"
 )
 
@@ -195,4 +197,65 @@ func matchesAnyPrefix(file string, prefixes []string) bool {
 		}
 	}
 	return false
+}
+
+// Check only approvals in the gate's dependency closure. A skipped review
+// approves exactly the unchanged tree, never edits made after the skip.
+func checkApprovals(nodes []workflow.TaskNode, tree string, edges []workflow.TaskEdge) error {
+	// A later approval supersedes earlier ones of its kind along the same
+	// dependency chain. Independent parallel approvals must all be current.
+	parents := map[string][]string{}
+	for _, e := range edges {
+		parents[e.ToNodeID] = append(parents[e.ToNodeID], e.FromNodeID)
+	}
+	superseded := map[workflow.NodeKind]map[string]bool{workflow.NodeKindVerify: {}, workflow.NodeKindReview: {}}
+	var mark func(string, map[string]bool)
+	mark = func(id string, seen map[string]bool) {
+		for _, p := range parents[id] {
+			if !seen[p] {
+				seen[p] = true
+				mark(p, seen)
+			}
+		}
+	}
+	for _, n := range nodes {
+		if seen := superseded[n.NodeKind]; seen != nil {
+			mark(n.ID, seen)
+		}
+	}
+	for _, n := range nodes {
+		if seen := superseded[n.NodeKind]; seen == nil || seen[n.ID] {
+			continue
+		}
+		h := n.Handoff
+		if (n.Status != workflow.NodeDone && n.Status != workflow.NodeSkipped) || tree == "" || h == nil || h.TreeHash != tree {
+			return fmt.Errorf("stale %s approval for %s: expected tree %s", n.NodeKind, n.ID, tree)
+		}
+		if n.NodeKind == workflow.NodeKindReview && n.Status != workflow.NodeSkipped {
+			if h.ReviewVerdict.Validate() != nil || h.ReviewVerdict.TreeHash != tree || h.ReviewVerdict.Verdict != "pass" {
+				return fmt.Errorf("review %s has no passing verdict", n.ID)
+			}
+		}
+	}
+	return nil
+}
+
+func (s *SoloService) checkSoloApprovals(ctx context.Context, root, id, cwd, ref string) error {
+	detail, err := s.Workflow.GetWorkItem(ctx, root, id)
+	if err != nil {
+		return err
+	}
+	if detail == nil {
+		return fmt.Errorf("work item %s missing", id)
+	}
+	for _, n := range detail.Nodes {
+		if n.NodeKind == workflow.NodeKindReview || n.NodeKind == workflow.NodeKindVerify {
+			tree, err := runner.ScopedTree(cwd, ref)
+			if err != nil {
+				return err
+			}
+			return checkApprovals(detail.Nodes, tree, detail.Edges)
+		}
+	}
+	return nil
 }

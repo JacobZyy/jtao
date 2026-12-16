@@ -31,10 +31,11 @@ type blueprintEntry struct {
 }
 
 type blueprintPhase struct {
-	ID    string `json:"id"`
-	Role  string `json:"role"`
-	Mode  string `json:"mode"` // sequential | parallel
-	Group string `json:"group,omitempty"`
+	Kind  NodeKind `json:"kind,omitempty"`
+	ID    string   `json:"id"`
+	Role  string   `json:"role"`
+	Mode  string   `json:"mode"` // sequential | parallel
+	Group string   `json:"group,omitempty"`
 }
 
 func loadBlueprintSpec() (blueprintSpecFile, error) {
@@ -70,6 +71,10 @@ func (s *SQLiteService) ListBlueprints() ([]BlueprintSummary, error) {
 // ExpandBlueprint turns a named blueprint into unified TaskNodes and TaskEdges,
 // automatically synthesizing merge_gate join nodes for parallel groups.
 func (s *SQLiteService) ExpandBlueprint(name, objective string) ([]TaskNode, []TaskEdge, error) {
+	return s.expandBlueprint(name, objective, false)
+}
+
+func (s *SQLiteService) expandBlueprint(name, objective string, dualAxis bool) ([]TaskNode, []TaskEdge, error) {
 	spec, err := loadBlueprintSpec()
 	if err != nil {
 		return nil, nil, err
@@ -143,6 +148,9 @@ func (s *SQLiteService) ExpandBlueprint(name, objective string) ([]TaskNode, []T
 			MaxRetries:        2,
 		}
 
+		if ph.Kind != "" && (ph.Kind != NodeKindReview || dualAxis) {
+			node.NodeKind = ph.Kind
+		}
 		if ph.Mode == "parallel" && ph.Group != "" {
 			if openGroup != ph.Group {
 				flushGroup()
@@ -162,7 +170,12 @@ func (s *SQLiteService) ExpandBlueprint(name, objective string) ([]TaskNode, []T
 		for _, dep := range upstream {
 			edges = append(edges, TaskEdge{FromNodeID: dep, ToNodeID: node.ID})
 		}
-		upstream = []string{node.ID}
+		// Keep the writer handoff visible to reviewers for no-edit detection.
+		if node.NodeKind == NodeKindVerify {
+			upstream = append(upstream, node.ID)
+		} else {
+			upstream = []string{node.ID}
+		}
 	}
 	flushGroup()
 

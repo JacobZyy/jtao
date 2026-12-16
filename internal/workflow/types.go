@@ -148,6 +148,7 @@ type NodeKind string
 const (
 	NodeKindTask      NodeKind = "task"
 	NodeKindPhase     NodeKind = "phase"
+	NodeKindReview    NodeKind = "review"
 	NodeKindVerify    NodeKind = "verify"
 	NodeKindMergeGate NodeKind = "merge_gate"
 )
@@ -163,13 +164,15 @@ type VerifyCommandSpec struct {
 
 // NodeHandoff captures structured output from an agent finishing a node.
 type NodeHandoff struct {
-	Status       string   `json:"status"` // pass | blocked | needs-input | fail
-	Summary      string   `json:"summary"`
-	Findings     []string `json:"findings,omitempty"`
-	Blockers     []string `json:"blockers,omitempty"`
-	FilesTouched []string `json:"filesTouched,omitempty"`
-	NextSteps    []string `json:"nextSteps,omitempty"`
-	EvidenceRefs []string `json:"evidenceRefs,omitempty"`
+	TreeHash      string         `json:"treeHash,omitempty"`
+	ReviewVerdict *ReviewVerdict `json:"reviewVerdict,omitempty"`
+	Status        string         `json:"status"` // pass | blocked | needs-input | fail
+	Summary       string         `json:"summary"`
+	Findings      []string       `json:"findings,omitempty"`
+	Blockers      []string       `json:"blockers,omitempty"`
+	FilesTouched  []string       `json:"filesTouched,omitempty"`
+	NextSteps     []string       `json:"nextSteps,omitempty"`
+	EvidenceRefs  []string       `json:"evidenceRefs,omitempty"`
 }
 
 // TaskNode is a single unit of work inside a WorkItem DAG.
@@ -251,6 +254,7 @@ type CreateWorkItemInput struct {
 	Objective         string
 	Route             string
 	Blueprint         string
+	DualAxisReview    bool
 	IsolationMode     IsolationMode
 	DeliveryMode      DeliveryMode
 	BaselineReceiptID string
@@ -315,6 +319,7 @@ type DoneGateResult struct {
 
 // ExecutionReceipt is an immutable record of an actually executed local command.
 type ExecutionReceipt struct {
+	TreeHash      string                `json:"treeHash,omitempty"`
 	ID            string                `json:"id"` // receipt:<id>
 	WorkItemID    string                `json:"workItemId,omitempty"`
 	NodeID        string                `json:"nodeId,omitempty"`

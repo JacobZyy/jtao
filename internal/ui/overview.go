@@ -104,8 +104,51 @@ type WorkItemDepProgress struct {
 	Reason        string `json:"reason,omitempty"`
 }
 
+// StandardsSummary counts review findings separately from the quantitative check.
+type StandardsSummary struct {
+	Hard        int                 `json:"hard"`
+	Judgement   int                 `json:"judgement"`
+	CheckStatus workflow.NodeStatus `json:"checkStatus,omitempty"`
+}
+
+func qualityBadges(nodes []workflow.TaskNode) (*StandardsSummary, string) {
+	var summary StandardsSummary
+	var verdict string
+	for _, n := range nodes {
+		if spec := n.VerifySpec; spec != nil && filepath.Base(spec.Command) == "jtao" && len(spec.Args) >= 2 && spec.Args[0] == "standards" && spec.Args[1] == "check" {
+			summary.CheckStatus = n.Status
+		}
+		if n.NodeKind != workflow.NodeKindReview || n.Handoff == nil {
+			continue
+		}
+		if n.Handoff.ReviewVerdict == nil {
+			continue
+		}
+		review := *n.Handoff.ReviewVerdict
+		if review.Validate() != nil {
+			continue
+		}
+		if verdict != "changes-requested" {
+			verdict = review.Verdict
+		}
+		for _, finding := range review.Standards {
+			if finding.Severity == "hard" {
+				summary.Hard++
+			} else {
+				summary.Judgement++
+			}
+		}
+	}
+	if verdict == "" && summary.CheckStatus == "" {
+		return nil, ""
+	}
+	return &summary, verdict
+}
+
 // WorkItemProgress summarizes one WorkItem's progress and its DAG nodes.
 type WorkItemProgress struct {
+	StandardsSummary     *StandardsSummary       `json:"standardsSummary,omitempty"`
+	ReviewVerdict        string                  `json:"reviewVerdict,omitempty"`
 	ID                   string                  `json:"id"`
 	Title                string                  `json:"title"`
 	Objective            string                  `json:"objective,omitempty"`
@@ -595,7 +638,9 @@ func buildWorkItemProgress(
 	if originClient != "t3code" {
 		transcriptPath = resolveAntigravityTranscript(detail.OriginSessionID)
 	}
+	standards, verdict := qualityBadges(detail.Nodes)
 	out := WorkItemProgress{
+		StandardsSummary: standards, ReviewVerdict: verdict,
 		ID:                   detail.ID,
 		Title:                detail.Title,
 		Objective:            strings.TrimSpace(detail.Objective),

@@ -1,0 +1,160 @@
+package standards
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"maps"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+func sortedKeys(m counts) []string { return slices.Sorted(maps.Keys(m)) }
+
+func git(ctx context.Context, root string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	out, err := cmd.Output()
+	if exit, ok := err.(*exec.ExitError); ok {
+		return "", fmt.Errorf("git %s: %s", args[0], strings.TrimSpace(string(exit.Stderr)))
+	}
+	return string(out), err
+}
+
+func repository(ctx context.Context, dir string) (string, error) {
+	root, err := git(ctx, dir, "rev-parse", "--show-toplevel")
+	if err != nil && (strings.Contains(err.Error(), "not a git repository") || strings.Contains(err.Error(), "must be run in a work tree")) {
+		return "", nil
+	}
+	return strings.TrimSuffix(root, "\n"), err
+}
+
+func changedFiles(ctx context.Context, root string) (map[string]bool, error) {
+	changed := map[string]bool{}
+	// Separate index and worktree diffs also work before the initial commit.
+	for _, args := range [][]string{{"diff", "--cached", "--no-renames", "--name-only", "-z"}, {"diff", "--no-renames", "--name-only", "-z"}} {
+		out, err := git(ctx, root, args...)
+		if err != nil {
+			return nil, err
+		}
+		for _, file := range strings.Split(out, "\x00") {
+			if file == "" {
+				continue
+			}
+			changed[file] = true
+			for dir := path.Dir(file); ; dir = path.Dir(dir) {
+				changed[dir] = true
+				if dir == "." {
+					break
+				}
+			}
+		}
+	}
+	return changed, nil
+}
+
+func source(file string) bool {
+	switch strings.ToLower(path.Ext(file)) {
+	case ".go", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts", ".py", ".pyi", ".rs", ".java", ".kt", ".kts", ".scala", ".c", ".cc", ".cpp", ".h", ".hpp", ".cs", ".swift", ".rb", ".php", ".lua", ".sh", ".bash", ".vue", ".svelte", ".css", ".scss", ".html", ".sql", ".dart", ".ex", ".exs", ".zig":
+		return true
+	}
+	return false
+}
+
+func measure(ctx context.Context, root string, layers []string, changed bool) (snapshot, error) {
+	out, err := git(ctx, root, "ls-files", "-z")
+	if err != nil {
+		return nil, err
+	}
+	var scope map[string]bool
+	if changed {
+		scope, err = changedFiles(ctx, root)
+		if err != nil {
+			return nil, err
+		}
+	}
+	data := snapshot{directories: {}, lines: {}, duplicates: {}, reverse: {}}
+	entries := map[string]bool{}
+	var files []string
+	targets := map[string]bool{}
+	for _, file := range strings.Split(out, "\x00") {
+		if file == "" {
+			continue
+		}
+		for child := file; child != "." && !entries[child]; child = path.Dir(child) {
+			entries[child] = true
+			parent := path.Dir(child)
+			if !changed || scope[parent] {
+				data[directories][parent]++
+			}
+		}
+		if source(file) {
+			files = append(files, file)
+			if !changed || scope[file] {
+				targets[file] = true
+			}
+		}
+	}
+	if len(targets) == 0 {
+		return data, nil
+	}
+	module, err := modulePath(root, layers)
+	if err != nil {
+		return nil, err
+	}
+	index := newIndex()
+	// Index only windows of interest, then probe unchanged files for matches.
+	for _, file := range files {
+		if !targets[file] {
+			continue
+		}
+		body, err := read(root, file)
+		if err != nil {
+			return nil, err
+		}
+		n := bytes.Count(body, []byte{'\n'})
+		if len(body) > 0 && body[len(body)-1] != '\n' {
+			n++
+		}
+		data[lines][file] = n
+		index.add(file, body, true)
+		if len(layers) > 0 {
+			n, err := reverseCount(file, body, module, layers)
+			if err != nil {
+				return nil, err
+			}
+			data[reverse][file] = n
+		}
+	}
+	if changed && len(index.windows) > 0 {
+		for _, file := range files {
+			if targets[file] {
+				continue
+			}
+			body, err := read(root, file)
+			if err != nil {
+				return nil, err
+			}
+			index.add(file, body, false)
+		}
+	}
+	data[duplicates] = index.counts()
+	return data, nil
+}
+
+func read(root, file string) ([]byte, error) {
+	name := filepath.Join(root, file)
+	info, err := os.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%q is not a regular source file", file)
+	}
+	return os.ReadFile(name)
+}

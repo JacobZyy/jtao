@@ -38,6 +38,7 @@ func (r verificationResult) environmentError() bool {
 
 func (v *hostVerification) store(ctx context.Context, ws string, rec runner.ReceiptRecord) (string, error) {
 	stored, err := v.workflow.RecordReceipt(ctx, ws, workflow.ExecutionReceipt{
+		TreeHash:   rec.TreeHash,
 		WorkItemID: rec.WorkItemID, NodeID: rec.NodeID, RunID: rec.RunID,
 		Command: rec.Command, Args: rec.Args, EnvSHA256: rec.EnvSHA256, Cwd: rec.Cwd,
 		ExitCode: rec.ExitCode, TimedOut: rec.TimedOut, DurationMs: rec.DurationMs,
@@ -132,6 +133,20 @@ func (v *hostVerification) run(ctx context.Context, node *workflow.TaskNode) (ve
 // Rebase verification can run an upstream node's command under the gate's
 // claim. A repair in that case belongs to the upstream node for diagnosis.
 func (v *hostVerification) runForClaim(ctx context.Context, node, claim *workflow.TaskNode) (verificationResult, error) {
+	result, err := v.runCommand(ctx, node, claim)
+	if err == nil && node.NodeKind == workflow.NodeKindVerify && result.FailureKind == verifyenv.Business {
+		ws := v.input.WorkspaceRoot
+		if detail, e := v.workflow.GetWorkItem(ctx, ws, v.input.WorkItemID); e == nil && detail != nil {
+			compared := v.workflow.CompareBaseline(ctx, ws, detail.BaselineReceiptID, *node.VerifySpec, result.ReceiptVerifyResult)
+			if compared.Reason != result.Reason {
+				v.findings = append(v.findings, compared.Reason)
+			}
+			result.ReceiptVerifyResult = compared
+		}
+	}
+	return result, err
+}
+func (v *hostVerification) runCommand(ctx context.Context, node, claim *workflow.TaskNode) (verificationResult, error) {
 	original := *node.VerifySpec
 	first, err := v.execute(ctx, node.ID, original)
 	if err != nil || !first.FailureKind.Repairable() {

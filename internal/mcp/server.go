@@ -346,6 +346,7 @@ type workDependencyArg struct {
 }
 
 type workCreateArgs struct {
+	DualAxisReview  bool                   `json:"dual_axis_review,omitempty" jsonschema:"Enable standards and specification review for feature, bugfix or refactor"`
 	WorkspaceRoot   string                 `json:"workspace_root,omitempty" jsonschema:"Absolute path to project workspace"`
 	ID              string                 `json:"id,omitempty" jsonschema:"Canonical slug ID"`
 	Title           string                 `json:"title" jsonschema:"WorkItem title"`
@@ -511,6 +512,7 @@ func registerWorkflowTools(srv *mcp.Server, cfg Config) {
 			Title:           in.Title,
 			Objective:       in.Objective,
 			Blueprint:       in.Blueprint,
+			DualAxisReview:  in.DualAxisReview,
 			IsolationMode:   policy.IsolationMode,
 			DeliveryMode:    policy.DeliveryMode,
 			OriginClient:    originClient,
@@ -619,6 +621,7 @@ func registerWorkflowTools(srv *mcp.Server, cfg Config) {
 		exec := runner.ReceiptExecutor{
 			Sink: func(rctx context.Context, root string, rec runner.ReceiptRecord) (string, error) {
 				stored, err := cfg.Workflow.RecordReceipt(rctx, root, workflow.ExecutionReceipt{
+					TreeHash:      rec.TreeHash,
 					WorkItemID:    rec.WorkItemID,
 					NodeID:        rec.NodeID,
 					RunID:         rec.RunID,
@@ -685,15 +688,15 @@ type soloStartArgs struct {
 }
 
 type teamStartArgs struct {
-	WorkspaceRoot string `json:"workspace_root,omitempty" jsonschema:"Absolute path to project workspace"`
-	WorkItemID    string `json:"work_item_id,omitempty" jsonschema:"WorkItem ID (defaults to active WorkItem)"`
-	Provider      string `json:"provider,omitempty" jsonschema:"Agent CLI provider: codex (default) | claude"`
+	WorkspaceRoot     string `json:"workspace_root,omitempty" jsonschema:"Absolute path to project workspace"`
+	WorkItemID        string `json:"work_item_id,omitempty" jsonschema:"WorkItem ID (defaults to active WorkItem)"`
+	Provider          string `json:"provider,omitempty" jsonschema:"Agent CLI provider: codex (default) | claude"`
 	Concurrency       int    `json:"concurrency,omitempty" jsonschema:"Max concurrent agent nodes (default: 3)"`
 	IgnoreConcurrency bool   `json:"ignore_concurrency,omitempty" jsonschema:"Bypass global/per-workspace execution concurrency limits"`
-	UseWorktree   bool   `json:"use_worktree,omitempty" jsonschema:"Isolate editable nodes in dedicated git worktrees"`
-	BaseRef       string `json:"base_ref,omitempty" jsonschema:"When use_worktree is true, this Git ref sets only the starting commit of each worktree (default: HEAD). merge_and_push and local_only still integrate into primary HEAD on the currently checked-out branch."`
-	Snapshot      bool   `json:"snapshot,omitempty" jsonschema:"Capture pre-mutation git snapshot before editable nodes"`
-	TimeoutSec    int    `json:"timeout_sec,omitempty" jsonschema:"Per-node timeout in seconds (default: 900)"`
+	UseWorktree       bool   `json:"use_worktree,omitempty" jsonschema:"Isolate editable nodes in dedicated git worktrees"`
+	BaseRef           string `json:"base_ref,omitempty" jsonschema:"When use_worktree is true, this Git ref sets only the starting commit of each worktree (default: HEAD). merge_and_push and local_only still integrate into primary HEAD on the currently checked-out branch."`
+	Snapshot          bool   `json:"snapshot,omitempty" jsonschema:"Capture pre-mutation git snapshot before editable nodes"`
+	TimeoutSec        int    `json:"timeout_sec,omitempty" jsonschema:"Per-node timeout in seconds (default: 900)"`
 }
 
 type schedulerStatusArgs struct {
@@ -782,16 +785,16 @@ func registerSchedulerTools(srv *mcp.Server, cfg Config) {
 			return nil, scheduler.BackgroundStartResult{}, err
 		}
 		res, err := scheduler.StartBackgroundTeam(ctx, cfg.Workflow, scheduler.BackgroundTeamInput{
-			WorkspaceRoot: ws,
-			WorkItemID:    in.WorkItemID,
-			Provider:      in.Provider,
+			WorkspaceRoot:     ws,
+			WorkItemID:        in.WorkItemID,
+			Provider:          in.Provider,
 			Concurrency:       in.Concurrency,
 			IgnoreConcurrency: in.IgnoreConcurrency,
-			UseWorktree:   in.UseWorktree,
-			BaseRef:       in.BaseRef,
-			Snapshot:      in.Snapshot,
-			TimeoutSec:    in.TimeoutSec,
-			BinaryPath:    cfg.BinaryPath,
+			UseWorktree:       in.UseWorktree,
+			BaseRef:           in.BaseRef,
+			Snapshot:          in.Snapshot,
+			TimeoutSec:        in.TimeoutSec,
+			BinaryPath:        cfg.BinaryPath,
 		})
 		return nil, res, err
 	})

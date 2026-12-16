@@ -232,6 +232,7 @@ func (s *TeamService) RetryBlocked(ctx context.Context, in TeamRetryInput) (Team
 				OwnedPathPrefixes: n.OwnedPathPrefixes,
 				Status:            "done",
 				Seeded:            true,
+				Worktree:          prior.TeamWorktrees[n.ID],
 				FilesTouched:      t.FilesTouched,
 				ReceiptIDs:        t.ReceiptIDs,
 				Handoff:           n.Handoff,
@@ -360,6 +361,13 @@ func (s *TeamService) runWithSeeds(ctx context.Context, in TeamRunInput, seeds m
 		sessionID, _ = s.Memory.EnsureSession(ctx, in.WorkspaceRoot, run.ID, provider, detail.Objective, detail.ID)
 	}
 
+	baseTree, err := freezeBase(ctx, db, in.WorkspaceRoot, detail.ID, nil)
+	if err != nil {
+		run.Status, run.SummaryText = "blocked", err.Error()
+		_ = updateRun(context.WithoutCancel(ctx), db, run)
+		return TeamRunResult{Run: run}, err
+	}
+	scope := reviewScope{root: in.WorkspaceRoot, base: baseTree, objective: detail.Objective, edges: detail.Edges}
 	depsByNode := make(map[string][]string, len(detail.Nodes))
 	nodeByID := make(map[string]workflow.TaskNode, len(detail.Nodes))
 	for _, n := range detail.Nodes {
@@ -456,8 +464,9 @@ func (s *TeamService) runWithSeeds(ctx context.Context, in TeamRunInput, seeds m
 					upstream = append(upstream, completed[depID])
 				}
 
+				nodeScope, ancestors := scope.ancestors(id, depsByNode, detail.Nodes, completed)
 				go func(n workflow.TaskNode, deps []TeamNodeRun, iteration int) {
-					res := s.executeTeamNode(ctx, db, &claimMu, in, run.ID, sessionID, ag, n, deps, iteration, in.UseWorktree || autoWorktree)
+					res := s.executeTeamNode(ctx, db, &claimMu, in, run.ID, sessionID, ag, n, deps, iteration, in.UseWorktree || autoWorktree, nodeScope, ancestors)
 					doneCh <- doneEvent{nodeID: n.ID, result: res}
 				}(node, upstream, iterNum)
 			}
@@ -588,6 +597,8 @@ func (s *TeamService) executeTeamNode(
 	upstream []TeamNodeRun,
 	iteration int,
 	useWorktreeForEditable bool,
+	scope reviewScope,
+	ancestors []workflow.TaskNode,
 ) TeamNodeRun {
 	start := time.Now()
 	base := TeamNodeRun{
@@ -650,7 +661,7 @@ func (s *TeamService) executeTeamNode(
 		}
 
 		claimMu.Lock()
-		adv, advErr := s.Workflow.SubmitNodeResult(ctx, workflow.SubmitNodeResultInput{
+		submission := workflow.SubmitNodeResultInput{
 			WorkspaceRoot:  in.WorkspaceRoot,
 			WorkItemID:     in.WorkItemID,
 			NodeID:         node.ID,
@@ -660,7 +671,14 @@ func (s *TeamService) executeTeamNode(
 			ReceiptID:      receiptID,
 			EvidenceRefs:   refs,
 			Handoff:        handoff,
-		})
+		}
+		var adv workflow.AdvanceNodeResult
+		var advErr error
+		if node.NodeKind == workflow.NodeKindReview && base.AutoCompleted {
+			adv, advErr = s.Workflow.SkipReviewNode(ctx, submission, scope.base)
+		} else {
+			adv, advErr = s.Workflow.SubmitNodeResult(ctx, submission)
+		}
 		if advErr == nil && status == "done" && adv.Decision != workflow.DecisionContinue && adv.Decision != workflow.DecisionCompleted {
 			advErr = fmt.Errorf("%s", adv.Reason)
 		}
@@ -674,6 +692,9 @@ func (s *TeamService) executeTeamNode(
 				handoff.Status = "blocked"
 				handoff.Blockers = append(handoff.Blockers, rejectReason)
 			}
+		}
+		if base.Status == "done" && handoff != nil && handoff.Status == "skipped" {
+			base.Status = "skipped"
 		}
 		turn.PhaseState = "completed"
 		turn.Outcome = outcome
@@ -690,6 +711,16 @@ func (s *TeamService) executeTeamNode(
 	}
 
 	execCwd := in.WorkspaceRoot
+	if len(scope.writers) > 0 && (node.NodeKind == workflow.NodeKindReview || node.NodeKind == workflow.NodeKindMergeGate) {
+		tree, err := runner.ScopedTree(scope.root, scope.writers[0].InitialHead)
+		if err != nil {
+			return finishAndSubmit("blocked", "blocked", err.Error(), nil, nil, nil, OutcomeBlocked, "runtime-error")
+		}
+		scope.base = tree
+	}
+	if len(scope.writers) == 1 && (node.NodeKind == workflow.NodeKindReview || node.NodeKind == workflow.NodeKindVerify || node.NodeKind == workflow.NodeKindMergeGate) {
+		execCwd = scope.writers[0].Path
+	}
 	var wtHandle *runner.WorktreeHandle
 	// Even deterministic merge gates and automatic reviews must satisfy
 	// their VerifySpec with an actual host receipt.
@@ -697,7 +728,10 @@ func (s *TeamService) executeTeamNode(
 		var receiptIDs []string
 		var failureClass string
 		submitStatus := handoff.Status
-		if handoff.Status == "pass" && node.VerifySpec != nil {
+		if handoff.Status == "skipped" {
+			submitStatus = "pass"
+		}
+		if submitStatus == "pass" && node.VerifySpec != nil {
 			verify := hostVerification{
 				workflow: s.Workflow, agent: ag, timeout: in.TurnTimeout, offload: s.offloadHook(),
 				input: runner.ReceiptExecInput{
@@ -729,7 +763,7 @@ func (s *TeamService) executeTeamNode(
 
 		finalStatus := "done"
 		outcome := OutcomeSuccess
-		if handoff.Status != "pass" {
+		if submitStatus != "pass" {
 			finalStatus = "blocked"
 			outcome = OutcomeBlocked
 		}
@@ -739,6 +773,16 @@ func (s *TeamService) executeTeamNode(
 	// 1. Merge-gate ownership checks are deterministic.
 	if node.NodeKind == workflow.NodeKindMergeGate {
 		gate := EvaluateMergeGate(node.ParallelGroup, upstream)
+		if gate.OK && scope.base != "" {
+			tree, err := scope.current()
+			if err == nil {
+				err = checkApprovals(ancestors, tree, scope.edges)
+			}
+			if err != nil {
+				gate.OK = false
+				gate.Question = err.Error()
+			}
+		}
 		base.MergeGate = &gate
 		handoff := &workflow.NodeHandoff{
 			Status:       condStatus(gate.OK, "pass", "blocked"),
@@ -763,6 +807,25 @@ func (s *TeamService) executeTeamNode(
 		}
 	}
 
+	if node.NodeKind == workflow.NodeKindReview {
+		h, prompt, err := scope.prepare(node)
+		if err == nil && h.Status == "skipped" {
+			base.AutoCompleted = true
+		} else if err == nil {
+			res, e := runReviewer(ctx, ag, runner.RunTurnInput{
+				WorkspaceRoot: in.WorkspaceRoot, ExecutionCwd: execCwd, WorkItemID: in.WorkItemID,
+				UserPrompt: prompt, Timeout: in.TurnTimeout, Offload: s.offloadHook(),
+			}, h)
+			err = e
+			if res.TimedOut || res.Aborted {
+				err = fmt.Errorf("review interrupted")
+			}
+		}
+		if err != nil {
+			h = &workflow.NodeHandoff{Status: "blocked", Summary: err.Error()}
+		}
+		return verifyAndFinish(h, nil, h.Summary)
+	}
 	// 3. Read-only review auto-complete optimization when upstream produced zero file changes.
 	if shouldAutoCompleteReadOnlyReview(node, upstream) {
 		base.AutoCompleted = true
@@ -800,6 +863,14 @@ func (s *TeamService) executeTeamNode(
 	}
 
 	// 5. Build focused node prompt and execute via unified AgentRunner.
+	var verifyTree string
+	if node.NodeKind == workflow.NodeKindVerify && scope.base != "" {
+		var err error
+		verifyTree, err = runner.ScopedTree(execCwd, "")
+		if err != nil {
+			return finishAndSubmit("blocked", "blocked", err.Error(), nil, nil, nil, OutcomeBlocked, "runtime-error")
+		}
+	}
 	prompt := buildTeamNodePrompt(node, upstream)
 	turnRes, runErr := ag.RunTurn(ctx, runner.RunTurnInput{
 		WorkspaceRoot: in.WorkspaceRoot,
@@ -827,6 +898,7 @@ func (s *TeamService) executeTeamNode(
 	}
 
 	handoff := parseTeamNodeHandoff(turnRes, realTouched)
+	handoff.TreeHash = verifyTree
 	filesTouched := mergeUniqueSlice(realTouched, handoff.FilesTouched)
 
 	// Ownership guard directly on single editable node (even before any merge gate).

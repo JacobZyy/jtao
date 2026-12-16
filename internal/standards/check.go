@@ -1,0 +1,229 @@
+package standards
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+const (
+	directories = "directoryEntries"
+	lines       = "fileLines"
+	duplicates  = "duplicateLines"
+	reverse     = "reverseDependencies"
+)
+
+var rules = []string{directories, lines, duplicates, reverse}
+var defaults = map[string]int{directories: 8, lines: 400, duplicates: 0, reverse: 0}
+
+type Options struct {
+	Config                  string
+	Freeze, Strict, Changed bool
+}
+
+type policy struct {
+	Budget *int              `json:"budget,omitempty"`
+	Exempt map[string]string `json:"exempt,omitempty"`
+}
+type counts map[string]int
+type snapshot map[string]counts
+type config struct {
+	Rules     map[string]policy `json:"rules,omitempty"`
+	Layers    []string          `json:"layers,omitempty"`
+	Baselines snapshot          `json:"baselines"`
+}
+
+func load(file string, optional bool) (config, error) {
+	var c config
+	data, err := os.ReadFile(file)
+	if os.IsNotExist(err) && optional {
+		return c, nil
+	}
+	if err != nil {
+		return c, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if !json.Valid(data) || !strings.HasPrefix(strings.TrimSpace(string(data)), "{") {
+		return c, fmt.Errorf("expected JSON object in %s", file)
+	}
+	if err := dec.Decode(&c); err != nil {
+		return c, err
+	}
+	for name, p := range c.Rules {
+		if _, ok := defaults[name]; !ok || p.Budget != nil && *p.Budget < 0 {
+			return c, fmt.Errorf("invalid rule or budget: %s", name)
+		}
+		for path, reason := range p.Exempt {
+			if path == "" || strings.TrimSpace(reason) == "" {
+				return c, fmt.Errorf("%s exempt %q requires a reason", name, path)
+			}
+		}
+	}
+	for name, base := range c.Baselines {
+		if _, ok := defaults[name]; !ok {
+			return c, fmt.Errorf("unknown baseline rule %s", name)
+		}
+		for path, n := range base {
+			if path == "" || n < 0 {
+				return c, fmt.Errorf("invalid baseline for %s %q", name, path)
+			}
+		}
+	}
+	seen := map[string]bool{}
+	for _, layer := range c.Layers {
+		prefix := strings.TrimSuffix(layer, "/")
+		if strings.TrimSpace(prefix) == "" || seen[prefix] || !filepath.IsLocal(prefix) || filepath.ToSlash(filepath.Clean(prefix)) != prefix {
+			return c, fmt.Errorf("invalid layer %q", layer)
+		}
+		seen[prefix] = true
+	}
+	return c, nil
+}
+
+func (c config) save(file string) error {
+	data, err := json.MarshalIndent(c, "", "  ")
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(file)
+	if err = os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".standards-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, err = tmp.Write(append(data, '\n'))
+	closeErr := tmp.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(tmp.Name(), file)
+}
+
+type Finding struct {
+	Rule   string `json:"rule"`
+	Path   string `json:"path"`
+	Actual int    `json:"actual"`
+	Budget int    `json:"budget"`
+	Limit  int    `json:"limit"`
+	Status string `json:"status"`
+}
+type Report struct {
+	Status   string    `json:"status"`
+	Skipped  []string  `json:"skipped,omitempty"`
+	Findings []Finding `json:"findings"`
+}
+
+func (r Report) Text() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s (%d findings)", r.Status, len(r.Findings))
+	for _, s := range r.Skipped {
+		fmt.Fprintf(&b, "\nSKIP %s", s)
+	}
+	const maxLines = 20
+	for i, f := range r.Findings {
+		if i == maxLines-2-len(r.Skipped) && len(r.Findings)-i > 1 {
+			fmt.Fprintf(&b, "\n... %d more (--json for all)", len(r.Findings)-i)
+			break
+		}
+		fmt.Fprintf(&b, "\n%s %s %q actual=%d budget=%d limit=%d", f.Status, f.Rule, f.Path, f.Actual, f.Budget, f.Limit)
+	}
+	return b.String()
+}
+
+func Check(ctx context.Context, workspace string, o Options) (Report, error) {
+	if o.Freeze && o.Changed {
+		return Report{}, fmt.Errorf("cannot freeze a partial snapshot")
+	}
+	root, err := repository(ctx, workspace)
+	if err != nil {
+		return Report{}, err
+	}
+	if root == "" {
+		return Report{Status: "SKIP", Skipped: []string{"outside Git worktree"}}, nil
+	}
+	file := o.Config
+	if file == "" {
+		file = filepath.Join(root, ".jtao", "standards.json")
+	} else if !filepath.IsAbs(file) {
+		file = filepath.Join(workspace, file)
+	}
+	c, err := load(file, o.Config == "" || o.Freeze)
+	if err != nil {
+		return Report{}, err
+	}
+	data, err := measure(ctx, root, c.Layers, o.Changed)
+	if err != nil {
+		return Report{Status: "measure-error"}, fmt.Errorf("measure-error: %w", err)
+	}
+	r, next := evaluate(c, data, o.Strict)
+	if r.Status == "FAIL" {
+		return r, fmt.Errorf("standards violation")
+	}
+	if o.Freeze {
+		c.Baselines = next
+		if err = c.save(file); err != nil {
+			return Report{}, err
+		}
+		r.Status = "FROZEN"
+	}
+	return r, nil
+}
+
+// A missing snapshot means discovery. An empty snapshot enforces all budgets.
+func evaluate(c config, data snapshot, strict bool) (Report, snapshot) {
+	r := Report{Status: "PASS", Findings: []Finding{}}
+	discovery := c.Baselines == nil && !strict
+	if discovery {
+		r.Status = "STOCK"
+	}
+	next := snapshot{}
+	for _, name := range rules {
+		if name == reverse && len(c.Layers) == 0 {
+			r.Skipped = append(r.Skipped, name+" (layers undeclared)")
+			continue
+		}
+		p := c.Rules[name]
+		budget := defaults[name]
+		if p.Budget != nil {
+			budget = *p.Budget
+		}
+		for _, path := range sortedKeys(data[name]) {
+			n := data[name][path]
+			if n <= budget || p.Exempt[path] != "" {
+				continue
+			}
+			limit := max(budget, c.Baselines[name][path])
+			status := "BASELINE"
+			if discovery {
+				status = "STOCK"
+			} else if n > limit {
+				status = "VIOLATION"
+				r.Status = "FAIL"
+			}
+			r.Findings = append(r.Findings, Finding{name, path, n, budget, limit, status})
+			if next[name] == nil {
+				next[name] = counts{}
+			}
+			next[name][path] = n
+		}
+	}
+	// Keep regressions visible even when the text report is truncated.
+	if r.Status == "FAIL" {
+		slices.SortStableFunc(r.Findings, func(a, b Finding) int {
+			return strings.Compare(b.Status, a.Status)
+		})
+	}
+	return r, next
+}

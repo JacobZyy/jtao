@@ -430,3 +430,31 @@ func TestRebaseVerificationRejectsInvalidRepairWithoutBusinessRetry(t *testing.T
 		t.Fatalf("unexpected advance %+v, %v", adv, err)
 	}
 }
+
+func TestSoloBaselineFailuresPassFinalVerify(t *testing.T) {
+	ws := t.TempDir()
+	wf := workflow.NewService()
+	defer wf.Close()
+	const failure = `{"Action":"fail","Package":"pkg","Test":"TestOld"}`
+	spec := workflow.VerifyCommandSpec{Command: "sh", Args: []string{"-c", `echo '` + failure + `'; exit 1`}}
+	ctx := t.Context()
+	base, err := wf.RecordReceipt(ctx, ws, workflow.ExecutionReceipt{Command: spec.Command, Args: spec.Args, Cwd: ws, ExitCode: 1, OutputExcerpt: failure, EnvSHA256: verifyenv.Digest(nil)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	item, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{WorkspaceRoot: ws, Title: "verify", BaselineReceiptID: base.ID, BaselineSpec: &spec, Nodes: []workflow.TaskNode{{NodeKind: workflow.NodeKindVerify, ID: "verify", Title: "check", VerifySpec: &spec}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := (&SoloService{Workflow: wf}).Run(ctx, SoloRunInput{WorkspaceRoot: ws, WorkItemID: item.ID, MaxIterations: 1, RunnerOverride: stubAgentRunner{fn: func(context.Context, runner.RunTurnInput) (runner.RunTurnResult, error) {
+		t.Fatal("unexpected agent turn")
+		return runner.RunTurnResult{}, nil
+	}}})
+	if err != nil || result.Run.Status != "done" {
+		t.Fatal(result, err)
+	}
+	node := verifiedNode(t, wf, ws, item.ID)
+	if node.RetryCount != 0 || node.Handoff == nil || !strings.Contains(node.Handoff.Summary, "TestOld") {
+		t.Fatal(node)
+	}
+}

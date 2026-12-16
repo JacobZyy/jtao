@@ -168,7 +168,7 @@ func ensureWorkItemPolicyColumns(ctx context.Context, db *sql.DB) error {
 }
 
 func ensureReceiptColumns(ctx context.Context, db *sql.DB) error {
-	for _, column := range []string{"exec_error", "env_sha256", "failure_kind"} {
+	for _, column := range []string{"exec_error", "env_sha256", "failure_kind", "tree_hash"} {
 		if err := ensureTableColumn(ctx, db, "execution_receipts", column, "TEXT NOT NULL DEFAULT ''"); err != nil {
 			return err
 		}
@@ -326,6 +326,7 @@ CREATE TABLE IF NOT EXISTS execution_receipts (
   failure_kind   TEXT NOT NULL DEFAULT '',
   artifact_ref   TEXT NOT NULL DEFAULT '',
   exec_error     TEXT NOT NULL DEFAULT '',
+  tree_hash      TEXT NOT NULL DEFAULT '',
   created_at     TEXT NOT NULL
 );
 
@@ -344,6 +345,8 @@ CREATE TABLE IF NOT EXISTS command_repairs (
   governance_id       TEXT REFERENCES work_items(id)
 );
 CREATE INDEX IF NOT EXISTS idx_repairs_governance ON command_repairs(repository, fingerprint, governance_id);
+
+CREATE TABLE IF NOT EXISTS review_bases (work_item_id TEXT PRIMARY KEY REFERENCES work_items(id) ON DELETE CASCADE, base_tree TEXT NOT NULL);
 
 CREATE TABLE IF NOT EXISTS runs (
   id                TEXT PRIMARY KEY,
