@@ -6,6 +6,9 @@ import "strings"
 type Outcome string
 
 const (
+	FailureReviewChanges = "review-changes-requested"
+	FailureVerify        = "verify-failed"
+
 	OutcomeSuccess    Outcome = "success"
 	OutcomeNoop       Outcome = "noop"
 	OutcomeBlocked    Outcome = "blocked"
@@ -17,17 +20,17 @@ const (
 
 // TurnConsequence is the single owner for mapping an Outcome to all control-plane effects.
 type TurnConsequence struct {
-	AllowMaterial      bool
-	DefaultFailure     string
-	BackoffAction      func(failureClass string) string
-	RunStatus          func(shouldStop bool) string
-	OverridesFailGate  bool
-	ResetsBackoff      bool
-	CadenceClass       string // active_work | monitor_wait | human_gate
-	StopByDefault      bool
-	RequiresOperator   bool
-	CountsAsNoopPoll   bool
-	TerminatesCleanly  bool
+	AllowMaterial     bool
+	DefaultFailure    string
+	BackoffAction     func(failureClass string) string
+	RunStatus         func(shouldStop bool) string
+	OverridesFailGate bool
+	ResetsBackoff     bool
+	CadenceClass      string // active_work | monitor_wait | human_gate
+	StopByDefault     bool
+	RequiresOperator  bool
+	CountsAsNoopPoll  bool
+	TerminatesCleanly bool
 }
 
 // SelfReport is the typed S-channel declaration emitted by the agent.

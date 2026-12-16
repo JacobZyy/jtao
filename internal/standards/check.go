@@ -181,7 +181,11 @@ func Check(ctx context.Context, workspace string, o Options) (Report, error) {
 	if err != nil {
 		return Report{}, err
 	}
-	data, err := measure(ctx, root, c.Layers, c.Exclude, o.Changed)
+	var output string
+	if o.Freeze && o.Config != "" {
+		output = file
+	}
+	data, err := measure(ctx, root, c.Layers, c.Exclude, o.Changed, output)
 	if err != nil {
 		return Report{Status: "measure-error"}, fmt.Errorf("measure-error: %w", err)
 	}

@@ -38,13 +38,22 @@ func repository(ctx context.Context, dir string) (string, error) {
 func changedFiles(ctx context.Context, root string, exclude []string) (map[string]bool, error) {
 	changed := map[string]bool{}
 	// Separate index and worktree diffs also work before the initial commit.
-	for _, args := range [][]string{{"diff", "--cached", "--diff-filter=d", "--no-renames", "--name-only", "-z"}, {"diff", "--diff-filter=d", "--no-renames", "--name-only", "-z"}} {
-		out, err := git(ctx, root, args...)
+	// Exclude .jtao/ runtime state only during untracked discovery; tracked files under .jtao/ stay in scope.
+	queries := []struct {
+		args        []string
+		excludeJtao bool
+	}{
+		{args: []string{"ls-files", "--others", "--exclude-standard", "-z"}, excludeJtao: true},
+		{args: []string{"diff", "--cached", "--diff-filter=d", "--no-renames", "--name-only", "-z"}, excludeJtao: false},
+		{args: []string{"diff", "--diff-filter=d", "--no-renames", "--name-only", "-z"}, excludeJtao: false},
+	}
+	for _, q := range queries {
+		out, err := git(ctx, root, q.args...)
 		if err != nil {
 			return nil, err
 		}
 		for _, file := range strings.Split(out, "\x00") {
-			if file == "" || excluded(file, exclude) {
+			if file == "" || excluded(file, exclude) || (q.excludeJtao && strings.HasPrefix(file, ".jtao/")) {
 				continue
 			}
 			changed[file] = true
@@ -101,8 +110,12 @@ func excluded(file string, patterns []string) bool {
 	return false
 }
 
-func measure(ctx context.Context, root string, layers, exclude []string, changed bool) (snapshot, error) {
-	out, err := git(ctx, root, "ls-files", "-z")
+func measure(ctx context.Context, root string, layers, exclude []string, changed bool, freezeOutput string) (snapshot, error) {
+	trackedOut, err := git(ctx, root, "ls-files", "--cached", "-z")
+	if err != nil {
+		return nil, err
+	}
+	untrackedOut, err := git(ctx, root, "ls-files", "--others", "--exclude-standard", "-z")
 	if err != nil {
 		return nil, err
 	}
@@ -115,22 +128,10 @@ func measure(ctx context.Context, root string, layers, exclude []string, changed
 	}
 	data := snapshot{directories: {}, lines: {}, duplicates: {}, reverse: {}}
 	entries := map[string]bool{}
+	seenFiles := map[string]bool{}
 	var files []string
 	targets := map[string]bool{}
-	for _, file := range strings.Split(out, "\x00") {
-		if file == "" || excluded(file, exclude) {
-			continue
-		}
-		info, err := os.Lstat(filepath.Join(root, file))
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		if !info.Mode().IsRegular() {
-			continue
-		}
+	countEntry := func(file string) {
 		for child := file; child != "." && !entries[child]; child = path.Dir(child) {
 			entries[child] = true
 			parent := path.Dir(child)
@@ -138,12 +139,59 @@ func measure(ctx context.Context, root string, layers, exclude []string, changed
 				data[directories][parent]++
 			}
 		}
-		if source(file) {
-			files = append(files, file)
-			if !changed || scope[file] {
-				targets[file] = true
+	}
+	// Include the directory entry about to be created by --freeze so a
+	// subsequent check observes the same baseline, even for a custom config.
+	if freezeOutput != "" {
+		abs, err := filepath.Abs(freezeOutput)
+		if err != nil {
+			return nil, err
+		}
+		if dir, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
+			abs = filepath.Join(dir, filepath.Base(abs))
+		}
+		if rel, err := filepath.Rel(root, abs); err == nil && filepath.IsLocal(rel) && !excluded(filepath.ToSlash(rel), exclude) && !strings.HasPrefix(filepath.ToSlash(rel), ".jtao/") {
+			cmd := exec.CommandContext(ctx, "git", "check-ignore", "-q", "--", rel)
+			cmd.Dir = root
+			if err := cmd.Run(); err != nil {
+				if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 {
+					return nil, err
+				}
+				countEntry(filepath.ToSlash(rel))
 			}
 		}
+	}
+	addDiscovered := func(out string, excludeJtao bool) error {
+		for _, file := range strings.Split(out, "\x00") {
+			if file == "" || excluded(file, exclude) || seenFiles[file] || (excludeJtao && strings.HasPrefix(file, ".jtao/")) {
+				continue
+			}
+			info, err := os.Lstat(filepath.Join(root, file))
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if !info.Mode().IsRegular() {
+				continue
+			}
+			seenFiles[file] = true
+			countEntry(file)
+			if source(file) {
+				files = append(files, file)
+				if !changed || scope[file] {
+					targets[file] = true
+				}
+			}
+		}
+		return nil
+	}
+	if err := addDiscovered(trackedOut, false); err != nil {
+		return nil, err
+	}
+	if err := addDiscovered(untrackedOut, true); err != nil {
+		return nil, err
 	}
 	if len(targets) == 0 {
 		return data, nil

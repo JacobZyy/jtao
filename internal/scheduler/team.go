@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"os"
 	"os/exec"
 	"sort"
 	"strings"
@@ -11,12 +12,13 @@ import (
 	"time"
 
 	"github.com/JacobZyy/jtao/internal/runner"
+	"github.com/JacobZyy/jtao/internal/verifyenv"
 	"github.com/JacobZyy/jtao/internal/workflow"
 )
 
 const (
-	defaultTeamConcurrency       = 3
-	unstableBlockedRunThreshold  = 2
+	defaultTeamConcurrency      = 3
+	unstableBlockedRunThreshold = 2
 )
 
 // TeamRunInput configures a multi-role concurrent DAG execution on a WorkItem.
@@ -26,9 +28,9 @@ type TeamRunInput struct {
 	RunID               string // Optional pre-allocated Run ID (auto-generated if empty)
 	Provider            string // codex | claude
 	Concurrency         int
-	IgnoreConcurrency   bool   // Bypass global/per-workspace execution concurrency limits
-	UseWorktree         bool   // Isolate every editable node in its own git worktree
-	DisableAutoWorktree bool   // Opt out of automatic worktree isolation for parallel writers
+	IgnoreConcurrency   bool // Bypass global/per-workspace execution concurrency limits
+	UseWorktree         bool // Isolate every editable node in its own git worktree
+	DisableAutoWorktree bool // Opt out of automatic worktree isolation for parallel writers
 	BaseRef             string
 	PreMutationSnapshot bool
 	TurnTimeout         time.Duration
@@ -37,17 +39,17 @@ type TeamRunInput struct {
 
 // TeamRetryInput retries only blocked/failed nodes from a prior Team run.
 type TeamRetryInput struct {
-	WorkspaceRoot  string
-	RunID          string // Prior Team Run ID to retry
-	NextRunID      string // Optional pre-allocated ID for the newly spawned retry run
-	Provider       string
+	WorkspaceRoot     string
+	RunID             string // Prior Team Run ID to retry
+	NextRunID         string // Optional pre-allocated ID for the newly spawned retry run
+	Provider          string
 	Concurrency       int
 	IgnoreConcurrency bool
 	UseWorktree       bool
-	Force          bool // Override instability guard after repeated blocked runs
-	DryRun         bool
-	TurnTimeout    time.Duration
-	RunnerOverride runner.AgentRunner
+	Force             bool // Override instability guard after repeated blocked runs
+	DryRun            bool
+	TurnTimeout       time.Duration
+	RunnerOverride    runner.AgentRunner
 }
 
 // TeamPlanPreview previews DAG scheduling waves and ownership checks with zero model calls.
@@ -62,22 +64,28 @@ type TeamPlanPreview struct {
 
 // TeamNodeRun captures the execution result of a single node inside a Team run.
 type TeamNodeRun struct {
-	NodeID           string                 `json:"nodeId"`
-	NodeKind         workflow.NodeKind      `json:"nodeKind"`
-	Role             string                 `json:"role"`
-	CanEditFiles     bool                   `json:"canEditFiles"`
-	OwnedPathPrefixes []string              `json:"ownedPathPrefixes,omitempty"`
-	Status           string                 `json:"status"` // done | blocked | failed | skipped
-	AutoCompleted    bool                   `json:"autoCompleted,omitempty"`
-	Seeded           bool                   `json:"seeded,omitempty"`
-	Reason           string                 `json:"reason,omitempty"`
-	FilesTouched     []string               `json:"filesTouched,omitempty"`
-	ReceiptIDs       []string               `json:"receiptIds,omitempty"`
-	SnapshotRef      string                 `json:"snapshotRef,omitempty"`
-	Worktree         *runner.WorktreeHandle `json:"worktree,omitempty"`
-	Handoff          *workflow.NodeHandoff  `json:"handoff,omitempty"`
-	MergeGate        *MergeGateResult       `json:"mergeGate,omitempty"`
-	ElapsedMs        int64                  `json:"elapsedMs"`
+	owners            map[string]bool
+	stale             []workflow.TaskNode
+	human             bool
+	protected         bool
+	persistedStatus   workflow.NodeStatus
+	updatedAt         string
+	NodeID            string                 `json:"nodeId"`
+	NodeKind          workflow.NodeKind      `json:"nodeKind"`
+	Role              string                 `json:"role"`
+	CanEditFiles      bool                   `json:"canEditFiles"`
+	OwnedPathPrefixes []string               `json:"ownedPathPrefixes,omitempty"`
+	Status            string                 `json:"status"` // done | blocked | failed | skipped
+	AutoCompleted     bool                   `json:"autoCompleted,omitempty"`
+	Seeded            bool                   `json:"seeded,omitempty"`
+	Reason            string                 `json:"reason,omitempty"`
+	FilesTouched      []string               `json:"filesTouched,omitempty"`
+	ReceiptIDs        []string               `json:"receiptIds,omitempty"`
+	SnapshotRef       string                 `json:"snapshotRef,omitempty"`
+	Worktree          *runner.WorktreeHandle `json:"worktree,omitempty"`
+	Handoff           *workflow.NodeHandoff  `json:"handoff,omitempty"`
+	MergeGate         *MergeGateResult       `json:"mergeGate,omitempty"`
+	ElapsedMs         int64                  `json:"elapsedMs"`
 }
 
 // TeamRunResult summarizes a completed or blocked Team DAG execution.
@@ -148,7 +156,7 @@ func (s *TeamService) Plan(ctx context.Context, in TeamRunInput) (TeamPlanPrevie
 
 // Run dispatches all nodes in a WorkItem DAG concurrently using a bounded goroutine pool.
 func (s *TeamService) Run(ctx context.Context, in TeamRunInput) (TeamRunResult, error) {
-	return s.runWithSeeds(ctx, in, nil)
+	return s.runWithSeeds(ctx, in, nil, nil)
 }
 
 // RetryBlocked replays only blocked/failed nodes (and their downstream dependents) from a prior Team run,
@@ -187,9 +195,38 @@ func (s *TeamService) RetryBlocked(ctx context.Context, in TeamRetryInput) (Team
 			blockedSet[n.ID] = true
 		}
 	}
+	last := map[string]TurnRecord{}
 	for _, t := range priorTurns {
-		if t.Outcome == OutcomeBlocked || t.Outcome == OutcomeFailed {
-			blockedSet[t.NodeID] = true
+		last[t.NodeID] = t
+	}
+	replay := map[string]*teamReplay{}
+	for _, n := range detail.Nodes {
+		t := last[n.ID]
+		if blockedSet[n.ID] || t.Outcome == OutcomeHumanGate || t.Outcome == OutcomeBlocked || t.Outcome == OutcomeFailed {
+			blockedSet[n.ID] = true
+			h := n.Handoff
+			if h == nil {
+				continue
+			}
+			business := n.NodeKind == workflow.NodeKindVerify && t.FailureClass == FailureVerify
+			if n.NodeKind == workflow.NodeKindVerify && !business && len(t.ReceiptIDs) > 0 {
+				rec, e := s.Workflow.GetReceipt(ctx, in.WorkspaceRoot, t.ReceiptIDs[0])
+				business = e == nil && rec != nil && rec.FailureKind == verifyenv.Business
+			}
+			if business || (n.NodeKind == workflow.NodeKindReview && h.ReviewVerdict != nil && h.ReviewVerdict.Verdict == "changes-requested") {
+				owners, e := remediationOwners(detail.Nodes, detail.Edges, n.ID, h)
+				if e != nil {
+					return TeamRunResult{}, e
+				}
+				for owner := range owners {
+					blockedSet[owner] = true
+					if replay[owner] == nil {
+						replay[owner] = &teamReplay{}
+					}
+					replay[owner].assign(h, prior.TeamWorktrees[owner])
+				}
+				replay[n.ID] = &teamReplay{failed: h, owners: owners}
+			}
 		}
 	}
 	if len(blockedSet) == 0 {
@@ -215,7 +252,7 @@ func (s *TeamService) RetryBlocked(ctx context.Context, in TeamRetryInput) (Team
 	for _, n := range detail.Nodes {
 		nodeByID[n.ID] = n
 	}
-	for _, t := range priorTurns {
+	for _, t := range last {
 		if blockedSet[t.NodeID] {
 			continue
 		}
@@ -224,13 +261,19 @@ func (s *TeamService) RetryBlocked(ctx context.Context, in TeamRetryInput) (Team
 			continue
 		}
 		if n.Status == workflow.NodeDone || n.Status == workflow.NodeSkipped || t.Outcome == OutcomeSuccess {
+			seedStatus := "done"
+			if n.Status == workflow.NodeSkipped {
+				seedStatus = string(workflow.NodeSkipped)
+			}
 			seeds[t.NodeID] = TeamNodeRun{
+				persistedStatus:   n.Status,
+				updatedAt:         n.UpdatedAt,
 				NodeID:            n.ID,
 				NodeKind:          n.NodeKind,
 				Role:              n.Role,
 				CanEditFiles:      n.CanEditFiles,
 				OwnedPathPrefixes: n.OwnedPathPrefixes,
-				Status:            "done",
+				Status:            seedStatus,
 				Seeded:            true,
 				Worktree:          prior.TeamWorktrees[n.ID],
 				FilesTouched:      t.FilesTouched,
@@ -257,7 +300,18 @@ func (s *TeamService) RetryBlocked(ctx context.Context, in TeamRetryInput) (Team
 	}
 
 	// Reset blocked/downstream nodes in workflow.db back to pending so they can be re-claimed cleanly.
-	if err := resetNodesForRetry(ctx, db, prior.WorkItemID, blockedSet); err != nil {
+	resetExpected := make(map[string]nodeResetExpectation, len(blockedSet))
+	for id := range blockedSet {
+		n, ok := nodeByID[id]
+		if !ok {
+			return TeamRunResult{}, fmt.Errorf("blocked node %s missing from work item %s", id, prior.WorkItemID)
+		}
+		if !workflow.IsResettableNodeStatus(n.Status) || strings.TrimSpace(n.ExecutionToken) != "" {
+			return TeamRunResult{}, fmt.Errorf("node %s holds an active claim (status=%s) and cannot be reset", id, n.Status)
+		}
+		resetExpected[id] = nodeResetExpectation{Status: n.Status, UpdatedAt: n.UpdatedAt}
+	}
+	if err := resetNodesForRetry(ctx, db, prior.WorkItemID, resetExpected); err != nil {
 		return TeamRunResult{}, err
 	}
 
@@ -275,10 +329,10 @@ func (s *TeamService) RetryBlocked(ctx context.Context, in TeamRetryInput) (Team
 		UseWorktree:       in.UseWorktree,
 		TurnTimeout:       in.TurnTimeout,
 		RunnerOverride:    in.RunnerOverride,
-	}, seeds)
+	}, seeds, replay)
 }
 
-func (s *TeamService) runWithSeeds(ctx context.Context, in TeamRunInput, seeds map[string]TeamNodeRun) (TeamRunResult, error) {
+func (s *TeamService) runWithSeeds(ctx context.Context, in TeamRunInput, seeds map[string]TeamNodeRun, replay map[string]*teamReplay) (TeamRunResult, error) {
 	detail, err := s.Workflow.GetWorkItem(ctx, in.WorkspaceRoot, in.WorkItemID)
 	if err != nil {
 		return TeamRunResult{}, err
@@ -382,6 +436,14 @@ func (s *TeamService) runWithSeeds(ctx context.Context, in TeamRunInput, seeds m
 
 	completed := make(map[string]TeamNodeRun, len(detail.Nodes))
 	pending := make(map[string]workflow.TaskNode, len(detail.Nodes))
+	if replay == nil {
+		replay = map[string]*teamReplay{}
+	}
+	for _, n := range detail.Nodes {
+		if replay[n.ID] == nil {
+			replay[n.ID] = &teamReplay{}
+		}
+	}
 	seededCount := 0
 	for _, n := range detail.Nodes {
 		if seed, ok := seeds[n.ID]; ok {
@@ -391,6 +453,8 @@ func (s *TeamService) runWithSeeds(ctx context.Context, in TeamRunInput, seeds m
 		}
 		if n.Status == workflow.NodeDone || n.Status == workflow.NodeSkipped {
 			completed[n.ID] = TeamNodeRun{
+				persistedStatus:   n.Status,
+				updatedAt:         n.UpdatedAt,
 				NodeID:            n.ID,
 				NodeKind:          n.NodeKind,
 				Role:              n.Role,
@@ -415,8 +479,12 @@ func (s *TeamService) runWithSeeds(ctx context.Context, in TeamRunInput, seeds m
 	var claimMu sync.Mutex
 	iterCounter := 0
 
+	humanGate := false
+	protectedVeto := false
+	retryPending := false
 	stopDetected := false
 	stopReason := ""
+	var dispatchErr error
 	for len(pending) > 0 || inFlight > 0 {
 		if !stopDetected {
 			if ctx.Err() != nil {
@@ -429,18 +497,25 @@ func (s *TeamService) runWithSeeds(ctx context.Context, in TeamRunInput, seeds m
 		}
 
 		startedAny := false
-		if !stopDetected {
+		if !stopDetected && !retryPending && !humanGate && !protectedVeto {
+			shortCircuited, err := s.shortCircuitUnchangedReviews(ctx, db, &claimMu, in, run.ID, detail, scope, depsByNode, completed, pending, replay, &iterCounter)
+			if err != nil {
+				dispatchErr = err
+				protectedVeto = true
+			}
+			if shortCircuited {
+				humanGate = true
+			}
+		}
+		if !stopDetected && !retryPending && !humanGate && !protectedVeto {
 			// Launch all dependency-satisfied pending nodes up to concurrency bound.
 			var launchIDs []string
-			for id := range pending {
-				depsOK := true
-				for _, depID := range depsByNode[id] {
-					if _, ok := completed[depID]; !ok {
-						depsOK = false
-						break
-					}
+			wait := deferredVerifiers(pending, replay, detail.Edges)
+			for id, n := range pending {
+				if n.NodeKind == workflow.NodeKindVerify && wait[id] {
+					continue
 				}
-				if depsOK {
+				if ancestorsReady(id, depsByNode, completed) {
 					launchIDs = append(launchIDs, id)
 				}
 			}
@@ -464,9 +539,9 @@ func (s *TeamService) runWithSeeds(ctx context.Context, in TeamRunInput, seeds m
 					upstream = append(upstream, completed[depID])
 				}
 
-				nodeScope, ancestors := scope.ancestors(id, depsByNode, detail.Nodes, completed)
+				nodeScope, ancestors := scope.ancestors(replay[id].projectionID(id), depsByNode, detail.Nodes, completed)
 				go func(n workflow.TaskNode, deps []TeamNodeRun, iteration int) {
-					res := s.executeTeamNode(ctx, db, &claimMu, in, run.ID, sessionID, ag, n, deps, iteration, in.UseWorktree || autoWorktree, nodeScope, ancestors)
+					res := s.executeTeamNode(ctx, db, &claimMu, in, run.ID, sessionID, ag, n, deps, iteration, in.UseWorktree || autoWorktree, nodeScope, ancestors, *replay[n.ID])
 					doneCh <- doneEvent{nodeID: n.ID, result: res}
 				}(node, upstream, iterNum)
 			}
@@ -476,12 +551,28 @@ func (s *TeamService) runWithSeeds(ctx context.Context, in TeamRunInput, seeds m
 			ev := <-doneCh
 			inFlight--
 			completed[ev.nodeID] = ev.result
+			if ev.result.Status == "done" || ev.result.Status == "skipped" {
+				replay[ev.nodeID].failed = nil
+				replay[ev.nodeID].owners = nil
+			}
+			humanGate = humanGate || ev.result.human
+			protectedVeto = protectedVeto || ev.result.protected
+			retryPending = retryPending || len(ev.result.owners) > 0 || len(ev.result.stale) > 0
+			if inFlight == 0 && retryPending && !stopDetected && !humanGate && !protectedVeto {
+				if err := reopenTeamNodes(ctx, db, detail, completed, pending, replay); err != nil {
+					run.Status = "blocked"
+					run.SummaryText = err.Error()
+					_ = updateRun(context.WithoutCancel(ctx), db, run)
+					return TeamRunResult{Run: run}, err
+				}
+				retryPending = false
+			}
 			run.CurrentIteration = len(completed)
 			run.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
 			_ = updateRun(context.WithoutCancel(ctx), db, run)
 			continue
 		}
-		if stopDetected {
+		if stopDetected || humanGate || protectedVeto {
 			break
 		}
 		if !startedAny && len(pending) > 0 {
@@ -514,9 +605,12 @@ func (s *TeamService) runWithSeeds(ctx context.Context, in TeamRunInput, seeds m
 	}
 
 	persistCtx := context.WithoutCancel(ctx)
-	allOK := !stopDetected && len(blockedIDs) == 0 && len(pending) == 0
+	allOK := dispatchErr == nil && !stopDetected && len(blockedIDs) == 0 && len(pending) == 0
 	run.CurrentIteration = len(completed)
-	if stopDetected {
+	if dispatchErr != nil {
+		run.Status = "blocked"
+		run.SummaryText = dispatchErr.Error()
+	} else if stopDetected {
 		run.Status = "stopped"
 		run.StopRequested = true
 		if stopReason != "" {
@@ -539,6 +633,9 @@ func (s *TeamService) runWithSeeds(ctx context.Context, in TeamRunInput, seeds m
 			}
 		}
 		run.Status = "blocked"
+		if humanGate {
+			run.Status = "human-gate"
+		}
 		run.SummaryText = fmt.Sprintf("team DAG blocked on node(s): %s", strings.Join(details, "; "))
 	}
 	// All workers have returned. Serialize removals (they share Git's integration
@@ -582,7 +679,7 @@ func (s *TeamService) runWithSeeds(ctx context.Context, in TeamRunInput, seeds m
 		BlockedIDs:  blockedIDs,
 		SeededCount: seededCount,
 		FinalNote:   run.SummaryText,
-	}, nil
+	}, dispatchErr
 }
 
 func (s *TeamService) executeTeamNode(
@@ -599,6 +696,7 @@ func (s *TeamService) executeTeamNode(
 	useWorktreeForEditable bool,
 	scope reviewScope,
 	ancestors []workflow.TaskNode,
+	replay teamReplay,
 ) TeamNodeRun {
 	start := time.Now()
 	base := TeamNodeRun{
@@ -615,6 +713,7 @@ func (s *TeamService) executeTeamNode(
 	claimMu.Unlock()
 	if claimErr != nil || claimed == nil {
 		base.Status = "blocked"
+		base.protected = true
 		base.Reason = fmt.Sprintf("failed to claim node %s: %v", node.ID, claimErr)
 		return base
 	}
@@ -662,27 +761,58 @@ func (s *TeamService) executeTeamNode(
 
 		claimMu.Lock()
 		submission := workflow.SubmitNodeResultInput{
-			WorkspaceRoot:  in.WorkspaceRoot,
-			WorkItemID:     in.WorkItemID,
-			NodeID:         node.ID,
-			ExecutionToken: claimed.ExecutionToken,
-			Status:         submitStatus,
-			Summary:        reason,
-			ReceiptID:      receiptID,
-			EvidenceRefs:   refs,
-			Handoff:        handoff,
+			DisableInPlaceRetry: true,
+			WorkspaceRoot:       in.WorkspaceRoot,
+			WorkItemID:          in.WorkItemID,
+			NodeID:              node.ID,
+			ExecutionToken:      claimed.ExecutionToken,
+			Status:              submitStatus,
+			Summary:             reason,
+			ReceiptID:           receiptID,
+			EvidenceRefs:        refs,
+			Handoff:             handoff,
+		}
+		if len(base.owners) == 0 && len(base.stale) == 0 {
+			if submitStatus == "needs-input" {
+				if outcome == OutcomeBlocked {
+					outcome = OutcomeHumanGate
+				}
+				if strings.TrimSpace(failureClass) == "" {
+					failureClass = "needs-input"
+				}
+			}
+			if isProtectedTeamFailure(outcome, submitStatus, failureClass, base.protected) {
+				base.protected = true
+			}
+			if outcome == OutcomeHumanGate || submitStatus == "needs-input" {
+				base.human = true
+			}
 		}
 		var adv workflow.AdvanceNodeResult
 		var advErr error
-		if node.NodeKind == workflow.NodeKindReview && base.AutoCompleted {
+		if outcome == OutcomeHumanGate || len(base.owners) > 0 || len(base.stale) > 0 {
+			submission.Status = "needs-input"
+			base.human = base.human || outcome == OutcomeHumanGate
+			adv, advErr = s.Workflow.SubmitNodeResult(ctx, submission)
+		} else if node.NodeKind == workflow.NodeKindReview && base.AutoCompleted {
 			adv, advErr = s.Workflow.SkipReviewNode(ctx, submission, scope.base)
 		} else {
 			adv, advErr = s.Workflow.SubmitNodeResult(ctx, submission)
+		}
+		if advErr == nil {
+			base.persistedStatus = adv.Node.Status
+			base.updatedAt = adv.Node.UpdatedAt
+			if adv.Node.Handoff != nil {
+				base.Handoff = adv.Node.Handoff
+			}
 		}
 		if advErr == nil && status == "done" && adv.Decision != workflow.DecisionContinue && adv.Decision != workflow.DecisionCompleted {
 			advErr = fmt.Errorf("%s", adv.Reason)
 		}
 		if advErr != nil {
+			base.owners = nil
+			base.stale = nil
+			base.protected = true
 			rejectReason := fmt.Sprintf("workflow submit rejected: %v", advErr)
 			base.Status = "blocked"
 			base.Reason = rejectReason
@@ -711,7 +841,7 @@ func (s *TeamService) executeTeamNode(
 	}
 
 	execCwd := in.WorkspaceRoot
-	if len(scope.writers) > 0 && (node.NodeKind == workflow.NodeKindReview || node.NodeKind == workflow.NodeKindMergeGate) {
+	if len(scope.writers) > 0 && (node.NodeKind == workflow.NodeKindReview || node.NodeKind == workflow.NodeKindMergeGate || node.NodeKind == workflow.NodeKindVerify) {
 		tree, err := runner.ScopedTree(scope.root, scope.writers[0].InitialHead)
 		if err != nil {
 			return finishAndSubmit("blocked", "blocked", err.Error(), nil, nil, nil, OutcomeBlocked, "runtime-error")
@@ -720,6 +850,45 @@ func (s *TeamService) executeTeamNode(
 	}
 	if len(scope.writers) == 1 && (node.NodeKind == workflow.NodeKindReview || node.NodeKind == workflow.NodeKindVerify || node.NodeKind == workflow.NodeKindMergeGate) {
 		execCwd = scope.writers[0].Path
+	}
+	if node.NodeKind == workflow.NodeKindReview && scope.base != "" {
+		tree, err := scope.current()
+		if err != nil {
+			return finishAndSubmit("blocked", "blocked", err.Error(), nil, nil, nil, OutcomeBlocked, "runtime-error")
+		}
+		if tree != "" && tree != scope.base {
+			if prior := claimed.Node.Handoff; prior != nil && prior.HasRejectedTree(tree) {
+				rejected := *prior
+				reason := "remediation reverted to previously rejected tree: " + rejected.Summary
+				if rejected.TreeHash == tree {
+					reason = "remediation left scoped tree unchanged: " + rejected.Summary
+				}
+				return finishAndSubmit("blocked", "needs-input", reason, &rejected, nil, nil, OutcomeHumanGate, FailureReviewChanges)
+			}
+			if h := replay.failed; h != nil && h.TreeHash == tree {
+				return finishAndSubmit("blocked", "needs-input", "remediation left scoped tree unchanged: "+h.Summary, h, nil, nil, OutcomeHumanGate, FailureReviewChanges)
+			}
+		}
+	} else if h := replay.failed; h != nil {
+		tree, err := scope.current()
+		if err != nil || tree == "" || tree == h.TreeHash {
+			reason := "remediation left scoped tree unchanged: " + h.Summary
+			if err != nil {
+				reason = err.Error()
+			}
+			return finishAndSubmit("blocked", "needs-input", reason, h, nil, nil, OutcomeHumanGate, FailureVerify)
+		}
+	}
+	if len(scope.writers) > 1 && (node.NodeKind == workflow.NodeKindVerify || node.NodeKind == workflow.NodeKindReview || node.VerifySpec != nil && node.NodeKind == workflow.NodeKindMergeGate) {
+		dir, err := os.MkdirTemp("", "jtao-team-verify-")
+		if err == nil {
+			defer os.RemoveAll(dir)
+			err = checkoutVerificationTree(ctx, scope, dir)
+		}
+		if err != nil {
+			return finishAndSubmit("blocked", "blocked", err.Error(), nil, nil, nil, OutcomeBlocked, "runtime-error")
+		}
+		execCwd = dir
 	}
 	var wtHandle *runner.WorktreeHandle
 	// Even deterministic merge gates and automatic reviews must satisfy
@@ -754,6 +923,11 @@ func (s *TeamService) executeTeamNode(
 					reason = "verification environment error: " + reason
 					failureClass = "environment-error"
 				}
+				if err == nil && node.NodeKind == workflow.NodeKindVerify && check.FailureKind == verifyenv.Business {
+					failureClass = FailureVerify
+					handoff.TreeHash = check.Receipt.TreeHash
+					reason += "\n" + check.Receipt.OutputExcerpt
+				}
 				submitStatus = "blocked"
 				handoff.Status = "blocked"
 				handoff.Summary = reason
@@ -767,11 +941,33 @@ func (s *TeamService) executeTeamNode(
 			finalStatus = "blocked"
 			outcome = OutcomeBlocked
 		}
+		if handoff.ReviewVerdict != nil && handoff.ReviewVerdict.Verdict == "changes-requested" {
+			failureClass = FailureReviewChanges
+		}
+		if failureClass == FailureVerify || failureClass == FailureReviewChanges {
+			owners, err := remediationOwners(ancestors, scope.edges, node.ID, handoff)
+			switch {
+			case err != nil:
+				reason = err.Error() + ": " + reason
+			case claimed.Node.RetryCount >= claimed.Node.MaxRetries:
+				reason = "retries exhausted: " + reason
+			case handoff.TreeHash == "":
+				reason = "missing remediation tree: " + reason
+			default:
+				base.owners = owners
+				outcome = OutcomeInfraRetry
+			}
+			if len(base.owners) == 0 {
+				outcome = OutcomeHumanGate
+			}
+		}
 		return finishAndSubmit(finalStatus, submitStatus, reason, handoff, filesTouched, receiptIDs, outcome, failureClass)
 	}
 
 	// 1. Merge-gate ownership checks are deterministic.
 	if node.NodeKind == workflow.NodeKindMergeGate {
+		class := "ownership-gate"
+		outcome := OutcomeBlocked
 		gate := EvaluateMergeGate(node.ParallelGroup, upstream)
 		if gate.OK && scope.base != "" {
 			tree, err := scope.current()
@@ -781,6 +977,17 @@ func (s *TeamService) executeTeamNode(
 			if err != nil {
 				gate.OK = false
 				gate.Question = err.Error()
+				class = "approval-gate"
+				if stale, ok := err.(*staleApprovals); ok {
+					class = "stale-approval"
+					if replay.refreshes < maxApprovalRefreshCycles {
+						base.stale = stale.nodes
+						outcome = OutcomeInfraRetry
+					} else {
+						outcome = OutcomeHumanGate
+						gate.Question += " (refresh limit reached)"
+					}
+				}
 			}
 		}
 		base.MergeGate = &gate
@@ -793,7 +1000,7 @@ func (s *TeamService) executeTeamNode(
 		}
 		if !gate.OK {
 			handoff.Blockers = []string{gate.Question}
-			return finishAndSubmit("blocked", "blocked", gate.Question, handoff, gate.TouchedFiles, nil, OutcomeBlocked, "ownership-gate")
+			return finishAndSubmit("blocked", "blocked", gate.Question, handoff, gate.TouchedFiles, nil, outcome, class)
 		}
 		return verifyAndFinish(handoff, gate.TouchedFiles, "merge gate passed")
 	}
@@ -807,18 +1014,39 @@ func (s *TeamService) executeTeamNode(
 		}
 	}
 
+	if node.NodeKind == workflow.NodeKindVerify && node.VerifySpec != nil {
+		base.AutoCompleted = true
+		h := &workflow.NodeHandoff{Status: "pass", Summary: "Host verification passed"}
+		return verifyAndFinish(h, nil, h.Summary)
+	}
 	if node.NodeKind == workflow.NodeKindReview {
 		h, prompt, err := scope.prepare(node)
 		if err == nil && h.Status == "skipped" {
 			base.AutoCompleted = true
 		} else if err == nil {
-			res, e := runReviewer(ctx, ag, runner.RunTurnInput{
-				WorkspaceRoot: in.WorkspaceRoot, ExecutionCwd: execCwd, WorkItemID: in.WorkItemID,
-				UserPrompt: prompt, Timeout: in.TurnTimeout, Offload: s.offloadHook(),
-			}, h)
-			err = e
-			if res.TimedOut || res.Aborted {
-				err = fmt.Errorf("review interrupted")
+			if prior := claimed.Node.Handoff; prior != nil && prior.HasRejectedTree(h.TreeHash) {
+				rejected := *prior
+				reason := "remediation reverted to previously rejected tree: " + rejected.Summary
+				if rejected.TreeHash == h.TreeHash {
+					reason = "remediation left scoped tree unchanged: " + rejected.Summary
+				}
+				return finishAndSubmit("blocked", "needs-input", reason, &rejected, nil, nil, OutcomeHumanGate, FailureReviewChanges)
+			}
+			if approved := claimed.Node.Handoff.ApprovedReviewFor(h.TreeHash); approved != nil {
+				h.ReviewVerdict = approved
+				h.Summary = "Reused prior passing review for tree " + h.TreeHash
+			} else {
+				res, e := runReviewer(ctx, ag, runner.RunTurnInput{
+					WorkspaceRoot: in.WorkspaceRoot, ExecutionCwd: execCwd, WorkItemID: in.WorkItemID,
+					UserPrompt: prompt, Timeout: in.TurnTimeout, Offload: s.offloadHook(),
+				}, h)
+				err = e
+				if res.TreeAlive {
+					base.protected = true
+				}
+				if res.TimedOut || res.Aborted || res.TreeAlive {
+					err = fmt.Errorf("review interrupted")
+				}
 			}
 		}
 		if err != nil {
@@ -827,7 +1055,7 @@ func (s *TeamService) executeTeamNode(
 		return verifyAndFinish(h, nil, h.Summary)
 	}
 	// 3. Read-only review auto-complete optimization when upstream produced zero file changes.
-	if shouldAutoCompleteReadOnlyReview(node, upstream) {
+	if node.NodeKind != workflow.NodeKindVerify && shouldAutoCompleteReadOnlyReview(node, upstream) {
 		base.AutoCompleted = true
 		handoff := &workflow.NodeHandoff{
 			Status:   "pass",
@@ -842,7 +1070,14 @@ func (s *TeamService) executeTeamNode(
 		if in.PreMutationSnapshot {
 			base.SnapshotRef = capturePreMutationSnapshot(in.WorkspaceRoot)
 		}
-		if useWorktreeForEditable {
+		if replay.worktree != nil {
+			wtHandle = replay.worktree
+			base.Worktree = wtHandle
+			execCwd = wtHandle.Path
+			if err := saveTeamWorktree(ctx, db, runID, node.ID, wtHandle); err != nil {
+				return finishAndSubmit("blocked", "blocked", err.Error(), nil, nil, nil, OutcomeBlocked, "runtime-error")
+			}
+		} else if useWorktreeForEditable {
 			wt, err := s.Worktree.Prepare(in.WorkspaceRoot, runID+"-"+node.ID, in.BaseRef)
 			if wt.Path != "" {
 				persistCtx := context.WithoutCancel(ctx)
@@ -863,16 +1098,8 @@ func (s *TeamService) executeTeamNode(
 	}
 
 	// 5. Build focused node prompt and execute via unified AgentRunner.
-	var verifyTree string
-	if node.NodeKind == workflow.NodeKindVerify && scope.base != "" {
-		var err error
-		verifyTree, err = runner.ScopedTree(execCwd, "")
-		if err != nil {
-			return finishAndSubmit("blocked", "blocked", err.Error(), nil, nil, nil, OutcomeBlocked, "runtime-error")
-		}
-	}
-	prompt := buildTeamNodePrompt(node, upstream)
-	turnRes, runErr := ag.RunTurn(ctx, runner.RunTurnInput{
+	prompt := buildTeamNodePrompt(node, upstream) + replay.feedback
+	turnInput := runner.RunTurnInput{
 		WorkspaceRoot: in.WorkspaceRoot,
 		ExecutionCwd:  execCwd,
 		SessionID:     sessionID,
@@ -881,7 +1108,11 @@ func (s *TeamService) executeTeamNode(
 		OutputSchema:  teamNodeOutputSchema,
 		Timeout:       in.TurnTimeout,
 		Offload:       s.offloadHook(),
-	})
+	}
+	if node.NodeKind == workflow.NodeKindVerify && !node.CanEditFiles {
+		turnInput.SandboxMode = "read-only"
+	}
+	turnRes, runErr := ag.RunTurn(ctx, turnInput)
 
 	// Detect real files touched in worktree if isolated.
 	var realTouched []string
@@ -891,12 +1122,25 @@ func (s *TeamService) executeTeamNode(
 		}
 	}
 
-	if runErr != nil || (turnRes.TimedOut && turnRes.TreeAlive) || turnRes.Aborted {
+	if runErr != nil || turnRes.TreeAlive || turnRes.Aborted {
+		fc := "runtime-error"
+		if turnRes.TreeAlive {
+			base.protected = true
+			fc = "safety-gate"
+		}
 		reason := fmt.Sprintf("agent execution error: err=%v timedOut=%v treeAlive=%v aborted=%v", runErr, turnRes.TimedOut, turnRes.TreeAlive, turnRes.Aborted)
 		handoff := &workflow.NodeHandoff{Status: "blocked", Summary: reason, Blockers: []string{reason}}
-		return finishAndSubmit("blocked", "blocked", reason, handoff, realTouched, nil, OutcomeBlocked, "runtime-error")
+		return finishAndSubmit("blocked", "blocked", reason, handoff, realTouched, nil, OutcomeBlocked, fc)
 	}
 
+	var verifyTree string
+	if node.NodeKind == workflow.NodeKindVerify && scope.base != "" {
+		var err error
+		verifyTree, err = runner.ScopedTree(execCwd, "")
+		if err != nil {
+			return finishAndSubmit("blocked", "blocked", err.Error(), nil, nil, nil, OutcomeBlocked, "runtime-error")
+		}
+	}
 	handoff := parseTeamNodeHandoff(turnRes, realTouched)
 	handoff.TreeHash = verifyTree
 	filesTouched := mergeUniqueSlice(realTouched, handoff.FilesTouched)
@@ -1094,23 +1338,89 @@ func expandDownstream(edges []workflow.TaskEdge, target map[string]bool) {
 	}
 }
 
-func resetNodesForRetry(ctx context.Context, db *sql.DB, workItemID string, nodeIDs map[string]bool) error {
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+type nodeResetExpectation struct {
+	UpdatedAt string
+	Status    workflow.NodeStatus
+	Token     string
+	Charge    bool
+}
+
+func isProtectedTeamFailure(outcome Outcome, submitStatus, failureClass string, treeAlive bool) bool {
+	if outcome == OutcomeHumanGate || treeAlive || submitStatus == "needs-input" {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(failureClass)) {
+	case "ownership-gate", "environment-error", "environment", "permission", "permission-blocked", "needs-input", "safety-gate", "approval-gate", "budget-exhausted":
+		return true
+	default:
+		return false
+	}
+}
+
+func resetNodesForRetry(ctx context.Context, db *sql.DB, workItemID string, nodes map[string]nodeResetExpectation) error {
+	return resetTeamNodes(ctx, db, workItemID, nodes, true)
+}
+
+// resetTeamNodes atomically resets nodes to pending using transactional CAS.
+// When resetBudgets is true (explicit retry), retry_count is zeroed; automatic
+// retries increment charged nodes and retain all other budgets.
+func resetTeamNodes(ctx context.Context, db *sql.DB, workItemID string, nodes map[string]nodeResetExpectation, resetBudgets bool) error {
+	return resetTeamNodesAt(ctx, db, workItemID, nodes, resetBudgets, time.Now().UTC().Format(time.RFC3339Nano))
+}
+
+func resetTeamNodesAt(ctx context.Context, db *sql.DB, workItemID string, nodes map[string]nodeResetExpectation, resetBudgets bool, now string) error {
+	if len(nodes) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(nodes))
+	for id := range nodes {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		exp := nodes[id]
+		if !workflow.IsResettableNodeStatus(exp.Status) || strings.TrimSpace(exp.Token) != "" {
+			return fmt.Errorf("node %s cannot be reset (status=%s, activeClaim=%t)", id, exp.Status, strings.TrimSpace(exp.Token) != "")
+		}
+	}
+
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	for id := range nodeIDs {
-		if _, err := tx.ExecContext(ctx, `
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE work_items SET status = 'executing', updated_at = ?
+		WHERE id = ?
+		  AND status IN ('active', 'approved', 'executing', 'blocked')
+		  AND COALESCE(archived_at, '') = ''
+	`, now, workItemID)
+	if err != nil {
+		return err
+	}
+	if count, err := res.RowsAffected(); err != nil || count != 1 {
+		return fmt.Errorf("work item %s cannot be reset (missing, archived, merge_pending, done, or cancelled)", workItemID)
+	}
+
+	for _, id := range ids {
+		exp := nodes[id]
+		res, err := tx.ExecContext(ctx, `
 			UPDATE task_nodes
-			SET status = 'pending', execution_token = '', retry_count = 0, updated_at = ?
-			WHERE work_item_id = ? AND id = ?
-		`, now, workItemID, id); err != nil {
+			SET status = 'pending', execution_token = '',
+			    retry_count = CASE WHEN ? THEN 0 WHEN ? THEN retry_count+1 ELSE retry_count END,
+			    updated_at = ?
+			WHERE work_item_id = ? AND id = ? AND status = ? AND updated_at = ?
+			  AND status IN ('done', 'blocked', 'skipped', 'pending', 'failed')
+			  AND COALESCE(execution_token, '') = ''
+		`, resetBudgets, exp.Charge, now, workItemID, id, string(exp.Status), exp.UpdatedAt)
+		if err != nil {
 			return err
 		}
+		if count, err := res.RowsAffected(); err != nil || count != 1 {
+			return fmt.Errorf("reset CAS mismatch for node %s (expected status=%s)", id, exp.Status)
+		}
 	}
-	_, _ = tx.ExecContext(ctx, `UPDATE work_items SET status = 'executing', updated_at = ? WHERE id = ?`, now, workItemID)
 	return tx.Commit()
 }
 
@@ -1142,7 +1452,7 @@ func detectRepeatedBlockedNodes(ctx context.Context, db *sql.DB, workItemID stri
 		}
 		seenInRun := make(map[string]bool)
 		for _, t := range turns {
-			if blockedSet[t.NodeID] && (t.Outcome == OutcomeBlocked || t.Outcome == OutcomeFailed) && !seenInRun[t.NodeID] {
+			if blockedSet[t.NodeID] && (t.Outcome == OutcomeBlocked || t.Outcome == OutcomeFailed || t.Outcome == OutcomeHumanGate) && !seenInRun[t.NodeID] {
 				seenInRun[t.NodeID] = true
 				blockCounts[t.NodeID]++
 			}

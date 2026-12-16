@@ -88,17 +88,17 @@ func TestScopeAndWindows(t *testing.T) {
 	runGit(t, root, "add", "lib/new file.rs")
 	put(t, root, "untracked.go", body)
 	r := check(t, root, Options{Changed: true}, "STOCK")
-	if len(r.Findings) != 2 {
+	if len(r.Findings) != 3 {
 		t.Fatal(r)
 	}
 	for _, f := range r.Findings {
-		if f.Rule != duplicates || f.Actual != 7 || !strings.HasPrefix(f.Path, "lib/") {
+		if f.Rule != duplicates || f.Actual != 7 || (!strings.HasPrefix(f.Path, "lib/") && f.Path != "untracked.go") {
 			t.Fatal(f)
 		}
 	}
 	put(t, root, "lib/a.js", "short")
 	r = check(t, root, Options{Changed: true}, "STOCK")
-	if len(r.Findings) != 1 || r.Findings[0].Actual != 7 {
+	if len(r.Findings) != 2 || r.Findings[0].Actual != 7 {
 		t.Fatal(r)
 	}
 }
@@ -212,5 +212,48 @@ func TestSkippedEntriesAndExclude(t *testing.T) {
 	r := check(t, root, Options{}, "FAIL")
 	if len(r.Findings) != 1 || r.Findings[0].Path != "deps-extra/a.ts" {
 		t.Fatal(r)
+	}
+}
+
+func TestUntrackedScope(t *testing.T) {
+	root := repo(t)
+	put(t, root, ".gitignore", "ignored.go\n")
+	for _, file := range []string{"ignored.go", ".jtao/tmp.go", "new file.go"} {
+		put(t, root, file, strings.Repeat("pass\n", 401))
+	}
+	for _, changed := range []bool{false, true} {
+		r := check(t, root, Options{Changed: changed, Strict: true}, "FAIL")
+		if len(r.Findings) != 1 || r.Findings[0].Path != "new file.go" {
+			t.Fatal(r)
+		}
+	}
+}
+
+func TestTrackedJtaoFilesCheckedWhileUntrackedExcluded(t *testing.T) {
+	root := repo(t)
+	put(t, root, "main.go", "package main\n")
+	runGit(t, root, "add", "main.go")
+	runGit(t, root, "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "base")
+
+	// Stage a tracked violating file under .jtao/ alongside an untracked runtime file under .jtao/.
+	put(t, root, ".jtao/tracked.go", strings.Repeat("pass\n", 401))
+	runGit(t, root, "add", ".jtao/tracked.go")
+	put(t, root, ".jtao/runtime.go", strings.Repeat("pass\n", 401))
+
+	for _, changed := range []bool{false, true} {
+		r := check(t, root, Options{Changed: changed, Strict: true}, "FAIL")
+		if len(r.Findings) != 1 || r.Findings[0].Path != ".jtao/tracked.go" {
+			t.Fatalf("staged changed=%v: want only .jtao/tracked.go, got %+v", changed, r.Findings)
+		}
+	}
+
+	// Commit .jtao/tracked.go, modify it in the worktree, and verify both full and --changed still catch it.
+	runGit(t, root, "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "track jtao file")
+	put(t, root, ".jtao/tracked.go", strings.Repeat("pass\n", 402))
+	for _, changed := range []bool{false, true} {
+		r := check(t, root, Options{Changed: changed, Strict: true}, "FAIL")
+		if len(r.Findings) != 1 || r.Findings[0].Path != ".jtao/tracked.go" || r.Findings[0].Actual != 402 {
+			t.Fatalf("modified changed=%v: want .jtao/tracked.go (402), got %+v", changed, r.Findings)
+		}
 	}
 }

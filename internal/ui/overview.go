@@ -828,7 +828,9 @@ func formatTurnFailureLabel(phaseState string, outcome scheduler.Outcome, failur
 		return "进程异常退出"
 	}
 	switch strings.ToLower(strings.TrimSpace(failureClass)) {
-	case "verify-failed", "verification-failed":
+	case scheduler.FailureReviewChanges:
+		return "评审要求修改"
+	case scheduler.FailureVerify, "verification-failed":
 		return "校验未通过"
 	case "no-progress":
 		if outcome == scheduler.OutcomeBlocked {

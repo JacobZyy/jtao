@@ -164,15 +164,19 @@ type VerifyCommandSpec struct {
 
 // NodeHandoff captures structured output from an agent finishing a node.
 type NodeHandoff struct {
-	TreeHash      string         `json:"treeHash,omitempty"`
-	ReviewVerdict *ReviewVerdict `json:"reviewVerdict,omitempty"`
-	Status        string         `json:"status"` // pass | blocked | needs-input | fail
-	Summary       string         `json:"summary"`
-	Findings      []string       `json:"findings,omitempty"`
-	Blockers      []string       `json:"blockers,omitempty"`
-	FilesTouched  []string       `json:"filesTouched,omitempty"`
-	NextSteps     []string       `json:"nextSteps,omitempty"`
-	EvidenceRefs  []string       `json:"evidenceRefs,omitempty"`
+	TreeHash           string                    `json:"treeHash,omitempty"`
+	ReviewVerdict      *ReviewVerdict            `json:"reviewVerdict,omitempty"`
+	RejectedTreeHashes []string                  `json:"rejectedTreeHashes,omitempty"`
+	ApprovedTreeHash   string                    `json:"approvedTreeHash,omitempty"`
+	ApprovedVerdict    *ReviewVerdict            `json:"approvedVerdict,omitempty"`
+	ApprovedReviews    map[string]*ReviewVerdict `json:"approvedReviews,omitempty"`
+	Status             string                    `json:"status"` // pass | blocked | needs-input | fail
+	Summary            string                    `json:"summary"`
+	Findings           []string                  `json:"findings,omitempty"`
+	Blockers           []string                  `json:"blockers,omitempty"`
+	FilesTouched       []string                  `json:"filesTouched,omitempty"`
+	NextSteps          []string                  `json:"nextSteps,omitempty"`
+	EvidenceRefs       []string                  `json:"evidenceRefs,omitempty"`
 }
 
 // TaskNode is a single unit of work inside a WorkItem DAG.
@@ -270,22 +274,27 @@ type CreateWorkItemInput struct {
 
 // ClaimedCommand is the host-sealed execution contract handed to an agent or scheduler.
 type ClaimedCommand struct {
-	WorkItemID     string   `json:"workItemId"`
-	Node           TaskNode `json:"node"`
-	ExecutionToken string   `json:"executionToken"`
+	ReviewFeedback       *ReviewVerdict `json:"-"`
+	ReviewHistory        *NodeHandoff   `json:"-"`
+	ReviewBatchRemaining int            `json:"-"`
+	WorkItemID           string         `json:"workItemId"`
+	Node                 TaskNode       `json:"node"`
+	ExecutionToken       string         `json:"executionToken"`
 }
 
 // SubmitNodeResultInput submits evidence and outcome for a claimed node.
 type SubmitNodeResultInput struct {
-	WorkspaceRoot  string
-	WorkItemID     string
-	NodeID         string
-	ExecutionToken string
-	Status         string // pass | blocked | needs-input | fail
-	Summary        string
-	ReceiptID      string
-	EvidenceRefs   []string
-	Handoff        *NodeHandoff
+	AllowReviewRemediation bool `json:"-"`
+	DisableInPlaceRetry    bool `json:"-"`
+	WorkspaceRoot          string
+	WorkItemID             string
+	NodeID                 string
+	ExecutionToken         string
+	Status                 string // pass | blocked | needs-input | fail
+	Summary                string
+	ReceiptID              string
+	EvidenceRefs           []string
+	Handoff                *NodeHandoff
 }
 
 // AdvanceDecision classifies what the caller should do next after submitting a node result.

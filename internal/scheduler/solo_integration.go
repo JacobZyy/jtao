@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/JacobZyy/jtao/internal/runner"
+	"github.com/JacobZyy/jtao/internal/verifyenv"
 	"github.com/JacobZyy/jtao/internal/workflow"
 )
 
@@ -24,6 +25,7 @@ type soloIntegrationResult struct {
 	reason      string
 	primaryHead string
 	receiptIDs  []string
+	approvalErr error
 }
 
 // fastForwardSoloIntegration seals the exact SHA that passed the gates before
@@ -79,6 +81,12 @@ func (s *SoloService) fastForwardSoloIntegration(
 			var err error
 			receiptIDs, err = s.verifySoloIntegration(ctx, verify, &node, state.Rebased)
 			if err != nil {
+				if errors.Is(err, errStaleVerifyFailure) {
+					if stale, ok := s.checkSoloApprovals(ctx, verify.input.WorkspaceRoot, run.WorkItemID, wt.Path, state.SourceHead).(*staleApprovals); ok {
+						stale.base = state.Base
+						return soloIntegrationResult{status: "needs-input", reason: err.Error(), approvalErr: stale, receiptIDs: receiptIDs}
+					}
+				}
 				if errors.Is(err, errIntegrationEnvironment) {
 					return soloIntegrationResult{status: "needs-input", reason: err.Error(), primaryHead: state.PrimaryHead, receiptIDs: receiptIDs}
 				}
@@ -103,7 +111,14 @@ func (s *SoloService) fastForwardSoloIntegration(
 			}
 		}
 		if err := s.checkSoloApprovals(ctx, verify.input.WorkspaceRoot, run.WorkItemID, wt.Path, state.SourceHead); err != nil {
-			return soloIntegrationResult{status: "needs-input", reason: err.Error(), primaryHead: state.PrimaryHead, receiptIDs: receiptIDs}
+			if stale, ok := err.(*staleApprovals); ok {
+				stale.base = state.Base
+				// Cache only the commands for this SHA. The approval check still
+				// runs on every attempt, including after a read-only review.
+				wt.IntegrationVerifiedHead = state.SourceHead
+				wt.IntegrationReceiptIDs = receiptIDs
+			}
+			return soloIntegrationResult{status: "needs-input", reason: err.Error(), primaryHead: state.PrimaryHead, receiptIDs: receiptIDs, approvalErr: err}
 		}
 		wt.IntegrationVerifiedHead = state.SourceHead
 		wt.IntegrationReceiptIDs = receiptIDs
@@ -186,6 +201,8 @@ func formatRebaseConflictFeedback(rebaseRes runner.WorktreeRebaseResult, state r
 	return b.String()
 }
 
+var errStaleVerifyFailure = errors.New("upstream verification failed")
+
 func (s *SoloService) verifySoloIntegration(ctx context.Context, verify *hostVerification, gate *workflow.TaskNode, rebased bool) ([]string, error) {
 	// The gate's own receipt is first so the DAG can check its VerifySpec at submission.
 	nodes := []*workflow.TaskNode{gate}
@@ -218,7 +235,15 @@ func (s *SoloService) verifySoloIntegration(ctx context.Context, verify *hostVer
 			return receiptIDs, fmt.Errorf("%w for node %s: %s", errIntegrationEnvironment, node.ID, check.Reason)
 		}
 		if !check.OK {
+			if node.ID != gate.ID && node.NodeKind == workflow.NodeKindVerify && check.FailureKind == verifyenv.Business {
+				return receiptIDs, fmt.Errorf("%w for node %s: %s", errStaleVerifyFailure, node.ID, check.Reason)
+			}
 			return receiptIDs, fmt.Errorf("integration verification failed for node %s: %s", node.ID, check.Reason)
+		}
+		if node.ID != gate.ID && node.NodeKind == workflow.NodeKindVerify {
+			if err := s.Workflow.RecordIntegrationVerification(ctx, in.WorkspaceRoot, in.WorkItemID, *node, check.ReceiptVerifyResult); err != nil {
+				return receiptIDs, err
+			}
 		}
 	}
 	return receiptIDs, nil

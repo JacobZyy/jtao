@@ -51,7 +51,9 @@ func runReviewer(ctx context.Context, ag runner.AgentRunner, in runner.RunTurnIn
 	in.OutputSchema = reviewSchema
 	in.Env = nil
 	res, err := ag.RunTurn(ctx, in)
-	if err != nil || res.Aborted || res.TimedOut {
+	if err != nil || res.Aborted || res.TimedOut || res.TreeAlive {
+		h.ReviewVerdict = nil
+		h.Status = "blocked"
 		return res, err
 	}
 	v := &workflow.ReviewVerdict{}
@@ -72,12 +74,20 @@ func runReviewer(ctx context.Context, ag runner.AgentRunner, in runner.RunTurnIn
 		err = fmt.Errorf("reviewer did not exit cleanly (%d)", res.ExitCode)
 	}
 	if err != nil {
+		h.ReviewVerdict = nil
 		h.Status = "blocked"
 		h.Summary = err.Error()
 	} else {
 		h.ReviewVerdict = v
 		h.Summary = "Review: " + v.Verdict
 		if v.Verdict != "pass" {
+			for _, axis := range [][]workflow.ReviewFinding{v.Standards, v.Spec} {
+				for _, finding := range axis {
+					if finding.Severity == "hard" {
+						h.Summary += fmt.Sprintf("\n%s: %s — %s", finding.Location, finding.Evidence, finding.Fix)
+					}
+				}
+			}
 			h.Status = "blocked"
 		}
 	}
@@ -121,4 +131,9 @@ func (s reviewScope) ancestors(id string, deps map[string][]string, nodes []work
 		upstream = append(upstream, n)
 	}
 	return s, upstream
+}
+
+func reviewFeedback(v *workflow.ReviewVerdict) string {
+	data, _ := json.Marshal(v)
+	return string(data)
 }

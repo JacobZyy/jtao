@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"fmt"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -223,6 +224,17 @@ func matchesAnyPrefix(file string, prefixes []string) bool {
 	return false
 }
 
+type staleApprovals struct {
+	nodes []workflow.TaskNode
+	tree  string
+	base  string
+}
+
+func (e *staleApprovals) Error() string {
+	n := e.nodes[0]
+	return fmt.Sprintf("stale %s approval for %s: expected tree %s", n.NodeKind, n.ID, e.tree)
+}
+
 // Check only approvals in the gate's dependency closure. A skipped review
 // approves exactly the unchanged tree, never edits made after the skip.
 func checkApprovals(nodes []workflow.TaskNode, tree string, edges []workflow.TaskEdge) error {
@@ -247,19 +259,26 @@ func checkApprovals(nodes []workflow.TaskNode, tree string, edges []workflow.Tas
 			mark(n.ID, seen)
 		}
 	}
+	stale := &staleApprovals{tree: tree}
 	for _, n := range nodes {
 		if seen := superseded[n.NodeKind]; seen == nil || seen[n.ID] {
 			continue
 		}
 		h := n.Handoff
-		if (n.Status != workflow.NodeDone && n.Status != workflow.NodeSkipped) || tree == "" || h == nil || h.TreeHash != tree {
-			return fmt.Errorf("stale %s approval for %s: expected tree %s", n.NodeKind, n.ID, tree)
+		if (n.Status != workflow.NodeDone && n.Status != workflow.NodeSkipped) || tree == "" || h == nil || h.TreeHash == "" {
+			return fmt.Errorf("missing %s approval for %s", n.NodeKind, n.ID)
 		}
 		if n.NodeKind == workflow.NodeKindReview && n.Status != workflow.NodeSkipped {
-			if h.ReviewVerdict.Validate() != nil || h.ReviewVerdict.TreeHash != tree || h.ReviewVerdict.Verdict != "pass" {
+			if h.ReviewVerdict.Validate() != nil || h.ReviewVerdict.TreeHash != h.TreeHash || h.ReviewVerdict.Verdict != "pass" {
 				return fmt.Errorf("review %s has no passing verdict", n.ID)
 			}
 		}
+		if h.TreeHash != tree {
+			stale.nodes = append(stale.nodes, n)
+		}
+	}
+	if len(stale.nodes) > 0 {
+		return stale
 	}
 	return nil
 }
@@ -280,6 +299,88 @@ func (s *SoloService) checkSoloApprovals(ctx context.Context, root, id, cwd, ref
 			}
 			return checkApprovals(detail.Nodes, tree, detail.Edges)
 		}
+	}
+	return nil
+}
+
+const maxApprovalRefreshCycles = 2
+
+// Re-enter the normal Solo loop so reviews use the same sandbox, pacing,
+// evidence and bounded writer remediation as their first execution.
+type approvalRefresh struct {
+	service *SoloService
+	scope   *reviewScope
+	cycles  int
+}
+
+func (a *approvalRefresh) retry(ctx context.Context, root, id string, gate *workflow.ClaimedCommand, err error) (bool, error) {
+	stale, ok := err.(*staleApprovals)
+	if !ok || a.cycles >= maxApprovalRefreshCycles {
+		return false, err
+	}
+	current, e := a.scope.current()
+	if e != nil {
+		return false, e
+	}
+	if current != stale.tree {
+		return false, fmt.Errorf("approval target differs from current worktree: %w", err)
+	}
+	if stale.base != "" {
+		base, e := runner.ScopedTree(a.scope.root, stale.base)
+		if e != nil {
+			return false, e
+		}
+		a.scope.base = base
+	}
+	if e := a.service.Workflow.RequeueApprovals(ctx, root, id, gate, stale.nodes); e != nil {
+		return false, e
+	}
+	a.cycles++
+	return true, nil
+}
+
+// Hold a merge gate until all refreshed approvals are available, including
+// indirect dependencies behind already completed tasks.
+func ancestorsReady(id string, deps map[string][]string, completed map[string]TeamNodeRun) bool {
+	seen := map[string]bool{}
+	var ready func(string) bool
+	ready = func(id string) bool {
+		if seen[id] {
+			return true
+		}
+		seen[id] = true
+		for _, p := range deps[id] {
+			if _, ok := completed[p]; !ok || !ready(p) {
+				return false
+			}
+		}
+		return true
+	}
+	return ready(id)
+}
+
+// A parallel verify must execute on the same projection reviewed by the
+// gate. A local shared clone borrows Git objects without touching the
+// workspace index, registering a worktree or creating a commit.
+func checkoutVerificationTree(ctx context.Context, scope reviewScope, dir string) error {
+	tree, err := scope.current()
+	if err != nil {
+		return err
+	}
+	for _, args := range [][]string{
+		{"clone", "--quiet", "--shared", "--no-checkout", "--", scope.root, dir},
+		{"-C", dir, "read-tree", "--reset", "-u", tree},
+	} {
+		if output, err := exec.CommandContext(ctx, "git", args...).CombinedOutput(); err != nil {
+			return fmt.Errorf("prepare combined verify tree: %w: %s", err, output)
+		}
+	}
+	actual, err := runner.ScopedTree(dir, "")
+	if err != nil {
+		return err
+	}
+	if actual != tree {
+		return fmt.Errorf("combined verify tree differs from requested tree %s", tree)
 	}
 	return nil
 }

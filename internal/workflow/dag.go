@@ -693,6 +693,48 @@ func (s *SQLiteService) ClaimNode(ctx context.Context, workspaceRoot, workItemID
 			target = &ready[0]
 		}
 	}
+	var feedback *ReviewVerdict
+	var history *NodeHandoff
+	remainingWriters := 0
+	preferWriter := nodeID == "" && target.Status == NodePending && target.NodeKind == NodeKindVerify
+	if target.CanEditFiles || preferWriter {
+		for _, review := range detail.Nodes {
+			if review.NodeKind != NodeKindReview || review.Status != NodePending || review.Handoff == nil {
+				continue
+			}
+			v := review.Handoff.ReviewVerdict
+			if v == nil || v.Verdict != "changes-requested" {
+				continue
+			}
+			reopen := reviewUpstream(detail, review.ID, v)
+			if !reopen[target.ID] {
+				continue
+			}
+			// Finish the batch before running a verifier on a faster branch.
+			if preferWriter {
+				for i := range ready {
+					if ready[i].CanEditFiles && reopen[ready[i].ID] {
+						target = &ready[i]
+						break
+					}
+				}
+				if !target.CanEditFiles {
+					continue
+				}
+			}
+			feedback = filterVerdictForWriter(v, *target)
+			if feedback == nil {
+				continue
+			}
+			history = review.Handoff
+			for _, other := range detail.Nodes {
+				if other.ID != target.ID && reopen[other.ID] && other.CanEditFiles && other.Status != NodeDone && other.Status != NodeSkipped {
+					remainingWriters++
+				}
+			}
+			break
+		}
+	}
 
 	token := newToken("exec")
 	now := s.nowISO()
@@ -724,9 +766,12 @@ func (s *SQLiteService) ClaimNode(ctx context.Context, workspaceRoot, workItemID
 	target.ExecutionToken = token
 	target.UpdatedAt = now
 	return &ClaimedCommand{
-		WorkItemID:     workItemID,
-		Node:           *target,
-		ExecutionToken: token,
+		ReviewFeedback:       feedback,
+		ReviewHistory:        history,
+		ReviewBatchRemaining: remainingWriters,
+		WorkItemID:           workItemID,
+		Node:                 *target,
+		ExecutionToken:       token,
 	}, nil
 }
 
@@ -786,17 +831,32 @@ func (s *SQLiteService) submitNodeResult(ctx context.Context, in SubmitNodeResul
 		if node.NodeKind != NodeKindMergeGate {
 			return AdvanceNodeResult{}, fmt.Errorf("node %s is not an integration gate", node.ID)
 		}
-		return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, NodeSkipped, node.RetryCount, evidence, in.Handoff, DecisionContinue, in.Summary)
+		return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, strings.TrimSpace(in.ExecutionToken), NodeSkipped, node.RetryCount, evidence, in.Handoff, DecisionContinue, in.Summary)
 	}
 
 	status := strings.ToLower(strings.TrimSpace(in.Status))
 	if status == "" {
 		status = "pass"
 	}
+	expectedToken := strings.TrimSpace(in.ExecutionToken)
 
 	// Non-pass status -> human-gate or blocked immediately.
 	if status == "needs-input" {
-		return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, NodeBlocked, node.RetryCount, evidence, in.Handoff, DecisionHumanGate, "node requires operator input")
+		return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, expectedToken, NodeBlocked, node.RetryCount, evidence, in.Handoff, DecisionHumanGate, "node requires operator input")
+	}
+	if node.NodeKind == NodeKindReview && status != "fail" && in.Handoff != nil {
+		h := in.Handoff
+		if v := h.ReviewVerdict; v.Validate() == nil && v.TreeHash == h.TreeHash && v.Verdict == "changes-requested" {
+			h.Status = "blocked"
+			reason := "review changes requested"
+			if in.AllowReviewRemediation && node.RetryCount < node.MaxRetries && len(reviewUpstream(detail, node.ID, v)) > 0 {
+				return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, expectedToken, NodePending, node.RetryCount+1, evidence, h, DecisionRetry, reason)
+			}
+			if node.RetryCount >= node.MaxRetries {
+				reason += " (retries exhausted)"
+			}
+			return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, expectedToken, NodeBlocked, node.RetryCount, evidence, h, DecisionHumanGate, reason+": "+h.Summary)
+		}
 	}
 	// An explicit failed execution is authoritative even if the caller
 	// reported "blocked". A passing receipt cannot override a failed agent.
@@ -812,7 +872,7 @@ func (s *SQLiteService) submitNodeResult(ctx context.Context, in SubmitNodeResul
 			}
 		}
 		if receiptID == "" {
-			return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, NodeBlocked, node.RetryCount, evidence, in.Handoff, DecisionBlocked, "missing required execution receipt for verification command")
+			return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, expectedToken, NodeBlocked, node.RetryCount, evidence, in.Handoff, DecisionBlocked, "missing required execution receipt for verification command")
 		}
 		ver, err := s.VerifyReceipt(ctx, in.WorkspaceRoot, receiptID, *node.VerifySpec)
 		if err != nil {
@@ -830,42 +890,79 @@ func (s *SQLiteService) submitNodeResult(ctx context.Context, in SubmitNodeResul
 		if !ver.OK {
 			// A failed command repair must never consume a business retry.
 			if ver.FailureKind.Repairable() || ver.FailureKind == verifyenv.Start {
-				return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, NodeBlocked, node.RetryCount, evidence, in.Handoff, DecisionBlocked, "verification environment error: "+ver.Reason)
+				return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, expectedToken, NodeBlocked, node.RetryCount, evidence, in.Handoff, DecisionBlocked, "verification environment error: "+ver.Reason)
 			}
 			// Command ran validly but failed exit code -> retry within budget, else human-gate.
 			if ver.FailureKind == verifyenv.Business || ver.FailureKind == verifyenv.Timeout {
-				nextRetry := node.RetryCount + 1
-				if nextRetry <= node.MaxRetries {
-					return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, NodeActive, nextRetry, evidence, in.Handoff, DecisionRetry, ver.Reason)
+				if node.NodeKind == NodeKindReview {
+					return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, expectedToken, NodeBlocked, node.RetryCount, evidence, in.Handoff, DecisionHumanGate, ver.Reason)
 				}
-				return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, NodeBlocked, nextRetry, evidence, in.Handoff, DecisionHumanGate, "verification failed and retries exhausted: "+ver.Reason)
+				nextRetry := node.RetryCount + 1
+				if !in.DisableInPlaceRetry && nextRetry <= node.MaxRetries {
+					return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, expectedToken, NodeActive, nextRetry, evidence, in.Handoff, DecisionRetry, ver.Reason)
+				}
+				if in.DisableInPlaceRetry {
+					return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, expectedToken, NodeBlocked, node.RetryCount, evidence, in.Handoff, DecisionBlocked, ver.Reason)
+				}
+				return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, expectedToken, NodeBlocked, nextRetry, evidence, in.Handoff, DecisionHumanGate, "verification failed and retries exhausted: "+ver.Reason)
 			}
 			// Wrong command, missing receipt, or tampered ref -> fail-closed blocked.
-			return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, NodeBlocked, node.RetryCount, evidence, in.Handoff, DecisionBlocked, ver.Reason)
+			return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, expectedToken, NodeBlocked, node.RetryCount, evidence, in.Handoff, DecisionBlocked, ver.Reason)
 		}
 	}
 
-	if node.NodeKind == NodeKindReview && !reportedFailure {
+	if node.NodeKind == NodeKindReview && reportedFailure {
+		if status == "fail" {
+			return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, expectedToken, NodeBlocked, node.RetryCount, evidence, in.Handoff, DecisionBlocked, in.Summary)
+		}
+		return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, expectedToken, NodeBlocked, node.RetryCount, evidence, in.Handoff, DecisionHumanGate, in.Summary)
+	}
+	if node.NodeKind == NodeKindReview {
 		h := in.Handoff
 		if skip == NodeKindReview && h != nil && h.Status == "skipped" && h.TreeHash != "" && h.ReviewVerdict == nil {
-			return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, NodeSkipped, node.RetryCount, evidence, h, DecisionContinue, h.Summary)
+			return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, expectedToken, NodeSkipped, node.RetryCount, evidence, h, DecisionContinue, h.Summary)
 		}
 		if h == nil || h.ReviewVerdict.Validate() != nil || h.TreeHash != h.ReviewVerdict.TreeHash || h.ReviewVerdict.Verdict != "pass" {
 			if h != nil {
 				h.Status = "blocked"
 			}
-			return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, NodeBlocked, node.RetryCount, evidence, h, DecisionBlocked, "review missing, invalid or requires changes")
+			return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, expectedToken, NodeBlocked, node.RetryCount, evidence, h, DecisionBlocked, "review missing, invalid or requires changes")
 		}
 	}
 	if reportedFailure {
 		nextRetry := node.RetryCount + 1
-		if nextRetry <= node.MaxRetries {
-			return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, NodeActive, nextRetry, evidence, in.Handoff, DecisionRetry, "node reported failure within retry budget")
+		if !in.DisableInPlaceRetry && nextRetry <= node.MaxRetries {
+			return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, expectedToken, NodeActive, nextRetry, evidence, in.Handoff, DecisionRetry, "node reported failure within retry budget")
 		}
-		return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, NodeBlocked, nextRetry, evidence, in.Handoff, DecisionHumanGate, "node exhausted retry budget")
+		if in.DisableInPlaceRetry {
+			return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, expectedToken, NodeBlocked, node.RetryCount, evidence, in.Handoff, DecisionBlocked, in.Summary)
+		}
+		return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, expectedToken, NodeBlocked, nextRetry, evidence, in.Handoff, DecisionHumanGate, "node exhausted retry budget")
 	}
 
-	return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, NodeDone, node.RetryCount, evidence, in.Handoff, DecisionContinue, "node verified and accepted")
+	return s.commitNodeTransition(ctx, in.WorkspaceRoot, detail, node, expectedToken, NodeDone, node.RetryCount, evidence, in.Handoff, DecisionContinue, "node verified and accepted")
+}
+
+// IsResettableNodeStatus reports whether a node status is an eligible settled
+// state for reset/reopen operations (explicitly excluding active).
+func IsResettableNodeStatus(status NodeStatus) bool {
+	switch status {
+	case NodeDone, NodeBlocked, NodeSkipped, NodePending, NodeFailed:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsRetryableWorkItemStatus reports whether a work item status is eligible for
+// reset/retry transitions (explicitly excluding merge_pending, done, cancelled).
+func IsRetryableWorkItemStatus(status WorkItemStatus) bool {
+	switch status {
+	case WorkActive, WorkApproved, WorkExecuting, WorkBlocked:
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *SQLiteService) commitNodeTransition(
@@ -873,6 +970,7 @@ func (s *SQLiteService) commitNodeTransition(
 	workspaceRoot string,
 	detail *WorkItemDetail,
 	node *TaskNode,
+	expectedToken string,
 	nextStatus NodeStatus,
 	retryCount int,
 	newEvidence []string,
@@ -880,8 +978,42 @@ func (s *SQLiteService) commitNodeTransition(
 	decision AdvanceDecision,
 	reason string,
 ) (AdvanceNodeResult, error) {
+	if expectedToken == "" {
+		if !IsResettableNodeStatus(node.Status) || strings.TrimSpace(node.ExecutionToken) != "" {
+			return AdvanceNodeResult{}, fmt.Errorf("node %s holds an active claim or non-resettable status (status=%s)", node.ID, node.Status)
+		}
+	} else if node.ExecutionToken != expectedToken {
+		return AdvanceNodeResult{}, fmt.Errorf("executionToken mismatch for node %s", node.ID)
+	}
+
+	var reopen map[string]bool
+	if node.NodeKind == NodeKindReview && nextStatus == NodePending {
+		var reopenVerdict *ReviewVerdict
+		if decision == DecisionRetry && handoff != nil {
+			reopenVerdict = handoff.ReviewVerdict
+		}
+		reopen = reviewUpstream(detail, node.ID, reopenVerdict)
+		for i := range detail.Nodes {
+			n := &detail.Nodes[i]
+			if !reopen[n.ID] || (decision == DecisionContinue && n.NodeKind != NodeKindVerify) {
+				continue
+			}
+			if !IsResettableNodeStatus(n.Status) || strings.TrimSpace(n.ExecutionToken) != "" {
+				return AdvanceNodeResult{}, fmt.Errorf("upstream node %s holds an active claim or non-resettable status (status=%s)", n.ID, n.Status)
+			}
+		}
+	}
+
 	// Historical receipts are audit-only, never candidates for this seal.
 	preserveRepairEvidence(node.Handoff, handoff)
+	if node.NodeKind == NodeKindReview {
+		// A rejected submission must not seed the approval cache through
+		// ApprovedReviewFor's legacy ReviewVerdict fallback.
+		if nextStatus != NodeDone && handoff != nil && handoff.ReviewVerdict != nil && handoff.ReviewVerdict.Verdict == "pass" {
+			handoff.ReviewVerdict = nil
+		}
+		preserveReviewHistory(node.Handoff, handoff)
+	}
 	mergedEvidence := mergeUniqueStrings(node.EvidenceRefs, newEvidence)
 	if handoff != nil {
 		mergedEvidence = mergeUniqueStrings(mergedEvidence, handoff.EvidenceRefs)
@@ -899,15 +1031,59 @@ func (s *SQLiteService) commitNodeTransition(
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if node.NodeKind == NodeKindReview && nextStatus == NodePending {
+		var wiStatus WorkItemStatus
+		var archivedAt string
+		if err := tx.QueryRowContext(ctx, `SELECT status, COALESCE(archived_at, '') FROM work_items WHERE id = ?`, detail.ID).Scan(&wiStatus, &archivedAt); err != nil {
+			return AdvanceNodeResult{}, err
+		}
+		if archivedAt != "" || !IsRetryableWorkItemStatus(wiStatus) {
+			return AdvanceNodeResult{}, fmt.Errorf("work item %s (status=%s) cannot reopen review upstream", detail.ID, wiStatus)
+		}
+		for i := range detail.Nodes {
+			n := &detail.Nodes[i]
+			if !reopen[n.ID] || (decision == DecisionContinue && n.NodeKind != NodeKindVerify) {
+				continue
+			}
+			res, err := tx.ExecContext(ctx,
+				"UPDATE task_nodes SET status='pending', execution_token='', updated_at=? WHERE work_item_id=? AND id=? AND status=? AND status IN ('done','blocked','skipped','pending','failed') AND COALESCE(execution_token,'')='' AND updated_at=?",
+				now, detail.ID, n.ID, string(n.Status), n.UpdatedAt)
+			if err != nil {
+				return AdvanceNodeResult{}, err
+			}
+			if count, err := res.RowsAffected(); err != nil || count != 1 {
+				return AdvanceNodeResult{}, fmt.Errorf("upstream node %s changed concurrently during review reopen", n.ID)
+			}
+			n.Status = NodePending
+			n.UpdatedAt = now
+			n.ExecutionToken = ""
+		}
+	}
+
 	// Seal token consumed on terminal or retry transition so next turn must re-claim.
-	_, err = tx.ExecContext(ctx, `
-		UPDATE task_nodes
-		SET status = ?, retry_count = ?, execution_token = '',
-		    handoff_json = ?, evidence_refs_json = ?, updated_at = ?
-		WHERE work_item_id = ? AND id = ?
-	`, string(nextStatus), retryCount, marshalJSON(handoff, "null"), marshalJSON(mergedEvidence, "[]"), now, detail.ID, node.ID)
+	var res sql.Result
+	if expectedToken != "" {
+		res, err = tx.ExecContext(ctx, `
+			UPDATE task_nodes
+			SET status = ?, retry_count = ?, execution_token = '',
+			    handoff_json = ?, evidence_refs_json = ?, updated_at = ?
+			WHERE work_item_id = ? AND id = ? AND status = ? AND COALESCE(execution_token, '') = ?
+		`, string(nextStatus), retryCount, marshalJSON(handoff, "null"), marshalJSON(mergedEvidence, "[]"), now, detail.ID, node.ID, string(node.Status), expectedToken)
+	} else {
+		res, err = tx.ExecContext(ctx, `
+			UPDATE task_nodes
+			SET status = ?, retry_count = ?, execution_token = '',
+			    handoff_json = ?, evidence_refs_json = ?, updated_at = ?
+			WHERE work_item_id = ? AND id = ? AND status = ?
+			  AND status IN ('done', 'blocked', 'skipped', 'pending', 'failed')
+			  AND COALESCE(execution_token, '') = '' AND updated_at = ?
+		`, string(nextStatus), retryCount, marshalJSON(handoff, "null"), marshalJSON(mergedEvidence, "[]"), now, detail.ID, node.ID, string(node.Status), node.UpdatedAt)
+	}
 	if err != nil {
 		return AdvanceNodeResult{}, err
+	}
+	if count, err := res.RowsAffected(); err != nil || count != 1 {
+		return AdvanceNodeResult{}, fmt.Errorf("node %s changed concurrently during transition", node.ID)
 	}
 
 	node.Status = nextStatus
@@ -1055,20 +1231,38 @@ func readyNodesFromDetail(d WorkItemDetail) []TaskNode {
 		depsByNode[e.ToNodeID] = append(depsByNode[e.ToNodeID], e.FromNodeID)
 	}
 
+	// Require all transitive ancestors to be done/skipped so reopening a writer
+	// behind an unchanged non-editable intermediate node still holds downstream steps.
+	ancestorsOK := make(map[string]bool, len(d.Nodes))
+	visiting := make(map[string]bool, len(d.Nodes))
+	var checkAncestors func(string) bool
+	checkAncestors = func(id string) bool {
+		if ok, cached := ancestorsOK[id]; cached {
+			return ok
+		}
+		if visiting[id] {
+			return false
+		}
+		visiting[id] = true
+		ok := true
+		for _, depID := range depsByNode[id] {
+			st := statusByID[depID]
+			if (st != NodeDone && st != NodeSkipped) || !checkAncestors(depID) {
+				ok = false
+				break
+			}
+		}
+		delete(visiting, id)
+		ancestorsOK[id] = ok
+		return ok
+	}
+
 	var ready []TaskNode
 	for _, n := range d.Nodes {
 		if n.Status != NodePending && n.Status != NodeActive {
 			continue
 		}
-		depsOK := true
-		for _, depID := range depsByNode[n.ID] {
-			st := statusByID[depID]
-			if st != NodeDone && st != NodeSkipped {
-				depsOK = false
-				break
-			}
-		}
-		if depsOK {
+		if checkAncestors(n.ID) {
 			ready = append(ready, n)
 		}
 	}
@@ -1082,6 +1276,9 @@ func insertGraphTx(ctx context.Context, tx *sql.Tx, workItemID string, nodes []T
 			kind = NodeKindTask
 		}
 		if kind == NodeKindReview {
+			if n.MaxRetries == 0 {
+				n.MaxRetries = 2
+			}
 			n.CanEditFiles = false
 			n.Role = "reviewer"
 		}
@@ -1387,4 +1584,228 @@ func (s *SQLiteService) FindWorkspaceForWorkItem(ctx context.Context, preferredW
 		}
 	}
 	return strings.TrimSpace(preferredWorkspace), nil
+}
+
+func isEditableWriter(n TaskNode) bool {
+	return n.CanEditFiles && (n.NodeKind == NodeKindTask || n.NodeKind == NodeKindPhase)
+}
+
+func isTraversableNonEditable(n TaskNode) bool {
+	if n.CanEditFiles {
+		return false
+	}
+	return n.NodeKind == NodeKindVerify || n.NodeKind == NodeKindTask || n.NodeKind == NodeKindPhase
+}
+
+// RemediationWriterCandidates returns the nearest upstream editable writers for
+// targetID without crossing protected gate boundaries (merge_gate, review).
+func RemediationWriterCandidates(nodes []TaskNode, edges []TaskEdge, targetID string) []TaskNode {
+	nodeByID := make(map[string]TaskNode, len(nodes))
+	parents := make(map[string][]string, len(edges))
+	for _, n := range nodes {
+		nodeByID[n.ID] = n
+	}
+	for _, e := range edges {
+		parents[e.ToNodeID] = append(parents[e.ToNodeID], e.FromNodeID)
+	}
+	seen := map[string]bool{}
+	var candidates []TaskNode
+	var findWriters func(string)
+	findWriters = func(cur string) {
+		if seen[cur] {
+			return
+		}
+		seen[cur] = true
+		n, ok := nodeByID[cur]
+		if !ok {
+			return
+		}
+		if isEditableWriter(n) {
+			candidates = append(candidates, n)
+			return
+		}
+		if isTraversableNonEditable(n) {
+			for _, p := range parents[cur] {
+				findWriters(p)
+			}
+		}
+	}
+	for _, p := range parents[targetID] {
+		findWriters(p)
+	}
+	return candidates
+}
+
+// reviewUpstream traverses eligible non-editable dependencies (stopping at
+// protected gate boundaries) to find nearest editable writers, routes findings
+// by OwnedPathPrefixes when available, and invalidates verification steps on
+// each selected path.
+func reviewUpstream(d *WorkItemDetail, id string, verdict *ReviewVerdict) map[string]bool {
+	candidates := RemediationWriterCandidates(d.Nodes, d.Edges, id)
+	if len(candidates) == 0 {
+		return map[string]bool{}
+	}
+
+	selected := selectRemediationWriters(candidates, verdict)
+	if len(selected) == 0 {
+		return map[string]bool{}
+	}
+
+	nodes := make(map[string]TaskNode, len(d.Nodes))
+	parents := make(map[string][]string, len(d.Edges))
+	for _, n := range d.Nodes {
+		nodes[n.ID] = n
+	}
+	for _, e := range d.Edges {
+		parents[e.ToNodeID] = append(parents[e.ToNodeID], e.FromNodeID)
+	}
+
+	// Mark selected writers and verification steps along paths from selected writers to review.
+	reachesSelected := map[string]bool{}
+	reopen := map[string]bool{}
+	var mark func(string) bool
+	mark = func(cur string) bool {
+		if ok, done := reachesSelected[cur]; done {
+			return ok
+		}
+		reachesSelected[cur] = false
+		n, ok := nodes[cur]
+		if !ok {
+			return false
+		}
+		if isEditableWriter(n) {
+			if selected[cur] {
+				reachesSelected[cur] = true
+				reopen[cur] = true
+			}
+			return reachesSelected[cur]
+		}
+		if isTraversableNonEditable(n) {
+			hit := false
+			for _, p := range parents[cur] {
+				if mark(p) {
+					hit = true
+				}
+			}
+			reachesSelected[cur] = hit
+			if hit && (n.NodeKind == NodeKindVerify || n.VerifySpec != nil) {
+				reopen[cur] = true
+			}
+		}
+		return reachesSelected[cur]
+	}
+	for _, p := range parents[id] {
+		mark(p)
+	}
+	return reopen
+}
+
+func selectRemediationWriters(candidates []TaskNode, verdict *ReviewVerdict) map[string]bool {
+	if len(candidates) == 0 {
+		return nil
+	}
+	all := make(map[string]bool, len(candidates))
+	for _, w := range candidates {
+		all[w.ID] = true
+	}
+	if verdict == nil {
+		return all
+	}
+	var scoped, unscoped []TaskNode
+	for _, w := range candidates {
+		if len(w.OwnedPathPrefixes) > 0 {
+			scoped = append(scoped, w)
+		} else {
+			unscoped = append(unscoped, w)
+		}
+	}
+	if len(scoped) == 0 {
+		return all
+	}
+	paths := RemediationFilePaths(verdict)
+	if len(paths) == 0 {
+		if len(unscoped) == 0 {
+			return nil
+		}
+		selected := make(map[string]bool, len(unscoped))
+		for _, w := range unscoped {
+			selected[w.ID] = true
+		}
+		return selected
+	}
+	selected := map[string]bool{}
+	for _, file := range paths {
+		matched := false
+		for _, w := range scoped {
+			if matchesOwnedPrefix(file, w.OwnedPathPrefixes) {
+				selected[w.ID] = true
+				matched = true
+			}
+		}
+		if !matched {
+			if len(unscoped) > 0 {
+				for _, w := range unscoped {
+					selected[w.ID] = true
+				}
+			} else {
+				return nil
+			}
+		}
+	}
+	return selected
+}
+
+// ShortCircuitReviewNode halts a pending review node to blocked/human-gate when
+// host remediation detects an unchanged or previously rejected tree before
+// intermediate verification runs.
+func (s *SQLiteService) ShortCircuitReviewNode(ctx context.Context, workspaceRoot, workItemID, nodeID, reason string, handoff *NodeHandoff) (AdvanceNodeResult, error) {
+	detail, err := s.GetWorkItem(ctx, workspaceRoot, workItemID)
+	if err != nil {
+		return AdvanceNodeResult{}, err
+	}
+	if detail == nil {
+		return AdvanceNodeResult{}, fmt.Errorf("work item not found: %s", workItemID)
+	}
+	if detail.ArchivedAt != "" || !IsRetryableWorkItemStatus(detail.Status) {
+		return AdvanceNodeResult{}, fmt.Errorf("work item %s (status=%s) cannot short-circuit review", detail.ID, detail.Status)
+	}
+	var node *TaskNode
+	for i := range detail.Nodes {
+		if detail.Nodes[i].ID == strings.TrimSpace(nodeID) {
+			node = &detail.Nodes[i]
+			break
+		}
+	}
+	if node == nil {
+		return AdvanceNodeResult{}, fmt.Errorf("node not found: %s", nodeID)
+	}
+	if node.NodeKind != NodeKindReview || node.Status != NodePending || strings.TrimSpace(node.ExecutionToken) != "" {
+		return AdvanceNodeResult{}, fmt.Errorf("review node %s cannot be short-circuited (status=%s)", node.ID, node.Status)
+	}
+	if handoff != nil {
+		cp := *handoff
+		cp.Status = "blocked"
+		handoff = &cp
+	}
+	return s.commitNodeTransition(ctx, workspaceRoot, detail, node, "", NodeBlocked, node.RetryCount, nil, handoff, DecisionHumanGate, reason)
+}
+
+// ResumeReview preserves the cycle budget. External edits need fresh
+// verification, while a previously rejected tree still needs an editor.
+func (s *SQLiteService) ResumeReview(ctx context.Context, root string, d *WorkItemDetail, n *TaskNode, tree string, editable bool) (AdvanceNodeResult, error) {
+	if n.NodeKind != NodeKindReview || (n.Status != NodeBlocked && n.Status != NodeFailed) || strings.TrimSpace(n.ExecutionToken) != "" || n.Handoff == nil || tree == "" {
+		return AdvanceNodeResult{}, fmt.Errorf("cannot resume review %s", n.ID)
+	}
+	h := n.Handoff
+	count := n.RetryCount
+	decision := DecisionContinue
+	if h.HasRejectedTree(tree) {
+		v := h.ReviewVerdict
+		if !editable || count >= n.MaxRetries || v.Validate() != nil || v.Verdict != "changes-requested" || len(reviewUpstream(d, n.ID, v)) == 0 {
+			return AdvanceNodeResult{Decision: DecisionHumanGate, Reason: "Review tree unchanged: " + h.Summary}, nil
+		}
+		count++
+		decision = DecisionRetry
+	}
+	return s.commitNodeTransition(ctx, root, d, n, "", NodePending, count, nil, h, decision, "resume review")
 }
