@@ -857,7 +857,7 @@ func TestTeamRemediationOwnershipAndFeedback(t *testing.T) {
 	check := func(want string, nodes ...workflow.TaskNode) {
 		t.Helper()
 		got, err := remediationOwners(nodes, edges, "review", h)
-		if want == "" && err == nil || want != "" && (err != nil || len(got) != 1 || !got[want]) {
+		if want == "" && (err == nil || len(got) != 0) || want != "" && (err != nil || len(got) != 1 || !got[want]) {
 			t.Fatalf("want %q got %v %v", want, got, err)
 		}
 	}
@@ -869,7 +869,9 @@ func TestTeamRemediationOwnershipAndFeedback(t *testing.T) {
 	}
 	check("b", a, b)
 	h.ReviewVerdict.Spec = nil
+	h.ReviewVerdict.Standards[0].Location = "b.go:2"
 	check("", a, b)
+	check("", b)
 	h.ReviewVerdict = nil
 	b.OwnedPathPrefixes = []string{"src"}
 	check("", b)

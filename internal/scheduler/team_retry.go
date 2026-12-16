@@ -29,15 +29,18 @@ type teamReplay struct {
 var diagnosticPath = regexp.MustCompile(`(?:^|[[:space:](])([^[:space:]():]+\.[[:alnum:]]+):[0-9]+`)
 
 func remediationOwners(nodes []workflow.TaskNode, edges []workflow.TaskEdge, targetID string, h *workflow.NodeHandoff) (map[string]bool, error) {
-	candidates := workflow.RemediationWriterCandidates(nodes, edges, targetID)
 	var files []string
 	if v := h.ReviewVerdict; v != nil {
 		files = workflow.RemediationFilePaths(v)
+		if len(files) == 0 {
+			return nil, fmt.Errorf("no hard findings to remediate")
+		}
 	} else {
 		for _, match := range diagnosticPath.FindAllStringSubmatch(h.Summary, -1) {
 			files = append(files, match[1])
 		}
 	}
+	candidates := workflow.RemediationWriterCandidates(nodes, edges, targetID)
 	owners := map[string]bool{}
 	for _, file := range files {
 		file = path.Clean(file)

@@ -205,28 +205,22 @@ func preserveReviewHistory(previous, current *NodeHandoff) {
 	}
 }
 
-// RemediationFilePaths returns hard finding paths, falling back to judgement paths only when no hard findings exist.
+// RemediationFilePaths returns only hard finding paths.
 func RemediationFilePaths(v *ReviewVerdict) []string {
 	if v == nil {
 		return nil
 	}
-	collect := func(hardOnly bool) []string {
-		var files []string
-		for _, axis := range [][]ReviewFinding{v.Standards, v.Spec} {
-			for _, f := range axis {
-				if hardOnly && f.Severity != "hard" {
-					continue
-				}
-				file, _, _ := strings.Cut(f.Location, ":")
-				files = append(files, strings.TrimSpace(file))
+	var files []string
+	for _, axis := range [][]ReviewFinding{v.Standards, v.Spec} {
+		for _, f := range axis {
+			if f.Severity != "hard" {
+				continue
 			}
+			file, _, _ := strings.Cut(f.Location, ":")
+			files = append(files, strings.TrimSpace(file))
 		}
-		return files
 	}
-	if hard := collect(true); len(hard) > 0 {
-		return hard
-	}
-	return collect(false)
+	return files
 }
 
 func normalizeOwnedPath(raw string) string {

@@ -1704,6 +1704,10 @@ func selectRemediationWriters(candidates []TaskNode, verdict *ReviewVerdict) map
 	if len(candidates) == 0 {
 		return nil
 	}
+	paths := RemediationFilePaths(verdict)
+	if verdict != nil && len(paths) == 0 {
+		return nil
+	}
 	all := make(map[string]bool, len(candidates))
 	for _, w := range candidates {
 		all[w.ID] = true
@@ -1721,17 +1725,6 @@ func selectRemediationWriters(candidates []TaskNode, verdict *ReviewVerdict) map
 	}
 	if len(scoped) == 0 {
 		return all
-	}
-	paths := RemediationFilePaths(verdict)
-	if len(paths) == 0 {
-		if len(unscoped) == 0 {
-			return nil
-		}
-		selected := make(map[string]bool, len(unscoped))
-		for _, w := range unscoped {
-			selected[w.ID] = true
-		}
-		return selected
 	}
 	selected := map[string]bool{}
 	for _, file := range paths {
