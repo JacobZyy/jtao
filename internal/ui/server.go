@@ -108,6 +108,7 @@ type ConcurrencyConfigRequest = scheduler.ConcurrencyConfigUpdate
 // Server serves the embedded WorkItem progress overview UI, SSE stream, and local control APIs.
 type Server struct {
 	snapshots         snapshotCache
+	health            runner.WorktreeHealthMonitor
 	Workflow          *workflow.SQLiteService
 	Deploy            deploy.Monitor
 	BinaryPath        string
@@ -133,6 +134,8 @@ func (s *Server) Handler() http.Handler {
 	fileServer := http.FileServer(http.FS(sub))
 
 	mux := http.NewServeMux()
+	mux.HandleFunc("/api/worktrees/health", s.handleWorktreeHealth)
+	mux.HandleFunc("/api/worktrees/prune", localDeploy(s.handleWorktreePrune))
 	mux.HandleFunc("/api/overview", s.handleOverview)
 	mux.HandleFunc("/api/events", s.handleEvents)
 	mux.HandleFunc("/api/deploy/status", localDeploy(s.handleDeployStatus))
@@ -167,22 +170,33 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) snapshotWithOptions(ctx context.Context, opts OverviewOptions) (OverviewSnapshot, error) {
-	resolve := s.ResolveWorkspaces
-	if resolve == nil {
-		resolve = workflow.ListRegisteredWorkspaces
-	}
-	registered, err := resolve()
+	all, err := s.worktreeRoots()
 	if err != nil {
 		return OverviewSnapshot{}, err
 	}
 	if err := ctx.Err(); err != nil {
 		return OverviewSnapshot{}, err
 	}
+	opts.Deploy = &s.Deploy
+	snap := CollectOverviewWithOptions(ctx, s.Workflow, all, opts)
+	snap.WorktreeHealth = s.health.Snapshot(all)
+	return snap, nil
+}
+
+func (s *Server) worktreeRoots() ([]string, error) {
+	resolve := s.ResolveWorkspaces
+	if resolve == nil {
+		resolve = workflow.ListRegisteredWorkspaces
+	}
+	registered, err := resolve()
+	if err != nil {
+		return nil, err
+	}
+
 	all := make([]string, 0, len(registered)+len(s.ExtraWorkspaces))
 	all = append(all, registered...)
 	all = append(all, s.ExtraWorkspaces...)
-	opts.Deploy = &s.Deploy
-	return CollectOverviewWithOptions(ctx, s.Workflow, all, opts), nil
+	return normalizeUniquePaths(all), nil
 }
 
 func parseTruthyQueryParam(raw string) bool {

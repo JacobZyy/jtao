@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -206,5 +207,60 @@ func TestTeamWorktreeTerminalExit(t *testing.T) {
 	stored, err := LatestRun(ctx, wf, root, res.Run.ID, id)
 	if err != nil || stored.TeamWorktrees["build"] == nil || stored.TeamWorktrees["build"].Path != "" || stored.TeamWorktrees["build"].CleanupReason != "no-output" {
 		t.Fatalf("team checkout: %+v %v", stored, err)
+	}
+}
+
+func TestSweepAllWorkspacesStripStale(t *testing.T) {
+	root, wf, id := cleanupFixture(t)
+	ctx := t.Context()
+	r := recordCheckout(t, root, wf, id, "blocked")
+	cache := filepath.Join(r.Worktree.Path, "node_modules")
+	if err := os.MkdirAll(cache, 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeSoloFile(t, cache, "pkg", "hello")
+	writeSoloFile(t, r.Worktree.Path, "source", "keep")
+	db, err := wf.DB(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sweep := func(dry bool) WorktreeSweepResult {
+		t.Helper()
+		got, err := SweepAllWorkspaces(ctx, wf, []string{root, root, t.TempDir()}, dry, true)
+		if err != nil || len(got.Workspaces) != 2 || got.Removed != 0 {
+			t.Fatalf("%+v %v", got, err)
+		}
+		return got
+	}
+	if got := sweep(false); len(got.Candidates) != 0 {
+		t.Fatal(got)
+	}
+	if _, err := db.Exec("UPDATE runs SET updated_at=datetime('now','-2 days') WHERE id=?", r.ID); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := AcquireLease(ctx, db, "workitem:"+id, "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := sweep(false)
+	lease.Release()
+	if len(got.Candidates) != 0 {
+		t.Fatal(got)
+	}
+	if got := sweep(true); len(got.Candidates) != 1 || got.StrippedCount != 0 {
+		t.Fatal(got)
+	}
+	if got := sweep(false); got.StrippedCount != 1 || got.FreedBytes < 5 {
+		t.Fatal(got)
+	}
+	stored, err := loadRun(ctx, db, r.ID)
+	if err != nil || stored.Worktree.StrippedAt == "" || stored.Worktree.Path != r.Worktree.Path {
+		t.Fatal(stored, err)
+	}
+	if _, err := os.Stat(cache); !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(r.Worktree.Path, "source")); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -99,3 +99,17 @@ func TestWorktreePruneCommandAndUIStartup(t *testing.T) {
 		}
 	}
 }
+
+func TestDiskHealthCommands(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("JTAO_REGISTRY_PATH", filepath.Join(root, "registry.json"))
+	for _, args := range [][]string{{"disk-health"}, {"prune-worktrees", "--strip-stale", "--dry-run"}} {
+		cmd := NewRootCmd()
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetArgs(append(append([]string{"work"}, args...), "--workspace", root, "--json", "--all-workspaces"))
+		if err := cmd.Execute(); err != nil || !json.Valid(out.Bytes()) {
+			t.Fatal(err, out.String())
+		}
+	}
+}

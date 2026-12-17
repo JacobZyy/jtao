@@ -31,12 +31,13 @@ const (
 
 // OverviewSnapshot is the read-only global progress view across registered workspaces.
 type OverviewSnapshot struct {
-	GeneratedAt   string                       `json:"generatedAt"`
-	Workspaces    []WorkspaceSummary           `json:"workspaces"`
-	Counts        OverviewCounts               `json:"counts"`
-	Concurrency   *scheduler.ConcurrencyStatus `json:"concurrency,omitempty"`
-	DeployTargets []deploy.TargetStatus        `json:"deployTargets,omitempty"`
-	Items         []WorkItemProgress           `json:"items"`
+	WorktreeHealth runner.WorktreeHealth        `json:"worktreeHealth"`
+	GeneratedAt    string                       `json:"generatedAt"`
+	Workspaces     []WorkspaceSummary           `json:"workspaces"`
+	Counts         OverviewCounts               `json:"counts"`
+	Concurrency    *scheduler.ConcurrencyStatus `json:"concurrency,omitempty"`
+	DeployTargets  []deploy.TargetStatus        `json:"deployTargets,omitempty"`
+	Items          []WorkItemProgress           `json:"items"`
 }
 
 // WorkspaceSummary identifies one observed repository and any read error encountered.

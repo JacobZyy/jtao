@@ -22,19 +22,56 @@ func newWorkCmd(app *App) *cobra.Command {
 		Short: "Manage unified WorkItem task DAGs, tokens, and real verification receipts",
 	}
 
-	var dryRun bool
+	roots := func(all bool) ([]string, error) {
+		paths := []string{app.Workspace}
+		if all {
+			registered, err := workflow.ListRegisteredWorkspaces()
+			if err != nil {
+				return nil, err
+			}
+			paths = append(paths, registered...)
+		}
+		return paths, nil
+	}
+	var healthAll bool
+	health := &cobra.Command{Use: "disk-health", Short: "Show host free space and JTAO checkout sizes", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+		paths, err := roots(healthAll)
+		if err != nil {
+			return err
+		}
+		report := runner.ScanWorktreeHealth(cmd.Context(), paths)
+		if err := cmd.Context().Err(); err != nil {
+			return err
+		}
+		return app.printResult(cmd, report, func() string {
+			lines := []string{fmt.Sprintf("status=%s freeBytes=%d totalBytes=%d worktrees=%d worktreeBytes=%d", report.Status, report.FreeBytes, report.TotalBytes, report.WorktreeCount, report.WorktreeBytes)}
+			for _, item := range report.Worktrees {
+				lines = append(lines, fmt.Sprintf("%d %s", item.Bytes, item.Path))
+			}
+			return strings.Join(append(lines, report.Errors...), "\n")
+		})
+	}}
+	health.Flags().BoolVar(&healthAll, "all-workspaces", false, "Include all registered workspaces")
+	workCmd.AddCommand(health)
+	var dryRun, pruneAll, stripStale bool
 	prune := &cobra.Command{
-		Use: "prune-worktrees", Short: "Clean leftover worktrees for terminal work items in this workspace", Args: cobra.NoArgs,
+		Use: "prune-worktrees", Short: "Clean leftover worktrees for terminal work items", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			result, err := scheduler.SweepTerminalWorktrees(cmd.Context(), app.Workflow, app.Workspace, dryRun)
+			paths, err := roots(pruneAll)
 			if err != nil {
 				return err
 			}
-			return app.printResult(cmd, result, func() string {
-				return strings.TrimSpace(fmt.Sprintf("dry-run=%t candidates=%d removed=%d\n%s", dryRun, len(result.Candidates), result.Removed, strings.Join(result.Candidates, "\n")))
-			})
+			result, sweepErr := scheduler.SweepAllWorkspaces(cmd.Context(), app.Workflow, paths, dryRun, stripStale)
+			if err := app.printResult(cmd, result, func() string {
+				return strings.TrimSpace(fmt.Sprintf("dry-run=%t candidates=%d removed=%d freedBytes=%d stripped=%d skipped=%d\n%s", dryRun, len(result.Candidates), result.Removed, result.FreedBytes, result.StrippedCount, len(result.Skipped), strings.Join(append(result.Candidates, result.Skipped...), "\n")))
+			}); err != nil {
+				return err
+			}
+			return sweepErr
 		},
 	}
+	prune.Flags().BoolVar(&pruneAll, "all-workspaces", false, "Include all registered workspaces")
+	prune.Flags().BoolVar(&stripStale, "strip-stale", false, "Strip ignored build caches of idle resumable runs after 24 hours")
 	prune.Flags().BoolVar(&dryRun, "dry-run", false, "List candidate paths without removing worktrees or pruning Git registrations")
 	workCmd.AddCommand(prune)
 	workCmd.AddCommand(&cobra.Command{Use: "finish [action-id]", Short: "List finish actions or run one by ID", Args: cobra.MaximumNArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
