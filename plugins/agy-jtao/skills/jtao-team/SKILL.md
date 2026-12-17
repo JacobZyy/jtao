@@ -9,6 +9,7 @@ description: >-
 # jtao Team Mode (Detached Concurrent Multi-Role DAG)
 
 Always pass the current repository's absolute path as `workspace_root` on every `jtao` MCP tool call. Never block the chat turn by running `jtao team run` synchronously in shell — always use the non-blocking `scheduler_*` MCP tools.
+During implementation, follow repository standards first and apply personal guidelines (`jt-code-philosophy` / `~/.jtao/standards.md`) when available.
 
 ## Routing User Intent
 

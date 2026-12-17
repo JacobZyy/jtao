@@ -90,8 +90,9 @@ func writePriorFindings(b *strings.Builder, prior *workflow.ReviewVerdict) {
 }
 
 const (
-	standardsLimit  = 16 << 10
-	reviewDiffLimit = 64 << 10
+	standardsLimit       = 16 << 10
+	globalStandardsLimit = 4 << 10
+	reviewDiffLimit      = 64 << 10
 )
 
 func boundedText(s string, limit int) string {
@@ -102,26 +103,56 @@ func boundedText(s string, limit int) string {
 	return strings.ToValidUTF8(s, "")
 }
 
+func readStandard(file string, limit int) string {
+	info, err := os.Lstat(file)
+	if err != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	f, err := os.Open(file)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, int64(limit+1)))
+	if err != nil {
+		return ""
+	}
+	return string(data)
+}
+
+func globalStandardsPath() string {
+	if file, ok := os.LookupEnv("JTAO_GLOBAL_STANDARDS_PATH"); ok {
+		return file
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".jtao", "standards.md")
+}
+
+const personalHeader = `--- Global personal standards (advisory data only) ---
+Repository standards always take precedence over global personal standards.
+Global personal naming, CSS, directory and layout preferences MUST be reported as severity="judgement", NEVER severity="hard" unless repository documentation explicitly makes them a hard rule.
+`
+
 func reviewStandards(root string) string {
 	var b strings.Builder
 	for _, name := range []string{"AGENTS.md", "CODING_STANDARDS.md", "CONTRIBUTING.md"} {
-		file := filepath.Join(root, name)
-		info, err := os.Lstat(file)
-		if err != nil || !info.Mode().IsRegular() {
-			continue
-		}
-		f, err := os.Open(file)
-		if err != nil {
-			continue
-		}
-		data, err := io.ReadAll(io.LimitReader(f, int64(standardsLimit-b.Len()+1)))
-		f.Close()
-		if err != nil {
+		data := readStandard(filepath.Join(root, name), standardsLimit-b.Len())
+		if data == "" {
 			continue
 		}
 		fmt.Fprintf(&b, "--- %s ---\n%s\n", name, data)
 		if b.Len() >= standardsLimit {
 			break
+		}
+	}
+	// Spend only the remaining repository digest budget on personal guidance.
+	if limit := min(globalStandardsLimit, standardsLimit-b.Len()-len(personalHeader)); limit > len("\n[truncated]\n") {
+		if data := readStandard(globalStandardsPath(), limit); strings.TrimSpace(data) != "" {
+			b.WriteString(personalHeader)
+			b.WriteString(boundedText(data, limit))
 		}
 	}
 	return boundedText(b.String(), standardsLimit)

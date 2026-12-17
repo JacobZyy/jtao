@@ -6,6 +6,7 @@ description: Launch, inspect, pause, stop, or resume detached background jtao So
 # jtao Solo Mode (Detached Background Loop)
 
 Always pass the current repository's absolute path as `workspace_root` on every `jtao` MCP tool call. Never block the chat turn by running `jtao solo run` synchronously in shell — always use the non-blocking `scheduler_*` MCP tools.
+During implementation, follow repository standards first and apply personal guidelines (`jt-code-philosophy` / `~/.jtao/standards.md`) when available.
 
 ## Routing User Intent
 

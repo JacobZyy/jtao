@@ -20,6 +20,10 @@ func newStandardsCmd(app *App) *cobra.Command {
   },
   "layers": ["cmd", "internal", "pkg"]
 }
+Optional rules.fileNaming counts one violation per mismatched source filename.
+Set {"style":"auto","budget":0} to infer the most frequent style across the
+repository. Ties prefer camelCase, then kebab-case, then PascalCase. Any of
+these styles can also be specified directly. Omit the rule to disable it.
 Layers are repository-relative prefixes from high to low. Imports from a later
 layer to an earlier one violate the rule. Exemptions use exact repository paths.
 Without baselines, check reports STOCK. Freeze records per-rule, per-path

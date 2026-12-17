@@ -12,6 +12,7 @@ import (
 )
 
 func TestReviewPromptRounds(t *testing.T) {
+	t.Setenv("JTAO_GLOBAL_STANDARDS_PATH", "")
 	s := reviewScope{root: initSoloGitRepo(t)}
 	var err error
 	s.base, err = s.current()
@@ -65,6 +66,7 @@ func TestReviewPromptRounds(t *testing.T) {
 }
 
 func TestReviewInputLimits(t *testing.T) {
+	t.Setenv("JTAO_GLOBAL_STANDARDS_PATH", "")
 	root := t.TempDir()
 	for _, name := range []string{"AGENTS.md", "CODING_STANDARDS.md", "CONTRIBUTING.md"} {
 		writeSoloFile(t, root, name, "rule from "+name)
@@ -91,5 +93,95 @@ func TestReviewInputLimits(t *testing.T) {
 	}
 	if reviewStandards(other) != "" {
 		t.Fatal("followed symlink")
+	}
+}
+
+func TestPersonalStandardsPrompt(t *testing.T) {
+	s := reviewScope{root: initSoloGitRepo(t)}
+	var err error
+	s.base, err = s.current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeSoloFile(t, s.root, "AGENTS.md", "local rule")
+	dir := t.TempDir()
+	writeSoloFile(t, dir, "personal.md", "personal rule")
+	t.Setenv("JTAO_GLOBAL_STANDARDS_PATH", filepath.Join(dir, "personal.md"))
+	_, prompt, err := s.prepare(workflow.TaskNode{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"local rule", "personal rule", "Repository standards always take precedence", "naming, CSS, directory and layout", `severity="judgement", NEVER severity="hard"`, "unless repository documentation explicitly makes them a hard rule"} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	if strings.Index(prompt, "local rule") >= strings.Index(prompt, "personal rule") {
+		t.Fatal("personal standards before repository standards")
+	}
+}
+
+func TestPersonalStandardsLimits(t *testing.T) {
+	root, dir := t.TempDir(), t.TempDir()
+	file := filepath.Join(dir, "personal.md")
+	t.Setenv("JTAO_GLOBAL_STANDARDS_PATH", file)
+	if reviewStandards(root) != "" {
+		t.Fatal("missing file was injected")
+	}
+	if _, err := os.Lstat(file); !os.IsNotExist(err) {
+		t.Fatal("unexpected personal file", err)
+	}
+	writeSoloFile(t, dir, "personal.md", strings.Repeat("界", globalStandardsLimit)+"TAIL")
+	docs := reviewStandards(root)
+	body, ok := strings.CutPrefix(docs, personalHeader)
+	if !ok || len(body) > 4096 || !strings.HasSuffix(body, "[truncated]\n") || !utf8.ValidString(body) || strings.Contains(body, "TAIL") {
+		t.Fatal("bad personal digest")
+	}
+	for _, size := range []int{standardsLimit - 1024, standardsLimit} {
+		writeSoloFile(t, root, "AGENTS.md", strings.Repeat("a", size))
+		docs = reviewStandards(root)
+		if len(docs) > standardsLimit || !utf8.ValidString(docs) || strings.Contains(docs, personalHeader) != (size < standardsLimit) || !strings.Contains(docs, strings.Repeat("a", standardsLimit-1024)) {
+			t.Fatalf("bad shared budget at %d", size)
+		}
+	}
+}
+
+func TestPersonalStandardsRegularOnly(t *testing.T) {
+	root, dir := t.TempDir(), t.TempDir()
+	writeSoloFile(t, dir, "target", "untrusted")
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(filepath.Join(dir, "target"), link); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []string{dir, link} {
+		t.Setenv("JTAO_GLOBAL_STANDARDS_PATH", file)
+		if reviewStandards(root) != "" {
+			t.Errorf("loaded %q", file)
+		}
+	}
+}
+
+func TestPersonalStandardsHome(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("JTAO_GLOBAL_STANDARDS_PATH", "")
+	if err := os.Unsetenv("JTAO_GLOBAL_STANDARDS_PATH"); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	dir := filepath.Join(home, ".jtao")
+	if reviewStandards(root) != "" {
+		t.Fatal("unexpected personal digest")
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatal("created personal standards directory", err)
+	}
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeSoloFile(t, dir, "standards.md", "home rule")
+	if !strings.Contains(reviewStandards(root), "home rule") {
+		t.Fatal("missing home rule")
 	}
 }

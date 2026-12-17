@@ -110,7 +110,8 @@ func excluded(file string, patterns []string) bool {
 	return false
 }
 
-func measure(ctx context.Context, root string, layers, exclude []string, changed bool, freezeOutput string) (snapshot, error) {
+func measure(ctx context.Context, root string, c config, changed bool, freezeOutput string) (snapshot, error) {
+	layers, exclude := c.Layers, c.Exclude
 	trackedOut, err := git(ctx, root, "ls-files", "--cached", "-z")
 	if err != nil {
 		return nil, err
@@ -195,6 +196,9 @@ func measure(ctx context.Context, root string, layers, exclude []string, changed
 	}
 	if len(targets) == 0 {
 		return data, nil
+	}
+	if p, enabled := c.Rules[fileNaming]; enabled {
+		data[fileNaming] = namingCounts(files, targets, p)
 	}
 	module, err := modulePath(root, layers)
 	if err != nil {

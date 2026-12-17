@@ -17,10 +17,11 @@ const (
 	lines       = "fileLines"
 	duplicates  = "duplicateLines"
 	reverse     = "reverseDependencies"
+	fileNaming  = "fileNaming"
 )
 
-var rules = []string{directories, lines, duplicates, reverse}
-var defaults = map[string]int{directories: 8, lines: 400, duplicates: 0, reverse: 0}
+var rules = []string{directories, lines, duplicates, reverse, fileNaming}
+var defaults = map[string]int{directories: 8, lines: 400, duplicates: 0, reverse: 0, fileNaming: 0}
 
 type Options struct {
 	Config                  string
@@ -28,6 +29,7 @@ type Options struct {
 }
 
 type policy struct {
+	Style  *string           `json:"style,omitempty"`
 	Budget *int              `json:"budget,omitempty"`
 	Exempt map[string]string `json:"exempt,omitempty"`
 }
@@ -58,6 +60,9 @@ func load(file string, optional bool) (config, error) {
 		return c, err
 	}
 	for name, p := range c.Rules {
+		if p.Style != nil && (name != fileNaming || (*p.Style != "auto" && !slices.Contains(namingStyles, *p.Style))) {
+			return c, fmt.Errorf("invalid style %q for %s", *p.Style, name)
+		}
 		if _, ok := defaults[name]; !ok || p.Budget != nil && *p.Budget < 0 {
 			return c, fmt.Errorf("invalid rule or budget: %s", name)
 		}
@@ -185,7 +190,7 @@ func Check(ctx context.Context, workspace string, o Options) (Report, error) {
 	if o.Freeze && o.Config != "" {
 		output = file
 	}
-	data, err := measure(ctx, root, c.Layers, c.Exclude, o.Changed, output)
+	data, err := measure(ctx, root, c, o.Changed, output)
 	if err != nil {
 		return Report{Status: "measure-error"}, fmt.Errorf("measure-error: %w", err)
 	}
@@ -216,7 +221,14 @@ func evaluate(c config, data snapshot, strict bool) (Report, snapshot) {
 			r.Skipped = append(r.Skipped, name+" (layers undeclared)")
 			continue
 		}
-		p := c.Rules[name]
+		p, configured := c.Rules[name]
+		if name == fileNaming && !configured {
+			continue
+		}
+		if name == fileNaming {
+			// Preserve an empty first freeze so later freezes cannot admit new paths.
+			next[name] = counts{}
+		}
 		budget := defaults[name]
 		if p.Budget != nil {
 			budget = *p.Budget
@@ -246,6 +258,9 @@ func evaluate(c config, data snapshot, strict bool) (Report, snapshot) {
 				r.Status = "FAIL"
 			}
 			r.Findings = append(r.Findings, Finding{name, path, n, budget, limit, status})
+			if name == fileNaming && c.Baselines[name] != nil && !exists {
+				continue
+			}
 			if next[name] == nil {
 				next[name] = counts{}
 			}

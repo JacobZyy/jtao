@@ -6,6 +6,7 @@ description: Manage structured WorkItem task DAGs inside Codex chat using jtao M
 # jtao Work Mode (Interactive WorkItem DAG)
 
 Always pass the current repository's absolute path as `workspace_root` on every `jtao` MCP tool call.
+During implementation, follow repository standards first and apply personal guidelines (`jt-code-philosophy` / `~/.jtao/standards.md`) when available.
 
 ## When to Use
 
