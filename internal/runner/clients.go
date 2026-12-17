@@ -259,7 +259,7 @@ func (CodexRunner) RunTurn(ctx context.Context, in RunTurnInput) (RunTurnResult,
 	if err != nil {
 		return RunTurnResult{}, err
 	}
-	env := buildExecutionEnv(in.Env, cfg)
+	env := buildTurnEnv(cwd, in.Env, cfg)
 
 	var tempFiles []string
 	defer func() {
@@ -370,7 +370,7 @@ func (ClaudeRunner) RunTurn(ctx context.Context, in RunTurnInput) (RunTurnResult
 	if err != nil {
 		return RunTurnResult{}, err
 	}
-	env := buildExecutionEnv(in.Env, cfg)
+	env := buildTurnEnv(cwd, in.Env, cfg)
 	binPath, err := ResolveBinaryInEnv("claude", env)
 	if err != nil {
 		return RunTurnResult{

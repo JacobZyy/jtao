@@ -13,6 +13,8 @@ import (
 
 // WorktreeHandle tracks an isolated git worktree created for a Solo run or Team node.
 type WorktreeHandle struct {
+	StrippedArtifacts       []string `json:"strippedArtifacts,omitempty"`
+	StrippedAt              string   `json:"strippedAt,omitempty"`
 	Enabled                 bool     `json:"enabled"`
 	Provider                string   `json:"provider,omitempty"`
 	OwnerRunID              string   `json:"ownerRunId,omitempty"`

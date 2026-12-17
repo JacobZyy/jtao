@@ -2,10 +2,15 @@ package runner
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+
+	_ "modernc.org/sqlite"
 )
 
 func (h WorktreeHandle) ownerMarker(gitDir string) string {
@@ -262,6 +267,11 @@ func checkWorktreeFiles(dir string) (string, error) {
 	if err != nil {
 		return "detect-changes-error", err
 	}
+	cfg := loadWorktreeConfig()
+	primary := ""
+	if IsLinkedWorktree(dir) {
+		primary, _ = ResolvePrimaryWorktree(dir)
+	}
 	for entry := range strings.SplitSeq(raw, "\x00") {
 		if entry == "" {
 			continue
@@ -270,22 +280,13 @@ func checkWorktreeFiles(dir string) (string, error) {
 		if !ignored {
 			return "changes-detected", nil
 		}
-		if isIgnoredCache(path) {
+		if _, ok := cacheDirectory(dir, path, cfg.ExtraCleanupCaches); ok {
+			if !safeCacheTree(filepath.Join(dir, path)) {
+				return "ignored-local-files", nil
+			}
 			continue
 		}
-		// Git collapses an ignored .jtao/ into one entry. It can contain
-		// another workflow DB or local setup, not just runtime markers.
-		if path == ".jtao/" {
-			entries, err := os.ReadDir(filepath.Join(dir, ".jtao"))
-			if err != nil {
-				return "detect-changes-error", err
-			}
-			for _, e := range entries {
-				if !e.Type().IsRegular() || !isRuntimeMarker(path+e.Name()) {
-					return "ignored-local-files", nil
-				}
-			}
-		} else if !isRuntimeMarker(path) {
+		if !safeIgnoredFile(dir, primary, path) {
 			return "ignored-local-files", nil
 		}
 	}
@@ -312,26 +313,6 @@ func isRuntimeMarker(path string) bool {
 	return path == ".jtao/runtime.txt" || path == ".jtao/verified"
 }
 
-func isIgnoredCache(path string) bool {
-	// --ignored=matching can report either a whole directory or individual
-	// entries (e.g. dist/*). Match directory components, never name prefixes.
-	for {
-		name, rest, dir := strings.Cut(path, "/")
-		if !dir {
-			return name == ".eslintcache" || name == ".stylelintcache" || strings.HasSuffix(name, ".tsbuildinfo")
-		}
-		switch name {
-		case ".jtao":
-			return false
-		case "node_modules", ".astro", ".generated", "__pycache__", ".nlab",
-			"dist", "build", "target", "coverage", ".cache", ".next", ".nuxt",
-			".turbo", ".vite", ".pytest_cache", ".mypy_cache", ".ruff_cache":
-			return true
-		}
-		path = rest
-	}
-}
-
 // A rebase can rewrite every SHA. Never infer containment of a whole range
 // from patch equivalence of its tip. Git cherry also skips merge commits.
 func worktreeHistoryIntegrated(dir, head, target string) bool {
@@ -345,4 +326,160 @@ func worktreeHistoryIntegrated(dir, head, target string) bool {
 	}
 	merges, err := runGit(dir, "rev-list", "--merges", "--max-count=1", base+".."+head)
 	return err == nil && merges == "" && allLocalCommitsContainedInRef(dir, base, head, target)
+}
+
+func safeIgnoredFile(dir, primary, path string) bool {
+	if isRuntimeMarker(path) {
+		return true
+	}
+	name := filepath.Base(path)
+	if path == ".jtao/" {
+		entries, err := os.ReadDir(filepath.Join(dir, path))
+		if err != nil {
+			return false
+		}
+		for _, e := range entries {
+			if e.IsDir() && e.Name() == "workflow" && primary != "" && emptyWorkflow(dir) {
+				continue
+			}
+			if !e.Type().IsRegular() || !isRuntimeMarker(path+e.Name()) {
+				return false
+			}
+		}
+		return true
+	}
+	if strings.HasPrefix(path, ".jtao/workflow/") {
+		return primary != "" && emptyWorkflow(dir)
+	}
+	if strings.HasPrefix(path, ".jtao/") {
+		return false
+	}
+	if name == ".eslintcache" || name == ".stylelintcache" || strings.HasSuffix(name, ".tsbuildinfo") {
+		info, err := os.Lstat(filepath.Join(dir, path))
+		return err == nil && info.Mode().IsRegular()
+	}
+	if primary == "" {
+		return false
+	}
+	if path == ".env.local" || path == ".worktreeinclude" {
+		return identicalFiles(dir, primary, path)
+	}
+	patterns, err := regularContents(filepath.Join(primary, ".worktreeinclude"))
+	if err != nil {
+		return false
+	}
+	for line := range strings.SplitSeq(string(patterns), "\n") {
+		pattern := strings.TrimSpace(line)
+		if pattern == "" || strings.HasPrefix(pattern, "#") || strings.HasPrefix(pattern, "!") {
+			continue
+		}
+		if match, _ := filepath.Match(pattern, path); match {
+			return identicalFiles(dir, primary, path)
+		}
+	}
+	return false
+}
+
+// Check every table, including tables introduced by later schema versions.
+// Read through SQLite so committed WAL rows are visible.
+func emptyWorkflow(dir string) bool {
+	root := filepath.Join(dir, ".jtao", "workflow")
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if !e.Type().IsRegular() {
+			return false
+		}
+		switch e.Name() {
+		case "workflow.db", "workflow.db-shm", "workflow.db-wal":
+		default:
+			return false
+		}
+	}
+	path := filepath.Join(root, "workflow.db")
+	info, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	if info.Size() == 0 {
+		return len(entries) == 1
+	}
+	u := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro"}
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return false
+	}
+	defer db.Close()
+	rows, err := db.Query("SELECT name FROM sqlite_schema WHERE type='table'")
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	var tables []string
+	for rows.Next() {
+		var name string
+		if rows.Scan(&name) != nil {
+			return false
+		}
+		tables = append(tables, name)
+	}
+	if rows.Err() != nil {
+		return false
+	}
+	for _, name := range tables {
+		var exists bool
+		if db.QueryRow(`SELECT EXISTS(SELECT 1 FROM "`+strings.ReplaceAll(name, `"`, `""`)+`")`).Scan(&exists) != nil || exists {
+			return false
+		}
+	}
+	return true
+}
+
+// Git reports ignored links without a slash. An ordinary file with the same
+// name is never a cache directory.
+func cacheDirectory(dir, path string, extra []string) (string, bool) {
+	parts := strings.Split(path, "/")
+	for i, name := range parts {
+		if name == ".jtao" || name == ".git" || name == "" {
+			break
+		}
+		rel := strings.Join(parts[:i+1], "/")
+		switch name {
+		case "node_modules", ".astro", ".generated", "__pycache__", ".nlab", "dist", "build", "target", "coverage",
+			".cache", ".next", ".nuxt", ".turbo", ".vite", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+			".codegraph", ".code-review-graph", ".umi", ".tanstack", ".output", ".wxt", ".parcel-cache", ".svelte-kit", ".angular", "tmp":
+		default:
+			matched := rel == "tests/artifacts"
+			for _, v := range extra {
+				if strings.TrimSuffix(v, "/") == rel {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
+		if i < len(parts)-1 {
+			return rel, true
+		}
+		info, err := os.Lstat(filepath.Join(dir, rel))
+		return rel, err == nil && info.Mode()&os.ModeSymlink != 0
+	}
+	return "", false
+}
+
+func safeCacheTree(path string) bool {
+	return filepath.WalkDir(path, func(_ string, e fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		switch e.Name() {
+		case ".env.local", ".worktreeinclude", ".git":
+			return os.ErrInvalid
+		}
+		return nil
+	}) == nil
 }

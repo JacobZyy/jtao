@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -368,6 +369,15 @@ func (s *SoloService) ResumeWithOptions(ctx context.Context, in SoloResumeInput)
 		if run.Worktree.Path != "" {
 			if info, statErr := os.Stat(run.Worktree.Path); statErr != nil || !info.IsDir() {
 				return SoloRunResult{}, fmt.Errorf("cannot resume run %s: preserved worktree missing at %s", run.ID, run.Worktree.Path)
+			}
+			if slices.ContainsFunc(run.Worktree.StrippedArtifacts, func(path string) bool {
+				return path == "node_modules" || strings.HasSuffix(path, "/node_modules")
+			}) {
+				if _, err := runner.RunWorktreeSetup(ctx, run.Worktree.Path, run.Provider, os.Environ(), 0); err != nil {
+					return SoloRunResult{}, fmt.Errorf("restore stripped dependencies: %w", err)
+				}
+				run.Worktree.StrippedArtifacts = nil
+				run.Worktree.StrippedAt = ""
 			}
 		}
 	}

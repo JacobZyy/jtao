@@ -15,6 +15,11 @@ const (
 	codexMCPKey      = "mcp_servers"
 )
 
+func buildTurnEnv(cwd string, base []string, cfg configfile.ExecutionConfig) []string {
+	env, _ := worktreeEnv(cwd, buildExecutionEnv(base, cfg), loadWorktreeConfig().SharedCacheEnabled)
+	return env
+}
+
 func buildExecutionEnv(base []string, cfg configfile.ExecutionConfig) []string {
 	if len(base) == 0 {
 		base = os.Environ()

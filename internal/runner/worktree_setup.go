@@ -92,13 +92,20 @@ func setupCandidatesForProvider(provider string) []setupCandidate {
 // RunWorktreeSetup resolves and executes any repository worktree setup script inside worktreeDir.
 func RunWorktreeSetup(ctx context.Context, worktreeDir, provider string, env []string, timeout time.Duration) (*WorktreeSetupSource, error) {
 	source, err := ResolveWorktreeSetup(provider, worktreeDir)
-	if err != nil || source == nil {
+	if err != nil {
 		return source, err
+	}
+	cfg := loadWorktreeConfig()
+	effectiveEnv, primary := worktreeEnv(worktreeDir, BuildAugmentedEnv(env, ""), cfg.SharedCacheEnabled)
+	if source == nil {
+		if primary != "" && cfg.SharedCacheEnabled {
+			return nil, shareNodeModules(worktreeDir, primary)
+		}
+		return nil, nil
 	}
 	if timeout <= 0 {
 		timeout = defaultWorktreeSetupTimeout
 	}
-	effectiveEnv := BuildAugmentedEnv(env, "")
 	res := ExecProcessGroup(ctx, "sh", []string{"-c", source.Script}, worktreeDir, effectiveEnv, timeout)
 	if res.StartFailed || res.TimedOut || res.Aborted || res.ExitCode != 0 {
 		excerpt := strings.TrimSpace(res.Stderr)

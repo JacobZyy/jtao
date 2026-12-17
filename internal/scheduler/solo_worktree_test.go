@@ -461,6 +461,30 @@ func testSoloMergePendingResume(t *testing.T, mode workflow.DeliveryMode) {
 		t.Fatalf("downstream should wait for integration: %+v", deps)
 	}
 
+	if mode == workflow.DeliveryLocalOnly {
+		stripped, err := runner.StripWorktreeArtifacts(*res.Run.Worktree)
+		if err != nil || len(stripped.StrippedArtifacts) != 1 || stripped.StrippedArtifacts[0] != "node_modules" {
+			t.Fatalf("strip: %+v %v", stripped, err)
+		}
+		res.Run.Worktree = &stripped
+		db, err := wf.DB(ctx, repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := updateRun(ctx, db, res.Run); err != nil {
+			t.Fatal(err)
+		}
+		// A failed setup must leave the persisted marker available for retry.
+		hook := filepath.Join(source, ".jtao", "worktree-setup.sh")
+		writeSoloFile(t, source, ".jtao/worktree-setup.sh", "exit 42")
+		if _, err := svc.Resume(ctx, repo, res.Run.ID, 0, 0, PacingConfig{}, fake); err == nil || !strings.Contains(err.Error(), "restore stripped dependencies") {
+			t.Fatalf("expected restore failure: %v", err)
+		}
+		if err := os.Remove(hook); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	// Clean primary worktree, then resume -> integrates with ZERO additional agent calls!
 	if err := os.Remove(dirtyFile); err != nil {
 		t.Fatal(err)
@@ -475,6 +499,9 @@ func testSoloMergePendingResume(t *testing.T, mode workflow.DeliveryMode) {
 	}
 	if resumed.Run.Status != "done" || resumed.WorkItem.Status != workflow.WorkDone {
 		t.Fatalf("expected done after resume integration, got run=%s wi=%s note=%s", resumed.Run.Status, resumed.WorkItem.Status, resumed.FinalNote)
+	}
+	if len(resumed.Run.Worktree.StrippedArtifacts) != 0 || resumed.Run.Worktree.StrippedAt != "" {
+		t.Fatal("resume retained stripped markers")
 	}
 	if calls != 2 || resumed.Turns != 0 || resumed.Run.CurrentIteration != res.Run.CurrentIteration {
 		t.Fatalf("expected zero model turns on resume, got %d calls and %+v", calls, resumed)
