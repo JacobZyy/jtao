@@ -186,6 +186,7 @@ func newWorkCmd(app *App) *cobra.Command {
 
 	// jtao work claim
 	var claimID, claimNode string
+	var reopenBlocked bool
 	claimCmd := &cobra.Command{
 		Use:   "claim",
 		Short: "Claim the next ready node and issue a one-time execution token",
@@ -198,7 +199,9 @@ func newWorkCmd(app *App) *cobra.Command {
 				}
 				wiID = active.ID
 			}
-			claimed, err := app.Workflow.ClaimNode(cmd.Context(), app.Workspace, wiID, claimNode)
+			claimed, err := app.Workflow.ClaimNodeWithInput(cmd.Context(), workflow.ClaimNodeInput{
+				WorkspaceRoot: app.Workspace, WorkItemID: wiID, NodeID: claimNode, ReopenBlocked: reopenBlocked,
+			})
 			if err != nil {
 				return err
 			}
@@ -210,6 +213,7 @@ func newWorkCmd(app *App) *cobra.Command {
 			})
 		},
 	}
+	claimCmd.Flags().BoolVar(&reopenBlocked, "reopen-blocked", false, "Allow claiming a blocked node with satisfied dependencies. Normal submission checks still apply.")
 	claimCmd.Flags().StringVar(&claimID, "id", "", "WorkItem ID (defaults to active)")
 	claimCmd.Flags().StringVar(&claimNode, "node", "", "Specific ready node ID")
 

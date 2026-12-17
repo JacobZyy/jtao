@@ -68,11 +68,18 @@ func TestMCPServerToolDiscoveryAndRoundTrip(t *testing.T) {
 		input, _ := tool.InputSchema.(map[string]any)
 		properties[tool.Name], _ = input["properties"].(map[string]any)
 		if tool.Name == "workflow_work_create" {
+			if !strings.Contains(tool.Description, "node_kind=merge") || !strings.Contains(tool.Description, "integrate (merge_gate)") {
+				t.Errorf("missing worktree guidance: %s", tool.Description)
+			}
 			schema, err := json.Marshal(tool.InputSchema)
 			if err != nil || !strings.Contains(string(schema), "command + args + env") || !strings.Contains(string(schema), "/bin/zsh -c") {
 				t.Fatalf("missing verify_spec guidance in schema %s, %v", schema, err)
 			}
 		}
+	}
+	flag, _ := properties["workflow_node_claim"]["reopen_blocked"].(map[string]any)
+	if flag["type"] != "boolean" {
+		t.Fatalf("reopen_blocked schema: %v", flag)
 	}
 	checkDescription := func(tool, field string, phrases ...string) {
 		t.Helper()
@@ -127,6 +134,16 @@ func TestMCPServerToolDiscoveryAndRoundTrip(t *testing.T) {
 	}
 
 	// 3. Call workflow_work_create -> workflow_node_claim -> workflow_receipt_run -> workflow_node_submit.
+	invalid, err := clientSession.CallTool(ctx, &mcp.CallToolParams{Name: "workflow_work_create", Arguments: map[string]any{
+		"title": "Invalid merge", "nodes": []map[string]any{{"id": "combine", "title": "Merge", "node_kind": "merge"}},
+	}})
+	if err != nil || !invalid.IsError {
+		t.Fatalf("default worktree accepted merge: %+v %v", invalid, err)
+	}
+	msg, _ := json.Marshal(invalid.Content)
+	if !strings.Contains(string(msg), "integrate (merge_gate)") {
+		t.Fatalf("unexpected rejection: %s", msg)
+	}
 	verifyArgs := []string{"-c", `test "$JTAO_MCP_VERIFY" = "a=*?" && echo pass`}
 	verifyEnv := map[string]string{"JTAO_MCP_VERIFY": "a=*?", "JTAO_EMPTY": ""}
 	createRes, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
@@ -174,6 +191,24 @@ func TestMCPServerToolDiscoveryAndRoundTrip(t *testing.T) {
 	}
 	if claimed.Node.VerifySpec == nil || claimed.Node.VerifySpec.Env["JTAO_MCP_VERIFY"] != "a=*?" {
 		t.Fatalf("missing env in claimed verifySpec: %s", claimBytes)
+	}
+
+	first := claimed.ExecutionToken
+	blocked, err := clientSession.CallTool(ctx, &mcp.CallToolParams{Name: "workflow_node_submit", Arguments: map[string]any{
+		"work_item_id": "mcp-e2e", "node_id": "n1", "execution_token": first, "status": "needs-input", "summary": "waiting",
+	}})
+	if err != nil || blocked.IsError {
+		t.Fatalf("block: %+v %v", blocked, err)
+	}
+	reopened, err := clientSession.CallTool(ctx, &mcp.CallToolParams{Name: "workflow_node_claim", Arguments: map[string]any{
+		"work_item_id": "mcp-e2e", "node_id": "n1", "reopen_blocked": true,
+	}})
+	if err != nil || reopened.IsError {
+		t.Fatalf("reopen: %+v %v", reopened, err)
+	}
+	rawClaim, _ := json.Marshal(reopened.StructuredContent)
+	if err := json.Unmarshal(rawClaim, &claimed); err != nil || claimed.ExecutionToken == "" || claimed.ExecutionToken == first {
+		t.Fatalf("reopened claim: %s %v", rawClaim, err)
 	}
 
 	recRes, err := clientSession.CallTool(ctx, &mcp.CallToolParams{

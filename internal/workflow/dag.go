@@ -247,6 +247,14 @@ func (s *SQLiteService) CreateWorkItem(ctx context.Context, in CreateWorkItemInp
 		return WorkItemDetail{}, err
 	}
 
+	if isolationMode == IsolationWorktree {
+		for _, node := range in.Nodes {
+			if strings.TrimSpace(string(node.NodeKind)) == "merge" {
+				return WorkItemDetail{}, fmt.Errorf("remove custom node %q with node_kind=merge: in worktree mode jtao Solo/Team automatically appends the built-in integrate (merge_gate) node to manage commits and primary integration. A custom merge node deadlocks because workers cannot commit", node.ID)
+			}
+		}
+	}
+
 	// Verify baseline receipt when configured (Rex long-running delivery invariant).
 	if strings.TrimSpace(in.BaselineReceiptID) != "" && in.BaselineSpec != nil {
 		if err := validateVerifySpec(in.BaselineSpec); err != nil {
@@ -407,6 +415,15 @@ func (s *SQLiteService) GetWorkItem(ctx context.Context, workspaceRoot, workItem
 	if err != nil {
 		return nil, err
 	}
+	return loadWorkItemDetail(ctx, db, workItemID)
+}
+
+type graphReader interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+func loadWorkItemDetail(ctx context.Context, db graphReader, workItemID string) (*WorkItemDetail, error) {
 	row := db.QueryRowContext(ctx, `SELECT `+workItemColumns+` FROM work_items WHERE id = ?`, strings.TrimSpace(workItemID))
 	wi, err := scanWorkItem(row)
 	if err == sql.ErrNoRows {
@@ -654,7 +671,24 @@ func (s *SQLiteService) ListReadyNodes(ctx context.Context, workspaceRoot, workI
 
 // ClaimNode seals a fresh one-time executionToken onto a ready (or already active) node.
 func (s *SQLiteService) ClaimNode(ctx context.Context, workspaceRoot, workItemID, nodeID string) (*ClaimedCommand, error) {
-	detail, err := s.GetWorkItem(ctx, workspaceRoot, workItemID)
+	return s.ClaimNodeWithInput(ctx, ClaimNodeInput{WorkspaceRoot: workspaceRoot, WorkItemID: workItemID, NodeID: nodeID})
+}
+
+// ClaimNodeWithInput checks dependencies and issues the token in one transaction.
+func (s *SQLiteService) ClaimNodeWithInput(ctx context.Context, in ClaimNodeInput) (*ClaimedCommand, error) {
+	workspaceRoot, workItemID, nodeID := in.WorkspaceRoot, strings.TrimSpace(in.WorkItemID), in.NodeID
+	db, _, err := s.openDB(ctx, workspaceRoot)
+	if err != nil {
+		return nil, err
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	detail, err := loadWorkItemDetail(ctx, tx, workItemID)
 	if err != nil {
 		return nil, err
 	}
@@ -665,7 +699,7 @@ func (s *SQLiteService) ClaimNode(ctx context.Context, workspaceRoot, workItemID
 	if detail.Status == WorkCancelled {
 		return nil, fmt.Errorf("work item %s is cancelled", workItemID)
 	}
-	ready := readyNodesFromDetail(*detail)
+	ready := claimableNodes(*detail, in.ReopenBlocked && IsRetryableWorkItemStatus(detail.Status))
 	if len(ready) == 0 {
 		return nil, nil
 	}
@@ -738,24 +772,17 @@ func (s *SQLiteService) ClaimNode(ctx context.Context, workspaceRoot, workItemID
 
 	token := newToken("exec")
 	now := s.nowISO()
-	db, _, err := s.openDB(ctx, workspaceRoot)
-	if err != nil {
-		return nil, err
-	}
-
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE task_nodes SET status = ?, execution_token = ?, updated_at = ?
 		WHERE work_item_id = ? AND id = ?
 	`, string(NodeActive), token, now, workItemID, target.ID); err != nil {
 		return nil, err
 	}
-	if detail.Status == WorkActive {
+	if target.Status == NodeBlocked && detail.Status == WorkBlocked {
+		if err := setWorkItemStatusTx(ctx, tx, workItemID, WorkActive, false, now); err != nil {
+			return nil, err
+		}
+	} else if detail.Status == WorkActive {
 		_, _ = tx.ExecContext(ctx, `UPDATE work_items SET status = ?, updated_at = ? WHERE id = ? AND status='active'`, string(WorkExecuting), now, workItemID)
 	}
 	if err := tx.Commit(); err != nil {
@@ -1222,6 +1249,10 @@ func IsPlaceholderEvidenceRef(ref string) bool {
 }
 
 func readyNodesFromDetail(d WorkItemDetail) []TaskNode {
+	return claimableNodes(d, false)
+}
+
+func claimableNodes(d WorkItemDetail, reopenBlocked bool) []TaskNode {
 	statusByID := make(map[string]NodeStatus, len(d.Nodes))
 	for _, n := range d.Nodes {
 		statusByID[n.ID] = n.Status
@@ -1259,7 +1290,7 @@ func readyNodesFromDetail(d WorkItemDetail) []TaskNode {
 
 	var ready []TaskNode
 	for _, n := range d.Nodes {
-		if n.Status != NodePending && n.Status != NodeActive {
+		if n.Status != NodePending && n.Status != NodeActive && !(reopenBlocked && n.Status == NodeBlocked) {
 			continue
 		}
 		if checkAncestors(n.ID) {
@@ -1331,7 +1362,7 @@ func insertGraphTx(ctx context.Context, tx *sql.Tx, workItemID string, nodes []T
 	return nil
 }
 
-func loadNodes(ctx context.Context, db *sql.DB, workItemID string) ([]TaskNode, error) {
+func loadNodes(ctx context.Context, db graphReader, workItemID string) ([]TaskNode, error) {
 	rows, err := db.QueryContext(ctx, `
 		SELECT id, work_item_id, node_kind, title, objective, role, status, order_index,
 		       parallel_group, can_edit_files, owned_path_prefixes_json, targets_json,
@@ -1381,7 +1412,7 @@ func loadNodes(ctx context.Context, db *sql.DB, workItemID string) ([]TaskNode, 
 	return out, rows.Err()
 }
 
-func loadEdges(ctx context.Context, db *sql.DB, workItemID string) ([]TaskEdge, error) {
+func loadEdges(ctx context.Context, db graphReader, workItemID string) ([]TaskEdge, error) {
 	rows, err := db.QueryContext(ctx, `SELECT from_node_id, to_node_id FROM task_edges WHERE work_item_id = ?`, workItemID)
 	if err != nil {
 		return nil, err

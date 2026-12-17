@@ -433,3 +433,112 @@ func TestBlueprintQualityPhases(t *testing.T) {
 		}
 	}
 }
+
+func TestCustomMergeRequiresNonWorktreeIsolation(t *testing.T) {
+	svc := NewService()
+	defer svc.Close()
+	in := CreateWorkItemInput{WorkspaceRoot: t.TempDir(), Title: "Custom merge", Nodes: []TaskNode{
+		{ID: "write"}, {ID: "combine", NodeKind: "merge"},
+	}}
+	for _, mode := range []IsolationMode{"", IsolationWorktree} {
+		in.IsolationMode = mode
+		_, err := svc.CreateWorkItem(t.Context(), in)
+		for _, want := range []string{"combine", "worktree", "integrate (merge_gate)", "cannot commit"} {
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("mode %q expected %q in %v", mode, want, err)
+			}
+		}
+	}
+	in.IsolationMode = IsolationDirect
+	if _, err := svc.CreateWorkItem(t.Context(), in); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReopenBlockedRequiresCompleteAncestors(t *testing.T) {
+	d := WorkItemDetail{Nodes: []TaskNode{{ID: "a", Status: NodeActive}, {ID: "b", Status: NodeDone}, {ID: "c", Status: NodeBlocked}},
+		Edges: []TaskEdge{{FromNodeID: "a", ToNodeID: "b"}, {FromNodeID: "b", ToNodeID: "c"}}}
+	if got := claimableNodes(d, true); len(got) != 1 || got[0].ID != "a" {
+		t.Fatalf("premature claim: %+v", got)
+	}
+	d.Nodes[0].Status = NodeDone
+	if got := claimableNodes(d, true); len(got) != 1 || got[0].ID != "c" {
+		t.Fatalf("expected c: %+v", got)
+	}
+}
+
+func TestReopenBlockedThroughIntegration(t *testing.T) {
+	ctx, ws := t.Context(), t.TempDir()
+	svc := NewService()
+	defer svc.Close()
+	item, err := svc.CreateWorkItem(ctx, CreateWorkItemInput{WorkspaceRoot: ws, Title: "Recover", Nodes: []TaskNode{
+		{ID: "check", VerifySpec: &VerifyCommandSpec{Command: "true"}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate, err := svc.EnsureIntegrationNode(ctx, ws, item.ID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkDone := func(want bool) {
+		t.Helper()
+		res, err := svc.EvaluateDoneGate(ctx, ws, item.ID)
+		if err != nil || res.OK != want {
+			t.Fatalf("DoneGate = %+v, %v", res, err)
+		}
+	}
+	first, err := svc.ClaimNode(ctx, ws, item.ID, "check")
+	if err != nil || first == nil {
+		t.Fatalf("initial claim: %v", err)
+	}
+	sub := SubmitNodeResultInput{WorkspaceRoot: ws, WorkItemID: item.ID, NodeID: "check", ExecutionToken: first.ExecutionToken, Status: "needs-input"}
+	if res, err := svc.SubmitNodeResult(ctx, sub); err != nil || res.Node.Status != NodeBlocked {
+		t.Fatalf("block: %+v %v", res, err)
+	}
+	if got, err := svc.ClaimNode(ctx, ws, item.ID, "check"); err != nil || got != nil {
+		t.Fatalf("default claim: %+v %v", got, err)
+	}
+	sub.Status = "pass"
+	reopen := func(nodeID string) {
+		t.Helper()
+		claim, err := svc.ClaimNodeWithInput(ctx, ClaimNodeInput{WorkspaceRoot: ws, WorkItemID: item.ID, NodeID: nodeID, ReopenBlocked: true})
+		if err != nil || claim == nil || claim.Node.ID != "check" || claim.ExecutionToken == "" || claim.ExecutionToken == sub.ExecutionToken {
+			t.Fatalf("reopen: %+v %v", claim, err)
+		}
+		got, err := svc.GetWorkItem(ctx, ws, item.ID)
+		if err != nil || got == nil || got.Status != WorkActive || got.Nodes[0].Status != NodeActive {
+			t.Fatalf("persisted state: %+v %v", got, err)
+		}
+		if _, err := svc.SubmitNodeResult(ctx, sub); err == nil {
+			t.Fatal("accepted stale token")
+		}
+		sub.ExecutionToken = claim.ExecutionToken
+		checkDone(false)
+	}
+	reopen("check")
+	if res, err := svc.SubmitNodeResult(ctx, sub); err != nil || res.Decision != DecisionBlocked {
+		t.Fatalf("missing receipt: %+v %v", res, err)
+	}
+	reopen("")
+	rec, err := svc.RecordReceipt(ctx, ws, ExecutionReceipt{WorkItemID: item.ID, NodeID: "check", Command: "true", Cwd: ws})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub.ReceiptID = rec.ID
+	if res, err := svc.SubmitNodeResult(ctx, sub); err != nil || len(res.NextNodeIDs) != 1 || res.NextNodeIDs[0] != gate {
+		t.Fatalf("advance: %+v %v", res, err)
+	}
+	if _, err := svc.SubmitNodeResult(ctx, sub); err == nil {
+		t.Fatal("accepted token twice")
+	}
+	checkDone(false)
+	claim, err := svc.ClaimNode(ctx, ws, item.ID, gate)
+	if err != nil || claim == nil || claim.Node.NodeKind != NodeKindMergeGate {
+		t.Fatalf("integration claim: %+v %v", claim, err)
+	}
+	if _, err := svc.SubmitNodeResult(ctx, SubmitNodeResultInput{WorkspaceRoot: ws, WorkItemID: item.ID, NodeID: gate, ExecutionToken: claim.ExecutionToken, Status: "pass"}); err != nil {
+		t.Fatal(err)
+	}
+	checkDone(true)
+}

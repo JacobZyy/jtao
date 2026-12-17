@@ -330,7 +330,7 @@ type createWorkNodeArg struct {
 	Title             string                      `json:"title" jsonschema:"Node title"`
 	Objective         string                      `json:"objective,omitempty" jsonschema:"Detailed node objective"`
 	Role              string                      `json:"role,omitempty" jsonschema:"Role (default: implementer)"`
-	NodeKind          string                      `json:"node_kind,omitempty" jsonschema:"task | plan | verify | review | merge"`
+	NodeKind          string                      `json:"node_kind,omitempty" jsonschema:"task | plan | verify | review | merge (merge is forbidden in worktree mode)"`
 	CanEditFiles      *bool                       `json:"can_edit_files,omitempty" jsonschema:"Whether this node may edit repository files (default true)"`
 	OwnedPathPrefixes []string                    `json:"owned_path_prefixes,omitempty" jsonschema:"Required for parallel editable nodes in Team mode (e.g. ['internal/auth/'])"`
 	Acceptance        string                      `json:"acceptance,omitempty" jsonschema:"Acceptance criteria"`
@@ -357,7 +357,7 @@ type workCreateArgs struct {
 	OriginClient    string                 `json:"origin_client,omitempty" jsonschema:"Fallback origin client when T3CODE_THREAD_ID is unset"`
 	OriginSessionID string                 `json:"origin_session_id,omitempty" jsonschema:"Fallback origin session ID when T3CODE_THREAD_ID is unset"`
 	DependsOn       []workDependencyArg    `json:"depends_on,omitempty" jsonschema:"Optional upstream WorkItem dependencies. Only set for genuine code/contract prerequisites (cross-repo contract, shared abstraction/removal prerequisite, or heavy refactor of the same source file). Do NOT chain unrelated same-repo WorkItems just because another run is active or touches a shared test file — Solo/Team runs use isolated git worktrees and AI merge integration by default. When serializing on a specific source file, depend on the exact WorkItem modifying that file rather than tail-chaining onto the latest active WorkItem."`
-	Nodes           []createWorkNodeArg    `json:"nodes,omitempty" jsonschema:"Custom DAG nodes (overrides blueprint)"`
+	Nodes           []createWorkNodeArg    `json:"nodes,omitempty" jsonschema:"Custom DAG nodes (overrides blueprint). In worktree mode omit node_kind=merge because jtao automatically appends integrate (merge_gate)."`
 	SetActive       bool                   `json:"set_active,omitempty" jsonschema:"Mark as workspace active WorkItem"`
 	ExportMarkdown  bool                   `json:"export_markdown,omitempty" jsonschema:"Also project .jtao/workflow/plans/<date>-<id>.md"`
 }
@@ -375,6 +375,7 @@ type workStatusOut struct {
 }
 
 type nodeClaimArgs struct {
+	ReopenBlocked bool   `json:"reopen_blocked,omitempty" jsonschema:"Allow claiming a blocked node with satisfied dependencies. Normal submission checks still apply."`
 	WorkspaceRoot string `json:"workspace_root,omitempty" jsonschema:"Absolute path to project workspace"`
 	WorkItemID    string `json:"work_item_id,omitempty" jsonschema:"WorkItem ID (defaults to active)"`
 	NodeID        string `json:"node_id,omitempty" jsonschema:"Optional specific ready node ID"`
@@ -456,6 +457,7 @@ func registerWorkflowTools(srv *mcp.Server, cfg Config) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name: "workflow_work_create",
 		Description: "Create a WorkItem with either a built-in blueprint or custom dependency-validated Task DAG. " +
+			"In worktree mode do not add custom node_kind=merge nodes. jtao automatically appends integrate (merge_gate). " +
 			"Independent same-repo WorkItems can run in parallel via isolated git worktrees. Only declare depends_on for genuine code/contract prerequisites. " +
 			"Prefer verify_spec command + args + env (executable, literal argument array, optional string map). Never wrap wildcard arguments in /bin/zsh -c or fish -c just to set variables. " +
 			"If the target repository has a project-level Stop Hook, avoid duplicate lint and full unit-test verify_spec commands on task nodes. " +
@@ -572,7 +574,9 @@ func registerWorkflowTools(srv *mcp.Server, cfg Config) {
 			}
 			wiID = active.ID
 		}
-		claimed, err := cfg.Workflow.ClaimNode(ctx, ws, wiID, in.NodeID)
+		claimed, err := cfg.Workflow.ClaimNodeWithInput(ctx, workflow.ClaimNodeInput{
+			WorkspaceRoot: ws, WorkItemID: wiID, NodeID: in.NodeID, ReopenBlocked: in.ReopenBlocked,
+		})
 		return nil, claimed, err
 	})
 

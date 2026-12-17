@@ -35,6 +35,28 @@ func TestWorkGraphAndReceiptEnv(t *testing.T) {
 	if err := run("create", "--title", "check", "--graph", graph, "--export-md=false"); err != nil {
 		t.Fatal(err)
 	}
+	claim := func(flags ...string) string {
+		t.Helper()
+		if err := run(append([]string{"claim", "--id", "check", "--node", "check"}, flags...)...); err != nil {
+			t.Fatal(err)
+		}
+		var got workflow.ClaimedCommand
+		if err := json.Unmarshal(out.Bytes(), &got); err != nil || got.ExecutionToken == "" {
+			t.Fatalf("claim: %s %v", out.Bytes(), err)
+		}
+		return got.ExecutionToken
+	}
+	first := claim()
+	if err := run("submit", "--id", "check", "--node", "check", "--token", first, "--status", "needs-input", "--summary", "waiting"); err != nil {
+		t.Fatal(err)
+	}
+	if err := run("claim", "--id", "check"); err == nil {
+		t.Fatal("claimed blocked node by default")
+	}
+	token := claim("--reopen-blocked")
+	if token == first {
+		t.Fatal("reused token")
+	}
 	if err := run("receipt", "run", "--env", "missing-value", "--", "printenv", "JTAO_FILTER"); err == nil {
 		t.Fatal("accepted --env without KEY=VALUE")
 	}
@@ -52,6 +74,12 @@ func TestWorkGraphAndReceiptEnv(t *testing.T) {
 	}
 	if verified, err := app.Workflow.VerifyReceipt(t.Context(), ws, rec.ReceiptID, *item.Nodes[0].VerifySpec); err != nil || !verified.OK {
 		t.Fatalf("receipt did not match graph: %+v, %v", verified, err)
+	}
+	if err := run("submit", "--id", "check", "--node", "check", "--token", token, "--receipt", rec.ReceiptID, "--summary", "verified"); err != nil {
+		t.Fatal(err)
+	}
+	if gate, err := app.Workflow.EvaluateDoneGate(t.Context(), ws, "check"); err != nil || !gate.OK {
+		t.Fatalf("DoneGate: %+v %v", gate, err)
 	}
 }
 

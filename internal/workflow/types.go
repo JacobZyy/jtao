@@ -272,6 +272,13 @@ type CreateWorkItemInput struct {
 	ExportMarkdown    bool
 }
 
+type ClaimNodeInput struct {
+	WorkspaceRoot string
+	WorkItemID    string
+	NodeID        string
+	ReopenBlocked bool
+}
+
 // ClaimedCommand is the host-sealed execution contract handed to an agent or scheduler.
 type ClaimedCommand struct {
 	ReviewFeedback       *ReviewVerdict `json:"-"`
@@ -378,6 +385,7 @@ type Service interface {
 	ExportMarkdown(ctx context.Context, workspaceRoot, workItemID string) (string, string, error)
 
 	ListReadyNodes(ctx context.Context, workspaceRoot, workItemID string) ([]TaskNode, error)
+	ClaimNodeWithInput(ctx context.Context, in ClaimNodeInput) (*ClaimedCommand, error)
 	ClaimNode(ctx context.Context, workspaceRoot, workItemID, nodeID string) (*ClaimedCommand, error)
 	SubmitNodeResult(ctx context.Context, in SubmitNodeResultInput) (AdvanceNodeResult, error)
 	AddEvidence(ctx context.Context, workspaceRoot, workItemID, nodeID, ref string) error
