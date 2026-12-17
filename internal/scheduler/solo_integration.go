@@ -137,7 +137,14 @@ func (s *SoloService) fastForwardSoloIntegration(
 			expectedPrimary = state.PrimaryHead
 			upstreamHead = upstream.UpstreamHead
 		}
-		result, err := runner.AdvancePrimaryFromWorktree(ctx, wt.Path, state.SourceHead, run.WorkItemID, expectedPrimary, upstreamHead)
+		var result runner.IntegrateWorktreeResult
+		var advanceErr error
+		if policy.publish {
+			result, advanceErr = runner.AdvancePublishFromWorktree(ctx, wt.Path, state.SourceHead, run.WorkItemID)
+		} else {
+			result, advanceErr = runner.AdvancePrimaryFromWorktree(ctx, wt.Path, state.SourceHead, run.WorkItemID, expectedPrimary, upstreamHead)
+		}
+
 		wt.IntegratedCommit = state.SourceHead
 		wt.IntegratedMessage = result.CommitMessage
 		wt.IntegratedBranch = result.PrimaryBranch
@@ -148,8 +155,8 @@ func (s *SoloService) fastForwardSoloIntegration(
 		}
 
 		out := soloIntegrationResult{status: string(workflow.WorkMergePending), reason: result.Reason, primaryHead: result.PrimaryHeadBefore, receiptIDs: receiptIDs}
-		if err != nil {
-			out.reason = fmt.Sprintf("primary worktree fast-forward blocked: %v", err)
+		if advanceErr != nil {
+			out.reason = fmt.Sprintf("primary worktree fast-forward blocked: %v", advanceErr)
 			wt.IntegrationError = out.reason
 			return out
 		}

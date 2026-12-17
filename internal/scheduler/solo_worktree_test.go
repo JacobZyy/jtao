@@ -1256,3 +1256,47 @@ func testSoloIntegrationConflict(t *testing.T, mode workflow.DeliveryMode) {
 		t.Fatalf("expected primary to remain at its single commit above base, got parent %s", head)
 	}
 }
+
+func TestSoloPrimaryOpenPRPublishesOffMain(t *testing.T) {
+	for _, key := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_NAMESPACE"} {
+		t.Setenv(key, "")
+		os.Unsetenv(key)
+	}
+	repo := initSoloGitRepo(t)
+	if err := os.MkdirAll(filepath.Join(repo, ".jtao"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeSoloFile(t, repo, ".jtao/project.json", `{"finishActions":[{"id":"pr","kind":"open_pr","primary":true}]}`)
+	soloGit(t, repo, "switch", "--detach")
+	writeSoloFile(t, repo, "upstream", "base")
+	soloGit(t, repo, "add", "upstream")
+	soloGit(t, repo, "commit", "-m", "upstream")
+	base := soloGit(t, repo, "rev-parse", "HEAD")
+	soloGit(t, repo, "update-ref", "refs/remotes/origin/main", base)
+	soloGit(t, repo, "switch", "main")
+	wf := workflow.NewService()
+	defer wf.Close()
+	ctx := t.Context()
+	item, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{WorkspaceRoot: repo, Title: "publish", Nodes: []workflow.TaskNode{{ID: "business", VerifySpec: &workflow.VerifyCommandSpec{Command: "test", Args: []string{"-f", "delivery"}}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := stubAgentRunner{fn: func(_ context.Context, in runner.RunTurnInput) (runner.RunTurnResult, error) {
+		dir := in.ExecutionCwd
+		if dir == repo || soloGit(t, dir, "rev-parse", "HEAD") != base {
+			t.Fatal("wrong isolated base")
+		}
+		if strings.Contains(in.UserPrompt, "Node `integrate`") {
+			soloGit(t, dir, "add", "delivery")
+			soloGit(t, dir, "commit", "-m", "deliver")
+			return soloSuccess("committed")
+		}
+		writeSoloFile(t, dir, "delivery", "ready")
+		return soloSuccess("delivered", "file:delivery")
+	}}
+	svc := SoloService{Workflow: wf}
+	res, err := svc.Run(ctx, SoloRunInput{WorkspaceRoot: repo, WorkItemID: item.ID, MaxIterations: 1, RunnerOverride: fake})
+	if err != nil || res.Run.Status != "done" || soloGit(t, repo, "rev-parse", "main") != base || !strings.HasPrefix(soloGit(t, repo, "branch", "--show-current"), "jtao/publish-") {
+		t.Fatalf("publish failed: %v %s", err, res.FinalNote)
+	}
+}

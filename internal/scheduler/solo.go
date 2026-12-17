@@ -516,8 +516,12 @@ func (p WorkspacePolicy) integratesPrimary() bool {
 		(p.DeliveryMode == workflow.DeliveryMergeAndPush || p.DeliveryMode == workflow.DeliveryLocalOnly)
 }
 
+func IsPRMode(actions []FinishAction) bool {
+	return slices.ContainsFunc(actions, func(a FinishAction) bool { return a.Primary && a.Kind == "open_pr" })
+}
+
 func (p WorkspacePolicy) integrationUpstream(ctx context.Context, workspaceRoot string) runner.PrimaryUpstreamState {
-	if p.DeliveryMode != workflow.DeliveryMergeAndPush {
+	if p.publish || p.DeliveryMode != workflow.DeliveryMergeAndPush {
 		return runner.PrimaryUpstreamState{}
 	}
 	return runner.FetchPrimaryUpstream(ctx, workspaceRoot)
@@ -542,6 +546,13 @@ func (p WorkspacePolicy) useSoloWorktree(workspaceRoot string, required bool) (b
 
 func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot string, run RunRecord, item workflow.WorkItem, ag runner.AgentRunner, turnTimeout time.Duration, pacing PacingConfig, opts soloLoopOptions) (SoloRunResult, error) {
 	policy := opts.Policy
+	if opts.PrepareWorktree || policy.integratesPrimary() {
+		actions, err := ReadFinishActions(workspaceRoot)
+		if err != nil {
+			return SoloRunResult{Run: run}, err
+		}
+		policy.publish = IsPRMode(actions)
+	}
 	readOnly := policy.readOnly()
 	branchRelease := !readOnly && policy.DeliveryMode == workflow.DeliveryBranchRelease
 	if policy.IsolationMode != item.IsolationMode || policy.DeliveryMode != item.DeliveryMode {
@@ -612,6 +623,14 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 			}
 			run.Worktree = nil
 			if err := updateRun(context.WithoutCancel(ctx), db, run); err != nil {
+				return SoloRunResult{Run: run}, err
+			}
+		}
+		if policy.publish {
+			if err := runner.PreparePublishBranch(ctx, workspaceRoot); err != nil {
+				run.Status = "blocked"
+				run.SummaryText = err.Error()
+				_ = updateRun(context.WithoutCancel(ctx), db, run)
 				return SoloRunResult{Run: run}, err
 			}
 		}

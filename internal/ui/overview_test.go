@@ -1696,3 +1696,58 @@ func TestOverviewReconcilesStaleLocalTrackingRefAndSingleBranchRefspec(t *testin
 		}
 	}
 }
+
+func TestOverviewDefaultBranchAndRelease(t *testing.T) {
+	for _, key := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_NAMESPACE"} {
+		t.Setenv(key, "")
+		os.Unsetenv(key)
+	}
+	repo := t.TempDir()
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v: %v %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("init", "-b", "main")
+	git("config", "user.name", "test")
+	git("config", "user.email", "test@example.org")
+	git("commit", "--allow-empty", "-m", "base")
+	git("update-ref", "refs/remotes/origin/main", "HEAD")
+	git("switch", "-c", "dev")
+	if err := os.WriteFile(filepath.Join(repo, "file"), []byte("new"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "file")
+	git("commit", "-m", "feature")
+	wf := workflow.NewService()
+	defer wf.Close()
+	ctx := t.Context()
+	if _, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{WorkspaceRoot: repo, ID: "wi-test", Title: "feature", Objective: "ship", DeliveryMode: workflow.DeliveryBranchRelease}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wf.SetWorkItemStatus(ctx, repo, "wi-test", workflow.WorkDone, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := wf.MarkWorkItemReadyForRelease(ctx, repo, "wi-test", "dev"); err != nil {
+		t.Fatal(err)
+	}
+	d := CollectOverview(ctx, wf, []string{repo}).Workspaces[0].DeliverySummary
+	if d.DefaultBranch != "main" || d.AheadOfDefaultCount != 1 || len(d.PendingItems) != 1 || len(d.PendingReleaseBranches) != 1 {
+		t.Fatalf("%+v", d)
+	}
+	git("update-ref", "refs/remotes/origin/main", "HEAD")
+	snap := CollectOverview(ctx, wf, []string{repo})
+	d = snap.Workspaces[0].DeliverySummary
+	if d.AheadOfDefaultCount != 0 || len(d.PendingItems) != 0 || len(d.PendingReleaseBranches) != 0 || snap.Items[0].DeliveryState != workflow.DeliveryReleased {
+		t.Fatalf("%+v", d)
+	}
+	wi, err := wf.GetWorkItem(ctx, repo, "wi-test")
+	if err != nil || wi.DeliveryState != workflow.DeliveryReleased || wi.DeliveryRef != "dev" {
+		t.Fatalf("%+v %v", wi, err)
+	}
+}

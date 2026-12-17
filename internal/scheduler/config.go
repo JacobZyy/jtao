@@ -69,6 +69,7 @@ func UpdateExecutionConfig(update ExecutionConfigUpdate) (ExecutionConfig, error
 
 // WorkspacePolicy stores the default isolation and delivery modes for a workspace.
 type WorkspacePolicy struct {
+	publish       bool
 	IsolationMode workflow.IsolationMode `json:"isolationMode"`
 	DeliveryMode  workflow.DeliveryMode  `json:"deliveryMode"`
 }

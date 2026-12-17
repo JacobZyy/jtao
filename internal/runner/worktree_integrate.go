@@ -889,6 +889,14 @@ func FastForwardPrimaryFromWorktree(ctx context.Context, sourceDir, sourceHead, 
 // commits, it atomically advances the primary branch via `git reset --merge` after
 // verifying working-tree safety.
 func AdvancePrimaryFromWorktree(ctx context.Context, sourceDir, sourceHead, workItemID, expectedPrimaryHead, upstreamHead string) (IntegrateWorktreeResult, error) {
+	return advancePrimary(ctx, sourceDir, sourceHead, workItemID, expectedPrimaryHead, upstreamHead, false)
+}
+
+func AdvancePublishFromWorktree(ctx context.Context, sourceDir, sourceHead, workItemID string) (IntegrateWorktreeResult, error) {
+	return advancePrimary(ctx, sourceDir, sourceHead, workItemID, "", "", true)
+}
+
+func advancePrimary(ctx context.Context, sourceDir, sourceHead, workItemID, expectedPrimaryHead, upstreamHead string, publish bool) (IntegrateWorktreeResult, error) {
 	primaryDir, err := ResolvePrimaryWorktree(sourceDir)
 	if err != nil {
 		return IntegrateWorktreeResult{}, err
@@ -931,6 +939,17 @@ func AdvancePrimaryFromWorktree(ctx context.Context, sourceDir, sourceHead, work
 	}
 	if err := ctx.Err(); err != nil {
 		return result, err
+	}
+	if publish && protectedBranch(result.PrimaryBranch) {
+		if len(result.DirtyFiles) > 0 {
+			result.Status = "dirty-primary"
+			result.Reason = "cannot switch a dirty protected branch"
+			return result, nil
+		}
+		result.PrimaryBranch, err = cutPublishBranch(primaryDir, result.PrimaryHeadBefore)
+		if err != nil {
+			return result, err
+		}
 	}
 	_, advanceErr := runGit(primaryDir, "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", commit)
 	if advanceErr == nil {
@@ -1397,8 +1416,12 @@ func CommitWorktreeRelease(wt WorktreeHandle, workItemID, title string) (string,
 	if IsRebaseInProgress(wt.Path) {
 		return "", fmt.Errorf("worktree has an unfinished rebase")
 	}
-	branch := "jtao/" + workItemID + "/" + filepath.Base(wt.WorkspacePath)
-	if current, _ := CurrentGitBranch(wt.Path); current != branch {
+	branch, _ := CurrentGitBranch(wt.Path)
+	if !strings.HasPrefix(branch, "jtao/") {
+		branch = "jtao/" + workItemID
+		if refs, err := runGit(wt.Path, "for-each-ref", "--format=%(refname)", "refs/heads/"+branch); err == nil && refs != "" {
+			branch += "-" + hashText(wt.Path)[:6]
+		}
 		if _, err := runGit(wt.Path, "switch", "-c", branch); err != nil {
 			return "", err
 		}
@@ -1608,7 +1631,7 @@ func inspectPrimaryWorktree(primaryDir string) (branch, head string, dirtyFiles 
 }
 
 func readPrimaryWorktreeHead(primaryDir string) (branch, head string, err error) {
-	branch, err = runGit(primaryDir, "symbolic-ref", "--quiet", "--short", "HEAD")
+	branch, err = CurrentGitBranch(primaryDir)
 	if err != nil || strings.TrimSpace(branch) == "" {
 		return "", "", fmt.Errorf("primary worktree is detached or not on a branch; check out a branch before integrating")
 	}

@@ -40,7 +40,15 @@ type OverviewSnapshot struct {
 	Items          []WorkItemProgress           `json:"items"`
 }
 
+type PendingItem struct {
+	WorkItemID string `json:"workItemId"`
+	Title      string `json:"title"`
+}
+
 type DeliverySummary struct {
+	DefaultBranch          string                 `json:"defaultBranch"`
+	AheadOfDefaultCount    int                    `json:"aheadOfDefaultCount"`
+	PendingItems           []PendingItem          `json:"pendingItems"`
 	Branch                 string                 `json:"branch"`
 	AheadCount             int                    `json:"aheadCount"`
 	PendingWorkItemIDs     []string               `json:"pendingWorkItemIds"`
@@ -206,13 +214,14 @@ type WorkItemProgress struct {
 	ActiveStartedAt      string                  `json:"activeStartedAt,omitempty"`
 	TotalElapsedMs       int64                   `json:"totalElapsedMs"`
 	StatusLine           string                  `json:"statusLine"`
-	Commit               *WorkItemCommit         `json:"commit,omitempty"`
-	Integration          *WorkItemIntegration    `json:"integration,omitempty"`
-	IntegrationNodeID    string                  `json:"integrationNodeId,omitempty"`
-	DependsOn            []WorkItemDepProgress   `json:"dependsOn,omitempty"`
-	UpdatedAt            string                  `json:"updatedAt"`
-	Nodes                []NodeProgress          `json:"nodes"`
-	Edges                []WorkItemEdge          `json:"edges,omitempty"`
+	initialHead          string
+	Commit               *WorkItemCommit       `json:"commit,omitempty"`
+	Integration          *WorkItemIntegration  `json:"integration,omitempty"`
+	IntegrationNodeID    string                `json:"integrationNodeId,omitempty"`
+	DependsOn            []WorkItemDepProgress `json:"dependsOn,omitempty"`
+	UpdatedAt            string                `json:"updatedAt"`
+	Nodes                []NodeProgress        `json:"nodes"`
+	Edges                []WorkItemEdge        `json:"edges,omitempty"`
 }
 
 // NodeAttempt summarizes one executed scheduler turn for a DAG node.
@@ -265,7 +274,7 @@ func defaultOverviewOptions() OverviewOptions {
 	return OverviewOptions{RemoteSync: runner.RemoteSyncOptions{WaitBudget: defaultOverviewRemoteWait}}
 }
 
-// CollectOverview aggregates read-only WorkItem progress across all given workspaces.
+// CollectOverview aggregates progress and records completed branch releases.
 // Workspaces without an existing .jtao/workflow/workflow.db are skipped without creating files.
 // Linked Git worktrees are attributed to their repository's primary (main) worktree project.
 func CollectOverview(ctx context.Context, wf *workflow.SQLiteService, workspacePaths []string) OverviewSnapshot {
@@ -348,6 +357,7 @@ func CollectOverviewWithOptions(ctx context.Context, wf *workflow.SQLiteService,
 		Items:       make([]WorkItemProgress, 0),
 	}
 
+	targets := make(map[string]runner.DefaultTargetRefs)
 	branchSyncCache := make(map[overviewBranchSyncKey]runner.PrimaryGitSync)
 	reconcileIndex := make(map[overviewRemoteTargetKey]int)
 	reconcileBatch := make([]runner.PrimaryGitSync, 0)
@@ -381,12 +391,18 @@ func CollectOverviewWithOptions(ctx context.Context, wf *workflow.SQLiteService,
 					AheadCount:             entry.gitSync.AheadCount,
 					PendingWorkItemIDs:     []string{},
 					PendingReleaseBranches: []PendingReleaseBranch{},
+					PendingItems:           []PendingItem{},
 				},
 				Path:  entry.projectPath,
 				Label: labels[entry.projectPath],
 			}
 			actions, actionErr := scheduler.ReadFinishActions(entry.projectPath)
 			summary.FinishActions = actions
+			if entry.isGit {
+				target := runner.ResolveDefaultTargetRefs(entry.projectPath)
+				targets[entry.projectPath] = target
+				summary.DeliverySummary.DefaultBranch = target.Branch
+			}
 			if actionErr != nil {
 				summary.Error = actionErr.Error()
 			}
@@ -403,6 +419,8 @@ func CollectOverviewWithOptions(ctx context.Context, wf *workflow.SQLiteService,
 			continue
 		}
 
+		target := targets[entry.projectPath]
+		needsDefault := scheduler.IsPRMode(summary.FinishActions) && entry.gitSync.Branch != "" && entry.gitSync.Branch != target.Branch
 		for _, wi := range items {
 			if ctx.Err() != nil {
 				return OverviewSnapshot{}
@@ -422,6 +440,7 @@ func CollectOverviewWithOptions(ctx context.Context, wf *workflow.SQLiteService,
 			if !ok {
 				continue
 			}
+			needsDefault = needsDefault || progress.DeliveryState == workflow.DeliveryReadyForRelease
 			itemIdx := len(snap.Items)
 			snap.Items = append(snap.Items, progress)
 			if progress.Archived {
@@ -447,6 +466,9 @@ func CollectOverviewWithOptions(ctx context.Context, wf *workflow.SQLiteService,
 				}
 			}
 		}
+		if needsDefault && target.Branch != "" {
+			addReconcileCandidate(runner.PrimaryGitSync{PrimaryWorktree: entry.projectPath, Branch: target.Branch, Remote: "origin", RemoteBranch: target.Branch, HasRemote: true})
+		}
 	}
 
 	if len(reconcileBatch) > 0 {
@@ -459,6 +481,11 @@ func CollectOverviewWithOptions(ctx context.Context, wf *workflow.SQLiteService,
 				remoteBranch: sync.RemoteBranch,
 			}
 			reconciledByKey[key] = sync
+			target := targets[key.primaryDir]
+			if sync.RemoteVerified && key.remote == "origin" && key.remoteBranch == target.Branch {
+				target.SHA = sync.RemoteHead
+				targets[key.primaryDir] = target
+			}
 		}
 		for _, ref := range reconcileItems {
 			item := &snap.Items[ref.itemIndex]
@@ -475,24 +502,52 @@ func CollectOverviewWithOptions(ctx context.Context, wf *workflow.SQLiteService,
 		}
 	}
 
+	for path, target := range targets {
+		delivery := &summaryByProject[path].DeliverySummary
+		delivery.AheadOfDefaultCount = runner.AheadOfDefaultCount(path, delivery.Branch, target)
+	}
 	// Aggregate only after remote reconciliation has settled the push status.
 	for i := range snap.Items {
 		item := &snap.Items[i]
-		if item.Archived || item.State != StateDone {
+		if item.State != StateDone {
+			continue
+		}
+		target := targets[item.ProjectPath]
+		ready := item.DeliveryMode == workflow.DeliveryBranchRelease && item.DeliveryState == workflow.DeliveryReadyForRelease
+		branch, head := "", ""
+		if item.Commit != nil {
+			branch, head = item.Commit.Branch, item.Commit.Hash
+		}
+		if ready {
+			branch = item.DeliveryRef
+			if head == "" && item.IsGitRepo {
+				head = runner.BranchCommit(item.ProjectPath, branch)
+			}
+		}
+		landed := item.DeliveryState == workflow.DeliveryReleased
+		if !landed && head != "" && (!item.Archived || ready) {
+			landed = runner.IsReleaseBranchLanded(item.ProjectPath, branch, head, item.initialHead, item.ID, target)
+			if ready && landed {
+				if err := wf.MarkWorkItemReleased(ctx, item.WorkspacePath, item.ID, ""); err == nil {
+					item.DeliveryState = workflow.DeliveryReleased
+				} else {
+					summaryByProject[item.ProjectPath].Error = err.Error()
+					landed = false
+				}
+			}
+		}
+		if item.Archived {
 			continue
 		}
 		delivery := &summaryByProject[item.ProjectPath].DeliverySummary
 		if item.CanPush {
 			delivery.PendingWorkItemIDs = append(delivery.PendingWorkItemIDs, item.ID)
 		}
-		if item.DeliveryMode == workflow.DeliveryBranchRelease && item.DeliveryState == workflow.DeliveryReadyForRelease {
-			release := PendingReleaseBranch{WorkItemID: item.ID, Title: item.Title, Branch: item.DeliveryRef}
-			if item.Commit != nil {
-				release.CommitHash = item.Commit.Hash
-			} else if item.IsGitRepo {
-				release.CommitHash = runner.BranchCommit(item.ProjectPath, item.DeliveryRef)
-			}
-			delivery.PendingReleaseBranches = append(delivery.PendingReleaseBranches, release)
+		if !landed && (ready || item.Commit != nil && item.Commit.Integrated) {
+			delivery.PendingItems = append(delivery.PendingItems, PendingItem{WorkItemID: item.ID, Title: item.Title})
+		}
+		if ready && !landed {
+			delivery.PendingReleaseBranches = append(delivery.PendingReleaseBranches, PendingReleaseBranch{WorkItemID: item.ID, Title: item.Title, Branch: branch, CommitHash: head})
 		}
 	}
 
@@ -751,6 +806,7 @@ func buildWorkItemProgress(
 			out.LogPath = strings.TrimSpace(runSnap.LogPath)
 		}
 		if wt := runSnap.Run.Worktree; wt != nil {
+			out.initialHead = wt.InitialHead
 			out.IntegrationNodeID = wt.IntegrationNodeID
 			if strings.TrimSpace(wt.Path) != "" {
 				out.WorktreePath = strings.TrimSpace(wt.Path)
