@@ -147,6 +147,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/workitems/push", s.handlePush)
 	mux.HandleFunc("/api/workitems/archive", s.handleArchive)
 	mux.HandleFunc("/api/workitems/log", s.handleWorkItemLog)
+	mux.HandleFunc("/api/workspaces/finish-action", localDeploy(s.handleFinishAction))
 	mux.HandleFunc("/api/workspaces/scan", s.handleScan)
 	mux.HandleFunc("/api/config/concurrency", s.handleConcurrencyConfig)
 	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -755,4 +756,29 @@ func marshalAndDigest(snap OverviewSnapshot) (string, []byte, error) {
 	}
 	sum := sha256.Sum256(stableBytes)
 	return hex.EncodeToString(sum[:]), payload, nil
+}
+
+func (s *Server) handleFinishAction(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		WorkspacePath string `json:"workspacePath"`
+		ActionID      string `json:"actionId"`
+	}
+	if err := decodeDeployRequest(r, &req); err != nil {
+		writeJSONError(w, 400, err.Error())
+		return
+	}
+	if !filepath.IsAbs(req.WorkspacePath) || strings.TrimSpace(req.ActionID) == "" {
+		writeJSONError(w, 400, "absolute workspacePath and actionId required")
+		return
+	}
+	result, err := scheduler.RunFinishAction(r.Context(), s.Workflow, &s.Deploy.Jobs, req.WorkspacePath, req.ActionID)
+	if err != nil {
+		writeJSONError(w, 409, err.Error())
+		return
+	}
+	writeJSON(w, 200, result)
 }

@@ -28,6 +28,10 @@ type WorktreeHandle struct {
 	IntegratedMessage       string   `json:"integratedMessage,omitempty"`
 	IntegratedBranch        string   `json:"integratedBranch,omitempty"`
 	IntegrationError        string   `json:"integrationError,omitempty"`
+	IntegrationStatus       string   `json:"integrationStatus,omitempty"`
+	ConflictFiles           []string `json:"conflictFiles,omitempty"`
+	DirtyFiles              []string `json:"dirtyFiles,omitempty"`
+	PrimaryHeadAtBlock      string   `json:"primaryHeadAtBlock,omitempty"`
 	IntegrationNodeID       string   `json:"integrationNodeId,omitempty"`
 	IntegrationVerifiedHead string   `json:"integrationVerifiedHead,omitempty"`
 	IntegrationReceiptIDs   []string `json:"integrationReceiptIds,omitempty"`

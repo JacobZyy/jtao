@@ -37,6 +37,8 @@ func (s *SoloService) fastForwardSoloIntegration(
 	node workflow.TaskNode, state runner.WorktreeCommitState, upstream runner.PrimaryUpstreamState, agentRefs []string,
 ) soloIntegrationResult {
 	wt := run.Worktree
+	wt.IntegrationStatus, wt.PrimaryHeadAtBlock, wt.IntegrationError = "", "", ""
+	wt.ConflictFiles, wt.DirtyFiles = nil, nil
 	for round := 0; round < maxHostRebaseRounds; round++ {
 		if runner.WorktreeNeedsRebase(wt.Path, state, upstream) {
 			rebaseRes := runner.RebaseWorktreeOntoTarget(wt.Path, state, upstream)
@@ -60,9 +62,12 @@ func (s *SoloService) fastForwardSoloIntegration(
 				state = refreshed
 				state.Rebased = true
 			case "conflict":
+				wt.IntegrationStatus, wt.PrimaryHeadAtBlock = "conflict", state.PrimaryHead
+				wt.ConflictFiles = rebaseRes.ConflictFiles
+				wt.IntegrationError = formatRebaseConflictFeedback(rebaseRes, state, upstream)
 				return soloIntegrationResult{
 					status:      "rebase-conflict",
-					reason:      formatRebaseConflictFeedback(rebaseRes, state, upstream),
+					reason:      wt.IntegrationError,
 					primaryHead: state.PrimaryHead,
 					receiptIDs:  wt.IntegrationReceiptIDs,
 				}
@@ -137,6 +142,10 @@ func (s *SoloService) fastForwardSoloIntegration(
 		wt.IntegratedMessage = result.CommitMessage
 		wt.IntegratedBranch = result.PrimaryBranch
 		wt.IntegrationError = result.Reason
+		wt.IntegrationStatus, wt.PrimaryHeadAtBlock = result.Status, result.PrimaryHeadBefore
+		if result.Status == "dirty-primary" {
+			wt.DirtyFiles = result.DirtyFiles
+		}
 
 		out := soloIntegrationResult{status: string(workflow.WorkMergePending), reason: result.Reason, primaryHead: result.PrimaryHeadBefore, receiptIDs: receiptIDs}
 		if err != nil {
@@ -151,6 +160,7 @@ func (s *SoloService) fastForwardSoloIntegration(
 				refreshed, inspectErr := runner.InspectWorktreeForIntegrationWithUpstream(*wt, upstream)
 				if inspectErr == nil && refreshed.Status == "ready" {
 					state = refreshed
+					wt.IntegrationStatus, wt.PrimaryHeadAtBlock, wt.IntegrationError = "", "", ""
 					continue
 				}
 			}
@@ -160,6 +170,7 @@ func (s *SoloService) fastForwardSoloIntegration(
 			return out
 		case "integrated", "noop":
 			wt.Integrated = true
+			wt.PrimaryHeadAtBlock = ""
 			wt.IntegrationError = ""
 			if err := updateRun(context.WithoutCancel(ctx), db, *run); err != nil {
 				out.reason = fmt.Sprintf("persist fast-forward result: %v", err)

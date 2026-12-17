@@ -201,3 +201,72 @@ func (config policyConfig) writePolicy(path, workspace string, policy WorkspaceP
 	}
 	return configfile.WriteAtomic(path, config.document)
 }
+
+// ReadFinishActions resolves complete definitions by ID. Never merge individual
+// fields across the trust boundary, even when a local override is incomplete.
+func ReadFinishActions(root string) ([]FinishAction, error) {
+	workspace, path, err := workspacePolicyLocation(root)
+	if err != nil {
+		return nil, err
+	}
+	project, err := configfile.Read(filepath.Join(workspace, ".jtao", "project.json"))
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := readPolicyConfig(path)
+	if err != nil {
+		return nil, err
+	}
+	local, err := configfile.DecodeObject(cfg.workspaces[workspace])
+	if err != nil {
+		return nil, err
+	}
+	var actions []FinishAction
+	index := map[string]int{}
+	for i, raw := range []json.RawMessage{project["finishActions"], local["finishActions"]} {
+		if raw == nil {
+			continue
+		}
+		var defs []struct {
+			ID       string `json:"id"`
+			Label    string `json:"label"`
+			Kind     string `json:"kind"`
+			TargetID string `json:"targetId"`
+			Command  string `json:"command"`
+		}
+		if err := json.Unmarshal(raw, &defs); err != nil {
+			return nil, fmt.Errorf("finishActions: %w", err)
+		}
+		seen := map[string]bool{}
+		for _, d := range defs {
+			id := strings.TrimSpace(d.ID)
+			if id == "" || seen[id] {
+				return nil, fmt.Errorf("invalid or duplicate finish action ID %q", id)
+			}
+			seen[id] = true
+			a := FinishAction{ID: id, Label: d.Label, Kind: d.Kind}
+			if a.Label == "" {
+				a.Label = id
+			}
+			switch a.Kind {
+			case "git_push", "prune_worktrees":
+				a.LocalExecutable = true
+			case "deploy_target":
+				a.TargetID = strings.TrimSpace(d.TargetID)
+				a.LocalExecutable = a.TargetID != ""
+			case "command":
+				if i == 1 && strings.TrimSpace(d.Command) != "" {
+					a.command = d.Command
+					a.LocalExecutable = true
+				}
+			}
+			if j, ok := index[id]; ok {
+				actions[j] = a
+			} else {
+				index[id] = len(actions)
+				actions = append(actions, a)
+			}
+		}
+	}
+	return actions, nil
+}

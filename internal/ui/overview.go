@@ -41,10 +41,11 @@ type OverviewSnapshot struct {
 
 // WorkspaceSummary identifies one observed repository and any read error encountered.
 type WorkspaceSummary struct {
-	Path          string `json:"path"`
-	Label         string `json:"label"`
-	WorkItemCount int    `json:"workItemCount"`
-	Error         string `json:"error,omitempty"`
+	FinishActions []scheduler.FinishAction `json:"finishActions,omitempty"`
+	Path          string                   `json:"path"`
+	Label         string                   `json:"label"`
+	WorkItemCount int                      `json:"workItemCount"`
+	Error         string                   `json:"error,omitempty"`
 }
 
 // OverviewCounts aggregates unarchived WorkItems by derived ProgressState, plus Archived count.
@@ -73,14 +74,15 @@ type WorkItemCommit struct {
 
 // WorkItemIntegration explains why a worktree integration could not finish.
 type WorkItemIntegration struct {
-	Status        string   `json:"status"` // conflict | dirty-primary | blocked
-	Summary       string   `json:"summary"`
-	Detail        string   `json:"detail"`
-	ConflictFiles []string `json:"conflictFiles,omitempty"`
-	DirtyFiles    []string `json:"dirtyFiles,omitempty"`
-	TargetBranch  string   `json:"targetBranch,omitempty"`
-	CommitHash    string   `json:"commitHash,omitempty"`
-	WorktreePath  string   `json:"worktreePath,omitempty"`
+	PrimaryHeadAtBlock string   `json:"primaryHeadAtBlock,omitempty"`
+	Status             string   `json:"status"` // conflict | dirty-primary | blocked
+	Summary            string   `json:"summary"`
+	Detail             string   `json:"detail"`
+	ConflictFiles      []string `json:"conflictFiles,omitempty"`
+	DirtyFiles         []string `json:"dirtyFiles,omitempty"`
+	TargetBranch       string   `json:"targetBranch,omitempty"`
+	CommitHash         string   `json:"commitHash,omitempty"`
+	WorktreePath       string   `json:"worktreePath,omitempty"`
 }
 
 // WorkItemEdge encodes a directed dependency edge between two nodes inside a WorkItem DAG.
@@ -147,6 +149,8 @@ func qualityBadges(nodes []workflow.TaskNode) (*StandardsSummary, string) {
 
 // WorkItemProgress summarizes one WorkItem's progress and its DAG nodes.
 type WorkItemProgress struct {
+	OverlapPeers         []runner.OverlapPeer    `json:"overlapPeers,omitempty"`
+	MergePreview         *runner.MergePreview    `json:"mergePreview,omitempty"`
 	StandardsSummary     *StandardsSummary       `json:"standardsSummary,omitempty"`
 	ReviewVerdict        string                  `json:"reviewVerdict,omitempty"`
 	ID                   string                  `json:"id"`
@@ -359,6 +363,11 @@ func CollectOverviewWithOptions(ctx context.Context, wf *workflow.SQLiteService,
 				Path:  entry.projectPath,
 				Label: labels[entry.projectPath],
 			}
+			actions, actionErr := scheduler.ReadFinishActions(entry.projectPath)
+			summary.FinishActions = actions
+			if actionErr != nil {
+				summary.Error = actionErr.Error()
+			}
 			summaryByProject[entry.projectPath] = summary
 		}
 
@@ -466,6 +475,7 @@ func CollectOverviewWithOptions(ctx context.Context, wf *workflow.SQLiteService,
 		return snap.Items[i].ID < snap.Items[j].ID
 	})
 
+	attachWorktreePreviews(snap.Items)
 	// Slow or misconfigured deployments must not hide WorkItem progress. Cold
 	// targets can be unknown on the first frame and update on the next SSE poll.
 	monitor := opts.Deploy
@@ -1124,7 +1134,7 @@ func buildWorkItemIntegration(
 			raw = candidate
 		}
 	}
-	if raw == "" {
+	if raw == "" && wt.IntegrationStatus == "" && len(wt.ConflictFiles)+len(wt.DirtyFiles) == 0 {
 		return nil
 	}
 
@@ -1134,28 +1144,46 @@ func buildWorkItemIntegration(
 	}
 
 	info := &WorkItemIntegration{
-		Status:       "blocked",
-		Detail:       raw,
-		TargetBranch: targetBranch,
-		CommitHash:   strings.TrimSpace(wt.IntegratedCommit),
-		WorktreePath: strings.TrimSpace(wt.Path),
+		Status:             "blocked",
+		PrimaryHeadAtBlock: wt.PrimaryHeadAtBlock,
+		Detail:             raw,
+		TargetBranch:       targetBranch,
+		CommitHash:         strings.TrimSpace(wt.IntegratedCommit),
+		WorktreePath:       strings.TrimSpace(wt.Path),
 	}
 
-	lower := strings.ToLower(raw)
-	switch {
-	case strings.Contains(lower, "primary worktree has uncommitted changes") ||
-		strings.Contains(lower, "primary worktree became dirty") ||
-		strings.HasPrefix(lower, "fast-forward refused with uncommitted primary changes:"):
+	status := wt.IntegrationStatus
+	if status == "" {
+		lower := strings.ToLower(raw)
+		switch {
+		case len(wt.ConflictFiles) > 0:
+			status = "conflict"
+		case len(wt.DirtyFiles) > 0 || strings.Contains(lower, "primary worktree has uncommitted changes") ||
+			strings.Contains(lower, "primary worktree became dirty") ||
+			strings.HasPrefix(lower, "fast-forward refused with uncommitted primary changes:"):
+			status = "dirty-primary"
+		case strings.Contains(lower, "conflict") || strings.Contains(lower, "could not apply"):
+			status = "conflict"
+		}
+	}
+	switch status {
+	case "dirty-primary":
 		info.Status = "dirty-primary"
-		info.DirtyFiles = extractDirtyFiles(raw)
+		info.DirtyFiles = wt.DirtyFiles
+		if len(info.DirtyFiles) == 0 {
+			info.DirtyFiles = extractDirtyFiles(raw)
+		}
 		if targetBranch != "" {
 			info.Summary = fmt.Sprintf("主工作区（%s）存在未提交改动，已暂停合入", targetBranch)
 		} else {
 			info.Summary = "主工作区存在未提交改动，已暂停合入"
 		}
-	case strings.Contains(lower, "conflict") || strings.Contains(lower, "could not apply"):
+	case "conflict", "rebase-conflict":
 		info.Status = "conflict"
-		info.ConflictFiles = extractConflictFiles(raw)
+		info.ConflictFiles = wt.ConflictFiles
+		if len(info.ConflictFiles) == 0 {
+			info.ConflictFiles = extractConflictFiles(raw)
+		}
 		if targetBranch != "" && len(info.ConflictFiles) > 0 {
 			info.Summary = fmt.Sprintf("合入分支 %s 发生 Rebase 冲突（%d 个文件）", targetBranch, len(info.ConflictFiles))
 		} else if len(info.ConflictFiles) > 0 {
@@ -1239,4 +1267,36 @@ func summarizeGenericIntegrationError(raw string) string {
 		return "合入主工作区阻塞，请查看详情"
 	}
 	return "合入阻塞：" + firstLine
+}
+
+func attachWorktreePreviews(items []WorkItemProgress) {
+	type key struct{ project, file string }
+	owners := map[key][]int{}
+	peers := make([]map[int][]string, len(items))
+	for i, item := range items {
+		if item.Archived || item.State == StateDone || item.State == StateCancelled || item.WorktreePath == "" || item.ProjectPath == "" || item.WorktreePath == item.ProjectPath || item.Commit != nil && item.Commit.Integrated {
+			continue
+		}
+		preview := runner.CachedWorktreePreview(item.ProjectPath, item.WorktreePath)
+		items[i].MergePreview = preview.Merge
+		peers[i] = map[int][]string{}
+		for _, file := range preview.Files {
+			k := key{item.ProjectPath, file}
+			for _, j := range owners[k] {
+				if items[j].WorktreePath == item.WorktreePath {
+					continue
+				}
+				peers[i][j] = append(peers[i][j], file)
+				peers[j][i] = append(peers[j][i], file)
+			}
+			owners[k] = append(owners[k], i)
+		}
+	}
+	for i, byPeer := range peers {
+		for j, files := range byPeer {
+			items[i].OverlapPeers = append(items[i].OverlapPeers, runner.OverlapPeer{WorkItemID: items[j].ID, Files: files})
+		}
+		list := items[i].OverlapPeers
+		sort.Slice(list, func(a, b int) bool { return list[a].WorkItemID < list[b].WorkItemID })
+	}
 }

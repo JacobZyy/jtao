@@ -37,6 +37,19 @@ func newWorkCmd(app *App) *cobra.Command {
 	}
 	prune.Flags().BoolVar(&dryRun, "dry-run", false, "List candidate paths without removing worktrees or pruning Git registrations")
 	workCmd.AddCommand(prune)
+	workCmd.AddCommand(&cobra.Command{Use: "finish [action-id]", Short: "List finish actions or run one by ID", Args: cobra.MaximumNArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+		var result any
+		var err error
+		if len(args) == 0 {
+			result, err = scheduler.ReadFinishActions(app.Workspace)
+		} else {
+			result, err = scheduler.RunFinishAction(cmd.Context(), app.Workflow, nil, app.Workspace, args[0])
+		}
+		if err != nil {
+			return err
+		}
+		return app.printResult(cmd, result, func() string { data, _ := json.MarshalIndent(result, "", "  "); return string(data) })
+	}})
 
 	// jtao work create
 	var id, title, objective, blueprint, graphFile, originClient, originSessionID string
