@@ -35,10 +35,13 @@ func TestWorkFinishTrust(t *testing.T) {
 	if _, err = run("test"); err == nil {
 		t.Fatal("trusted project command")
 	}
-	if err = os.WriteFile(config, []byte(fmt.Sprintf(`{"workspacePolicies":{%q:{"finishActions":[{"id":"test","kind":"command","command":"echo local"}]}}}`, root)), 0600); err != nil {
+	if err = os.WriteFile(config, []byte(fmt.Sprintf(`{"workspacePolicies":{%q:{"finishActions":[{"id":"test","kind":"command","command":"echo local-$JTAO_WORK_ITEM_ID"}]}}}`, root)), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if out, err = run("test"); err != nil || !strings.Contains(out, "local") {
+		t.Fatalf("%s %v", out, err)
+	}
+	if out, err = run("test", "--work-item", "example"); err != nil || !strings.Contains(out, "local-example") {
 		t.Fatalf("%s %v", out, err)
 	}
 	if _, err = os.Stat(filepath.Join(root, "forbidden")); !os.IsNotExist(err) {

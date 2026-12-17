@@ -281,7 +281,8 @@ func TestServerOverviewExposesDelivery(t *testing.T) {
 		t.Fatalf("GET /api/overview returned %d: %s", res.Code, res.Body)
 	}
 	var snap struct {
-		Items []map[string]any `json:"items"`
+		Workspaces []WorkspaceSummary `json:"workspaces"`
+		Items      []map[string]any   `json:"items"`
 	}
 	if err := json.Unmarshal(res.Body.Bytes(), &snap); err != nil {
 		t.Fatal(err)
@@ -299,6 +300,20 @@ func TestServerOverviewExposesDelivery(t *testing.T) {
 			t.Errorf("%s = %v, want %v", key, got, want)
 		}
 	}
+	pending := snap.Workspaces[0].DeliverySummary.PendingReleaseBranches
+	if len(pending) != 1 || pending[0].WorkItemID != workItemID || pending[0].Branch != branch || pending[0].Title != "Branch release" {
+		t.Fatalf("%+v", pending)
+	}
+	const path = "/api/workitems/mark-released"
+	body := fmt.Sprintf(`{"workspacePath":%q,"workItemId":%q,"prUrl":"https://example.org/1"}`, ws, workItemID)
+	deliveryRequest(t, srv, path, body+"{}", 400, nil)
+	deliveryRequest(t, srv, path, body, 200, nil)
+	var after OverviewSnapshot
+	deliveryRequest(t, srv, "/api/overview", "", 200, &after)
+	if len(after.Workspaces[0].DeliverySummary.PendingReleaseBranches) != 0 || after.Items[0].DeliveryState != workflow.DeliveryReleased || after.Items[0].DeliveryRef != "https://example.org/1" {
+		t.Fatalf("%+v", after)
+	}
+	deliveryRequest(t, srv, path, body, 409, nil)
 }
 
 func TestServerEndpointsReadOnlyAndSSE(t *testing.T) {

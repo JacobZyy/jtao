@@ -94,9 +94,68 @@ func ResolveWorkspacePolicy(workspaceRoot string, override WorkspacePolicy) (Wor
 	return config.resolvePolicy(workspace, override)
 }
 
+// WorkspaceSettings contains local overrides only. Project templates are resolved
+// separately so saving defaults never promotes a repository command to local.
+type WorkspaceSettings struct {
+	WorkspacePolicy
+	FinishActions       []FinishActionConfig `json:"finishActions"`
+	CompletionChecklist []string             `json:"completionChecklist"`
+}
+
+type FinishActionConfig struct {
+	ID             string `json:"id"`
+	Label          string `json:"label,omitempty"`
+	Kind           string `json:"kind"`
+	TargetID       string `json:"targetId,omitempty"`
+	Primary        bool   `json:"primary,omitempty"`
+	Provider       string `json:"provider,omitempty"`
+	PromptTemplate string `json:"promptTemplate,omitempty"`
+	Command        string `json:"command,omitempty"`
+}
+
+func (settings WorkspaceSettings) ValidateFinishActions() error {
+	seen := map[string]bool{}
+	for _, a := range settings.FinishActions {
+		id := strings.TrimSpace(a.ID)
+		if id == "" || seen[id] {
+			return fmt.Errorf("invalid or duplicate finish action ID %q", id)
+		}
+		seen[id] = true
+		switch a.Kind {
+		case "git_push", "deploy_target", "command", "prune_worktrees", "agent_handoff", "open_pr":
+		default:
+			return fmt.Errorf("unknown finish action kind %q", a.Kind)
+		}
+	}
+	return nil
+}
+
+func ReadWorkspaceSettings(root string) (WorkspaceSettings, error) {
+	workspace, path, err := workspacePolicyLocation(root)
+	if err != nil {
+		return WorkspaceSettings{}, err
+	}
+	cfg, err := readPolicyConfig(path)
+	if err != nil {
+		return WorkspaceSettings{}, err
+	}
+	settings := WorkspaceSettings{FinishActions: []FinishActionConfig{}, CompletionChecklist: []string{}}
+	if data := cfg.workspaces[workspace]; data != nil {
+		if err = json.Unmarshal(data, &settings); err != nil {
+			return WorkspaceSettings{}, err
+		}
+	}
+	settings.WorkspacePolicy, err = settings.WorkspacePolicy.normalized()
+	return settings, err
+}
+
 // WriteWorkspacePolicy updates the nonempty modes and returns the effective policy.
 func WriteWorkspacePolicy(workspaceRoot string, update WorkspacePolicy) (WorkspacePolicy, error) {
-	if update.IsolationMode == "" && update.DeliveryMode == "" {
+	return WriteWorkspaceSettings(workspaceRoot, WorkspaceSettings{WorkspacePolicy: update})
+}
+
+func WriteWorkspaceSettings(workspaceRoot string, update WorkspaceSettings) (WorkspacePolicy, error) {
+	if update.IsolationMode == "" && update.DeliveryMode == "" && update.FinishActions == nil && update.CompletionChecklist == nil {
 		return WorkspacePolicy{}, fmt.Errorf("provide an isolation mode or delivery mode")
 	}
 	workspace, path, err := workspacePolicyLocation(workspaceRoot)
@@ -113,11 +172,11 @@ func WriteWorkspacePolicy(workspaceRoot string, update WorkspacePolicy) (Workspa
 	if err != nil {
 		return WorkspacePolicy{}, err
 	}
-	policy, err := config.resolvePolicy(workspace, update)
+	policy, err := config.resolvePolicy(workspace, update.WorkspacePolicy)
 	if err != nil {
 		return WorkspacePolicy{}, err
 	}
-	if err := config.writePolicy(path, workspace, policy); err != nil {
+	if err := config.writePolicy(path, workspace, policy, update); err != nil {
 		return WorkspacePolicy{}, err
 	}
 	return policy, nil
@@ -184,10 +243,16 @@ func (policy WorkspacePolicy) normalized() (WorkspacePolicy, error) {
 	return WorkspacePolicy{IsolationMode: isolationMode, DeliveryMode: deliveryMode}, nil
 }
 
-func (config policyConfig) writePolicy(path, workspace string, policy WorkspacePolicy) error {
+func (config policyConfig) writePolicy(path, workspace string, policy WorkspacePolicy, update WorkspaceSettings) error {
 	fields, err := configfile.DecodeObject(config.workspaces[workspace])
 	if err != nil {
 		return err
+	}
+	if update.FinishActions != nil {
+		fields["finishActions"], _ = json.Marshal(update.FinishActions)
+	}
+	if update.CompletionChecklist != nil {
+		fields["completionChecklist"], _ = json.Marshal(update.CompletionChecklist)
 	}
 	fields["isolationMode"], _ = json.Marshal(policy.IsolationMode)
 	fields["deliveryMode"], _ = json.Marshal(policy.DeliveryMode)
@@ -227,13 +292,7 @@ func ReadFinishActions(root string) ([]FinishAction, error) {
 		if raw == nil {
 			continue
 		}
-		var defs []struct {
-			ID       string `json:"id"`
-			Label    string `json:"label"`
-			Kind     string `json:"kind"`
-			TargetID string `json:"targetId"`
-			Command  string `json:"command"`
-		}
+		var defs []FinishActionConfig
 		if err := json.Unmarshal(raw, &defs); err != nil {
 			return nil, fmt.Errorf("finishActions: %w", err)
 		}
@@ -244,11 +303,13 @@ func ReadFinishActions(root string) ([]FinishAction, error) {
 				return nil, fmt.Errorf("invalid or duplicate finish action ID %q", id)
 			}
 			seen[id] = true
-			a := FinishAction{ID: id, Label: d.Label, Kind: d.Kind}
+			a := FinishAction{ID: id, Label: d.Label, Kind: d.Kind, Primary: d.Primary, Provider: d.Provider, PromptTemplate: d.PromptTemplate}
 			if a.Label == "" {
 				a.Label = id
 			}
 			switch a.Kind {
+			case "agent_handoff", "open_pr":
+			// Interpreted by the client only.
 			case "git_push", "prune_worktrees":
 				a.LocalExecutable = true
 			case "deploy_target":

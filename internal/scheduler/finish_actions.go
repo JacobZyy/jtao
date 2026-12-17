@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"time"
 
@@ -16,13 +17,16 @@ type FinishAction struct {
 	Label           string `json:"label"`
 	Kind            string `json:"kind"`
 	TargetID        string `json:"targetId,omitempty"`
+	Primary         bool   `json:"primary,omitempty"`
+	Provider        string `json:"provider,omitempty"`
+	PromptTemplate  string `json:"promptTemplate,omitempty"`
 	LocalExecutable bool   `json:"localExecutable"`
 	command         string
 }
 
 // RunFinishAction reloads policy on explicit invocation. HTTP installs run
 // through the server's job manager, while CLI callers wait for completion.
-func RunFinishAction(ctx context.Context, wf *workflow.SQLiteService, jobs *deploy.JobManager, root, id string) (any, error) {
+func RunFinishAction(ctx context.Context, wf *workflow.SQLiteService, jobs *deploy.JobManager, root, id, workItemID string) (any, error) {
 	workspace, _, err := workspacePolicyLocation(root)
 	if err != nil {
 		return nil, err
@@ -51,6 +55,9 @@ func RunFinishAction(ctx context.Context, wf *workflow.SQLiteService, jobs *depl
 		case "command":
 			cmd := exec.CommandContext(ctx, "sh", "-c", a.command)
 			cmd.Dir = workspace
+			if workItemID != "" {
+				cmd.Env = append(os.Environ(), "JTAO_WORK_ITEM_ID="+workItemID)
+			}
 			cmd.WaitDelay = 2 * time.Second
 			out, err := cmd.CombinedOutput()
 			if err != nil {

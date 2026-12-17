@@ -33,7 +33,7 @@ func (s *Server) handleWorktreePrune(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req *worktreePruneRequest
-	if err := decodeDeployRequest(r, &req); err != nil {
+	if err := decodeStrictJSONBody(r, &req); err != nil {
 		writeJSONError(w, 400, err.Error())
 		return
 	}

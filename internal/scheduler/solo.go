@@ -332,6 +332,9 @@ func (s *SoloService) ResumeWithOptions(ctx context.Context, in SoloResumeInput)
 	if detail.Status == workflow.WorkCancelled {
 		return SoloRunResult{}, fmt.Errorf("work item %s is cancelled and cannot be resumed", run.WorkItemID)
 	}
+	if detail.Status == workflow.WorkDone && detail.DeliveryState == workflow.DeliveryReleased {
+		return SoloRunResult{Run: *run, WorkItem: detail.WorkItem, FinalNote: run.SummaryText}, nil
+	}
 	if run.Status == "done" && detail.Status == workflow.WorkDone && run.Worktree != nil &&
 		(run.Worktree.Integrated || detail.DeliveryState == workflow.DeliveryReadyForRelease) && run.Worktree.Path == "" && run.Worktree.WorkspacePath == "" {
 		return SoloRunResult{Run: *run, WorkItem: detail.WorkItem, FinalNote: run.SummaryText}, nil

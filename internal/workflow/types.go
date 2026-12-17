@@ -62,6 +62,8 @@ func NormalizeDeliveryMode(mode DeliveryMode) (DeliveryMode, error) {
 // An empty value means that delivery has yet to be recorded.
 type DeliveryState string
 
+const DeliveryReleased DeliveryState = "released"
+
 const DeliveryReadyForRelease DeliveryState = "ready_for_release"
 
 // Disposition is the deterministic workflow classification of a turn.

@@ -535,6 +535,26 @@ func (s *SQLiteService) MarkWorkItemReadyForRelease(ctx context.Context, workspa
 	return nil
 }
 
+// MarkWorkItemReleased consumes a prepared branch exactly once.
+func (s *SQLiteService) MarkWorkItemReleased(ctx context.Context, root, id, prURL string) error {
+	db, _, err := s.openDB(ctx, root)
+	if err != nil {
+		return err
+	}
+	result, err := db.ExecContext(ctx, `
+ UPDATE work_items SET delivery_state=?, delivery_ref=COALESCE(NULLIF(?, ''), delivery_ref), updated_at=?
+ WHERE id=? AND status=? AND delivery_mode=? AND delivery_state=?
+ `, DeliveryReleased, strings.TrimSpace(prURL), s.nowISO(), id, WorkDone, DeliveryBranchRelease, DeliveryReadyForRelease)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err == nil && n == 0 {
+		return fmt.Errorf("work item %s is not ready for release", id)
+	}
+	return err
+}
+
 // SetWorkItemStatus transitions a WorkItem's status, enforcing EvaluateDoneGate before done.
 func (s *SQLiteService) SetWorkItemStatus(ctx context.Context, workspaceRoot, workItemID string, status WorkItemStatus, force bool) (WorkItemDetail, error) {
 	if status == WorkDone && !force {

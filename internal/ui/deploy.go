@@ -35,7 +35,7 @@ func localDeploy(next http.HandlerFunc) http.HandlerFunc {
 
 // Accept exactly one document. In particular, an action cannot supply its
 // own command, workspace or other overrides alongside the configured ID.
-func decodeDeployRequest(r *http.Request, dst any) error {
+func decodeStrictJSONBody(r *http.Request, dst any) error {
 	defer r.Body.Close()
 	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20))
 	dec.DisallowUnknownFields()
@@ -72,7 +72,7 @@ func deployAction(start func(string) (deploy.DeployJob, error)) http.HandlerFunc
 		var req struct {
 			TargetID string `json:"targetId"`
 		}
-		if err := decodeDeployRequest(r, &req); err != nil {
+		if err := decodeStrictJSONBody(r, &req); err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -105,7 +105,7 @@ func (s *Server) handleDeployConfig(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		cfg.DeployTargets, err = deploy.LoadTargets()
 	case http.MethodPost:
-		if err := decodeDeployRequest(r, &cfg); err != nil {
+		if err := decodeStrictJSONBody(r, &cfg); err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}

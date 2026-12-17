@@ -40,13 +40,28 @@ type OverviewSnapshot struct {
 	Items          []WorkItemProgress           `json:"items"`
 }
 
+type DeliverySummary struct {
+	Branch                 string                 `json:"branch"`
+	AheadCount             int                    `json:"aheadCount"`
+	PendingWorkItemIDs     []string               `json:"pendingWorkItemIds"`
+	PendingReleaseBranches []PendingReleaseBranch `json:"pendingReleaseBranches"`
+}
+
+type PendingReleaseBranch struct {
+	WorkItemID string `json:"workItemId"`
+	Title      string `json:"title"`
+	Branch     string `json:"branch"`
+	CommitHash string `json:"commitHash"`
+}
+
 // WorkspaceSummary identifies one observed repository and any read error encountered.
 type WorkspaceSummary struct {
-	FinishActions []scheduler.FinishAction `json:"finishActions,omitempty"`
-	Path          string                   `json:"path"`
-	Label         string                   `json:"label"`
-	WorkItemCount int                      `json:"workItemCount"`
-	Error         string                   `json:"error,omitempty"`
+	DeliverySummary DeliverySummary          `json:"deliverySummary"`
+	FinishActions   []scheduler.FinishAction `json:"finishActions,omitempty"`
+	Path            string                   `json:"path"`
+	Label           string                   `json:"label"`
+	WorkItemCount   int                      `json:"workItemCount"`
+	Error           string                   `json:"error,omitempty"`
 }
 
 // OverviewCounts aggregates unarchived WorkItems by derived ProgressState, plus Archived count.
@@ -361,6 +376,12 @@ func CollectOverviewWithOptions(ctx context.Context, wf *workflow.SQLiteService,
 		summary := summaryByProject[entry.projectPath]
 		if summary == nil {
 			summary = &WorkspaceSummary{
+				DeliverySummary: DeliverySummary{
+					Branch:                 entry.gitSync.Branch,
+					AheadCount:             entry.gitSync.AheadCount,
+					PendingWorkItemIDs:     []string{},
+					PendingReleaseBranches: []PendingReleaseBranch{},
+				},
 				Path:  entry.projectPath,
 				Label: labels[entry.projectPath],
 			}
@@ -447,9 +468,31 @@ func CollectOverviewWithOptions(ctx context.Context, wf *workflow.SQLiteService,
 			}
 			if commitSync.Branch == item.PrimaryBranch {
 				item.PrimaryAhead = commitSync.AheadCount
+				summaryByProject[item.ProjectPath].DeliverySummary.AheadCount = commitSync.AheadCount
 			}
 			item.Commit.Pushed = item.Commit.Integrated && runner.IsCommitPushed(commitSync.PrimaryWorktree, item.Commit.Hash, commitSync.RemoteRef)
 			item.CanPush = deriveCanPush(item.DeliveryMode, ref.isGit, commitSync.PrimaryWorktree, item.PrimaryBranch, commitSync.HasRemote, item.Commit)
+		}
+	}
+
+	// Aggregate only after remote reconciliation has settled the push status.
+	for i := range snap.Items {
+		item := &snap.Items[i]
+		if item.Archived || item.State != StateDone {
+			continue
+		}
+		delivery := &summaryByProject[item.ProjectPath].DeliverySummary
+		if item.CanPush {
+			delivery.PendingWorkItemIDs = append(delivery.PendingWorkItemIDs, item.ID)
+		}
+		if item.DeliveryMode == workflow.DeliveryBranchRelease && item.DeliveryState == workflow.DeliveryReadyForRelease {
+			release := PendingReleaseBranch{WorkItemID: item.ID, Title: item.Title, Branch: item.DeliveryRef}
+			if item.Commit != nil {
+				release.CommitHash = item.Commit.Hash
+			} else if item.IsGitRepo {
+				release.CommitHash = runner.BranchCommit(item.ProjectPath, item.DeliveryRef)
+			}
+			delivery.PendingReleaseBranches = append(delivery.PendingReleaseBranches, release)
 		}
 	}
 

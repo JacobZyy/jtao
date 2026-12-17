@@ -142,11 +142,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/deploy/install", localDeploy(deployAction(s.Deploy.Jobs.Install)))
 	mux.HandleFunc("/api/deploy/restart", localDeploy(deployAction(s.Deploy.Jobs.Restart)))
 	mux.HandleFunc("/api/deploy/config", localDeploy(s.handleDeployConfig))
-	mux.HandleFunc("/api/config/workspace-policy", s.handleWorkspacePolicy)
+	mux.HandleFunc("/api/config/workspace-policy", localDeploy(s.handleWorkspacePolicy))
 	mux.HandleFunc("/api/workitems/stop", s.handleStop)
 	mux.HandleFunc("/api/workitems/resume", s.handleResume)
 	mux.HandleFunc("/api/workitems/start", s.handleStart)
 	mux.HandleFunc("/api/workitems/cancel", s.handleCancel)
+	mux.HandleFunc("/api/workspaces/push", localDeploy(s.handleWorkspacePush))
+	mux.HandleFunc("/api/workitems/mark-released", localDeploy(s.handleMarkReleased))
 	mux.HandleFunc("/api/workitems/push", s.handlePush)
 	mux.HandleFunc("/api/workitems/archive", s.handleArchive)
 	mux.HandleFunc("/api/workitems/log", s.handleWorkItemLog)
@@ -228,7 +230,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleWorkspacePolicy(w http.ResponseWriter, r *http.Request) {
-	var policy scheduler.WorkspacePolicy
+	var policy scheduler.WorkspaceSettings
 	var err error
 	switch r.Method {
 	case http.MethodGet:
@@ -237,13 +239,13 @@ func (s *Server) handleWorkspacePolicy(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, "workspace query parameter is required")
 			return
 		}
-		policy, err = scheduler.ReadWorkspacePolicy(workspace)
+		policy, err = scheduler.ReadWorkspaceSettings(workspace)
 	case http.MethodPost:
 		var req struct {
 			WorkspacePath string `json:"workspacePath"`
-			scheduler.WorkspacePolicy
+			scheduler.WorkspaceSettings
 		}
-		if err := decodeJSONBody(r, &req); err != nil {
+		if err := decodeStrictJSONBody(r, &req); err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -251,8 +253,8 @@ func (s *Server) handleWorkspacePolicy(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, "workspacePath is required")
 			return
 		}
-		if req.IsolationMode == "" && req.DeliveryMode == "" {
-			writeJSONError(w, http.StatusBadRequest, "provide an isolation mode or delivery mode")
+		if req.IsolationMode == "" && req.DeliveryMode == "" && req.FinishActions == nil && req.CompletionChecklist == nil {
+			writeJSONError(w, http.StatusBadRequest, "provide at least one workspace setting")
 			return
 		}
 		if _, err := workflow.NormalizeIsolationMode(req.IsolationMode); err != nil {
@@ -263,7 +265,13 @@ func (s *Server) handleWorkspacePolicy(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		policy, err = scheduler.WriteWorkspacePolicy(req.WorkspacePath, req.WorkspacePolicy)
+		if err := req.ValidateFinishActions(); err != nil {
+			writeJSONError(w, 400, err.Error())
+			return
+		}
+		if _, err = scheduler.WriteWorkspaceSettings(req.WorkspacePath, req.WorkspaceSettings); err == nil {
+			policy, err = scheduler.ReadWorkspaceSettings(req.WorkspacePath)
+		}
 	default:
 		w.Header().Set("Allow", "GET, POST")
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -419,6 +427,50 @@ func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
+func (s *Server) handleMarkReleased(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, 405, "POST required")
+		return
+	}
+	var req struct {
+		WorkspacePath string `json:"workspacePath"`
+		WorkItemID    string `json:"workItemId"`
+		PRURL         string `json:"prUrl,omitempty"`
+	}
+	if err := decodeStrictJSONBody(r, &req); err != nil {
+		writeJSONError(w, 400, err.Error())
+		return
+	}
+	if strings.TrimSpace(req.WorkspacePath) == "" || strings.TrimSpace(req.WorkItemID) == "" {
+		writeJSONError(w, 400, "workspacePath and workItemId are required")
+		return
+	}
+	if s.Workflow == nil {
+		writeJSONError(w, 503, "workflow unavailable")
+		return
+	}
+	if err := s.Workflow.MarkWorkItemReleased(r.Context(), req.WorkspacePath, req.WorkItemID, req.PRURL); err != nil {
+		writeJSONError(w, 409, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]string{"workItemId": req.WorkItemID, "deliveryState": string(workflow.DeliveryReleased)})
+}
+
+func (s *Server) handleWorkspacePush(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, 405, "POST required")
+		return
+	}
+	var req struct {
+		WorkspacePath string `json:"workspacePath"`
+	}
+	if err := decodeStrictJSONBody(r, &req); err != nil {
+		writeJSONError(w, 400, err.Error())
+		return
+	}
+	s.push(w, r, PushRequest{WorkspacePath: req.WorkspacePath})
+}
+
 func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -429,6 +481,10 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.push(w, r, req)
+}
+
+func (s *Server) push(w http.ResponseWriter, r *http.Request, req PushRequest) {
 	if strings.TrimSpace(req.WorkspacePath) == "" {
 		writeJSONError(w, http.StatusBadRequest, "workspacePath is required")
 		return
@@ -780,8 +836,9 @@ func (s *Server) handleFinishAction(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		WorkspacePath string `json:"workspacePath"`
 		ActionID      string `json:"actionId"`
+		WorkItemID    string `json:"workItemId,omitempty"`
 	}
-	if err := decodeDeployRequest(r, &req); err != nil {
+	if err := decodeStrictJSONBody(r, &req); err != nil {
 		writeJSONError(w, 400, err.Error())
 		return
 	}
@@ -789,7 +846,7 @@ func (s *Server) handleFinishAction(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, 400, "absolute workspacePath and actionId required")
 		return
 	}
-	result, err := scheduler.RunFinishAction(r.Context(), s.Workflow, &s.Deploy.Jobs, req.WorkspacePath, req.ActionID)
+	result, err := scheduler.RunFinishAction(r.Context(), s.Workflow, &s.Deploy.Jobs, req.WorkspacePath, req.ActionID, req.WorkItemID)
 	if err != nil {
 		writeJSONError(w, 409, err.Error())
 		return

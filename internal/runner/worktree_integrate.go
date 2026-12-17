@@ -1773,3 +1773,12 @@ func parseConflictFilesFromOutput(raw string) []string {
 	}
 	return files
 }
+
+// BranchCommit resolves a local release branch without checking it out.
+func BranchCommit(dir, branch string) string {
+	hash, err := runGit(dir, "show-ref", "--verify", "--hash", "refs/heads/"+branch)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(hash)
+}
