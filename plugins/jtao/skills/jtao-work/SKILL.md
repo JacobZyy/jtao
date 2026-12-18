@@ -21,7 +21,7 @@ Use this mode for interactive, receipt-verified WorkItems when the user explicit
 ## Workflow
 
 1. **Single-repo boundary, dependency discipline & cross-repo chaining**:
-   - One WorkItem MUST edit only its own repository (`workspace_root`) so sandbox and worktree isolation stay clean. Never put external-repository file edits inside another repo's WorkItem.
+   - One WorkItem MUST edit only its own repository (`workspace_root`) so sandbox and worktree isolation stay clean. A WorkItem may stage artifacts in the current repository and run local install or sync commands (e.g. `skills-manager-cli` or `jtao deploy install`) as long as it does not edit files in other Git repositories (use `local_only` for delivery without a push).
    - When a user requirement spans multiple repositories (for example, adding a backend DTO field in repo A and syncing/consuming it in frontend repo B), split it into separate per-repo WorkItems: create the upstream WorkItem first, then pass `depends_on: [{ workspace_root: "<repoA>", work_item_id: "<upstreamId>", require: "done" | "pushed", reason: "..." }]` when creating the downstream WorkItem.
    - **Only declare `depends_on` for genuine prerequisites** (cross-repo contract, shared abstraction/removal prerequisite, or heavy refactor of the exact same core source file) and state the concrete `reason`. Do **not** chain unrelated same-repo WorkItems just because another run is active or touches a shared test file, and never tail-chain blindly onto the latest active WorkItem instead of the exact upstream modifying the same source file.
    - When available, jtao automatically captures `T3CODE_THREAD_ID` as the WorkItem's origin session. Omit provider-specific conversation IDs.
