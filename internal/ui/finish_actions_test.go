@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,7 +21,7 @@ func TestFinishActionRequest(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(root, ".jtao"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, ".jtao", "project.json"), []byte(`{"finishActions":[{"id":"build","kind":"command","command":"touch forbidden","localExecutable":true}]}`), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(root, ".jtao", "project.json"), []byte(`{"finishActions":[{"id":"build","kind":"command","command":"touch forbidden","previewCommand":"touch forbidden","localExecutable":true}]}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	h := new(Server).Handler()
@@ -34,9 +35,15 @@ func TestFinishActionRequest(t *testing.T) {
 		}
 	}
 	post("", 409)
+	post(`,"mode":"preview"`, 409)
 	if err := os.WriteFile(config, []byte(fmt.Sprintf(`{"workspacePolicies":{%q:{"finishActions":[{"id":"build","kind":"command","command":"touch allowed"}]}}}`, root)), 0600); err != nil {
 		t.Fatal(err)
 	}
+	post(`,"mode":"preview"`, 409)
+	post(`,"mode":"other"`, 400)
+	post(`,"mode":null`, 400)
+	post(`,"mode":""`, 400)
+	post(`,"previewCommand":"touch forbidden"`, 400)
 	post(`,"command":"touch forbidden"`, 400)
 	if _, err := os.Stat(filepath.Join(root, "allowed")); !os.IsNotExist(err) {
 		t.Fatal("unexpected execution")
@@ -94,5 +101,40 @@ func TestSiblingOverlapPreview(t *testing.T) {
 			t.Fatal("missing sibling overlap")
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestFinishActionModes(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("JTAO_CONFIG_PATH", filepath.Join(t.TempDir(), "config.json"))
+	s := new(Server)
+	const policy = "/api/config/workspace-policy"
+	const action = "/api/workspaces/finish-action"
+	prefix := fmt.Sprintf(`{"workspacePath":%q,`, root)
+	deliveryRequest(t, s, policy, prefix+`"finishActions":[{"id":"build","kind":"command","command":"printf applied","previewCommand":"printf plan"},{"id":"fail","kind":"command","command":"printf '%70000s' x; printf problem >&2; exit 3"}]}`, 200, nil)
+	var settings struct {
+		FinishActions []struct{ PreviewCommand string }
+	}
+	deliveryRequest(t, s, policy+"?workspace="+url.QueryEscape(root), "", 200, &settings)
+	if len(settings.FinishActions) != 2 || settings.FinishActions[0].PreviewCommand != "printf plan" {
+		t.Fatalf("%+v", settings)
+	}
+	for _, tc := range []struct{ body, mode, output string }{
+		{`"actionId":"build","mode":"preview"}`, "preview", "plan"},
+		{`"actionId":"build","mode":"run"}`, "run", "applied"},
+		{`"actionId":"build"}`, "run", "applied"},
+	} {
+		var got map[string]any
+		deliveryRequest(t, s, action, prefix+tc.body, 200, &got)
+		if got["actionId"] != "build" || got["mode"] != tc.mode || got["ok"] != true || got["output"] != tc.output {
+			t.Fatalf("%+v", got)
+		}
+	}
+	var failed map[string]any
+	deliveryRequest(t, s, action, prefix+`"actionId":"fail"}`, 409, &failed)
+	output, _ := failed["output"].(string)
+	message, _ := failed["error"].(string)
+	if failed["actionId"] != "fail" || failed["mode"] != "run" || failed["ok"] != false || message == "" || len(output) != 64<<10 || !strings.HasSuffix(output, "xproblem") {
+		t.Fatalf("failure response error=%q output length=%d", message, len(output))
 	}
 }

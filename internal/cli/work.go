@@ -75,19 +75,30 @@ func newWorkCmd(app *App) *cobra.Command {
 	prune.Flags().BoolVar(&dryRun, "dry-run", false, "List candidate paths without removing worktrees or pruning Git registrations")
 	workCmd.AddCommand(prune)
 	var finishItemID string
+	var preview bool
 	finish := &cobra.Command{Use: "finish [action-id]", Short: "List finish actions or run one by ID", Args: cobra.MaximumNArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		var result any
 		var err error
 		if len(args) == 0 {
 			result, err = scheduler.ReadFinishActions(app.Workspace)
 		} else {
-			result, err = scheduler.RunFinishAction(cmd.Context(), app.Workflow, nil, app.Workspace, args[0], finishItemID)
+			mode := "run"
+			if preview {
+				mode = "preview"
+			}
+			result, err = scheduler.RunFinishAction(cmd.Context(), app.Workflow, nil, app.Workspace, args[0], finishItemID, mode)
 		}
 		if err != nil {
-			return err
+			if _, ok := result.(scheduler.FinishCommandResult); !ok {
+				return err
+			}
 		}
-		return app.printResult(cmd, result, func() string { data, _ := json.MarshalIndent(result, "", "  "); return string(data) })
+		if printErr := app.printResult(cmd, result, func() string { data, _ := json.MarshalIndent(result, "", "  "); return string(data) }); printErr != nil {
+			return printErr
+		}
+		return err
 	}}
+	finish.Flags().BoolVar(&preview, "preview", false, "Run the configured preview command")
 	finish.Flags().StringVar(&finishItemID, "work-item", "", "Work item ID for the finish action")
 	finish.Flags().StringVar(&finishItemID, "work-item-id", "", "Work item ID for the finish action")
 	workCmd.AddCommand(finish)

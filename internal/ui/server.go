@@ -834,10 +834,14 @@ func (s *Server) handleFinishAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		WorkspacePath string `json:"workspacePath"`
-		ActionID      string `json:"actionId"`
-		WorkItemID    string `json:"workItemId,omitempty"`
+		Mode          *string `json:"mode,omitempty"`
+		WorkspacePath string  `json:"workspacePath"`
+		ActionID      string  `json:"actionId"`
+		WorkItemID    string  `json:"workItemId,omitempty"`
 	}
+	// Only omission defaults to run. Explicit null or empty modes must fail closed.
+	defaultMode := "run"
+	req.Mode = &defaultMode
 	if err := decodeStrictJSONBody(r, &req); err != nil {
 		writeJSONError(w, 400, err.Error())
 		return
@@ -846,9 +850,17 @@ func (s *Server) handleFinishAction(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, 400, "absolute workspacePath and actionId required")
 		return
 	}
-	result, err := scheduler.RunFinishAction(r.Context(), s.Workflow, &s.Deploy.Jobs, req.WorkspacePath, req.ActionID, req.WorkItemID)
+	if req.Mode == nil || (*req.Mode != "run" && *req.Mode != "preview") {
+		writeJSONError(w, 400, "mode must be run or preview")
+		return
+	}
+	result, err := scheduler.RunFinishAction(r.Context(), s.Workflow, &s.Deploy.Jobs, req.WorkspacePath, req.ActionID, req.WorkItemID, *req.Mode)
 	if err != nil {
-		writeJSONError(w, 409, err.Error())
+		failure, ok := result.(scheduler.FinishCommandResult)
+		if !ok {
+			failure = scheduler.FinishCommandResult{ActionID: req.ActionID, Mode: *req.Mode, Error: err.Error()}
+		}
+		writeJSON(w, 409, failure)
 		return
 	}
 	writeJSON(w, 200, result)

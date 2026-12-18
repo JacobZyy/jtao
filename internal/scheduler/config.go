@@ -112,6 +112,7 @@ type FinishActionConfig struct {
 	Provider       string `json:"provider,omitempty"`
 	PromptTemplate string `json:"promptTemplate,omitempty"`
 	Command        string `json:"command,omitempty"`
+	PreviewCommand string `json:"previewCommand,omitempty"`
 }
 
 func (settings WorkspaceSettings) ValidateFinishActions() error {
@@ -319,6 +320,10 @@ func ReadFinishActions(root string) ([]FinishAction, error) {
 			case "command":
 				if i == 1 && strings.TrimSpace(d.Command) != "" {
 					a.command = d.Command
+					if strings.TrimSpace(d.PreviewCommand) != "" {
+						a.previewCommand = d.PreviewCommand
+						a.HasPreview = true
+					}
 					a.LocalExecutable = true
 				}
 			}
