@@ -1,6 +1,12 @@
 ---
 name: jtao-solo
-description: Launch, inspect, pause, stop, or resume detached background jtao Solo loops completely inside Codex chat without opening a separate terminal.
+description: >-
+  Launch, inspect, pause, stop, or resume detached background Solo loops.
+  Activate when the user explicitly requests jtao-solo or when thread or
+  coordinator instructions (such as <t3_assistant_coordinator> or
+  <t3_bug_investigation>) direct you to dispatch code changes through jtao.
+  Do NOT trigger automatically for ordinary ad-hoc coding, debugging, or Q&A
+  without such instructions.
 ---
 
 # jtao Solo Mode (Detached Background Loop)

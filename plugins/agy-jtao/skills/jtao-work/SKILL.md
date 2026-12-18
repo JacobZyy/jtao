@@ -1,9 +1,12 @@
 ---
 name: jtao-work
 description: >-
-  Manual-only workflow mode. Activate ONLY when the user explicitly requests
-  jtao-work or structured WorkItem DAG execution with real verification receipts;
-  do NOT trigger automatically for ordinary coding, debugging, or Q&A.
+  Manage interactive WorkItem DAGs with verification receipts.
+  Activate when the user explicitly requests jtao-work or when thread or
+  coordinator instructions (such as <t3_assistant_coordinator> or
+  <t3_bug_investigation>) direct you to dispatch code changes through jtao.
+  Do NOT trigger automatically for ordinary ad-hoc coding, debugging, or Q&A
+  without such instructions.
 ---
 
 # jtao Work Mode (Interactive WorkItem DAG)

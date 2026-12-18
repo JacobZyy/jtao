@@ -1,6 +1,12 @@
 ---
 name: jtao-work
-description: Manage structured WorkItem task DAGs inside Codex chat using jtao MCP tools — break requirements into dependency-ordered nodes with real verification commands, claim nodes with execution tokens, record tamper-evident receipts, and advance cleanly.
+description: >-
+  Manage interactive WorkItem DAGs with verification receipts.
+  Activate when the user explicitly requests jtao-work or when thread or
+  coordinator instructions (such as <t3_assistant_coordinator> or
+  <t3_bug_investigation>) direct you to dispatch code changes through jtao.
+  Do NOT trigger automatically for ordinary ad-hoc coding, debugging, or Q&A
+  without such instructions.
 ---
 
 # jtao Work Mode (Interactive WorkItem DAG)
@@ -10,7 +16,7 @@ During implementation, follow repository standards first and apply personal guid
 
 ## When to Use
 
-The user explicitly invoked `$jtao-work` to run a structured, receipt-verified WorkItem in this interactive session (instead of ad-hoc edits).
+Use this mode for interactive, receipt-verified WorkItems when the user explicitly requests `$jtao-work` or thread or coordinator instructions direct you to dispatch code changes through `jtao`.
 
 ## Workflow
 
