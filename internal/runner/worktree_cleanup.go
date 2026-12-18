@@ -164,14 +164,17 @@ func (h WorktreeHandle) checkIntegration(primary, head string) (string, error) {
 	if err != nil {
 		return "primary-check-failed", err
 	}
-	if h.IntegratedBranch != "" && h.IntegratedBranch != branch {
-		return "primary-branch-changed", nil
-	}
 	if !h.Integrated && head != h.InitialHead {
 		return "not-integrated", nil
 	}
 	if !worktreeHistoryIntegrated(primary, head, target) {
-		return "unique-commits", nil
+		if h.IntegratedBranch == "" || h.IntegratedBranch == branch {
+			return "unique-commits", nil
+		}
+		tip, err := runGit(primary, "show-ref", "--verify", "--hash", "refs/heads/"+h.IntegratedBranch)
+		if err != nil || !worktreeHistoryIntegrated(primary, head, tip) {
+			return "primary-branch-changed", nil
+		}
 	}
 	if h.IntegratedCommit != "" && h.IntegratedCommit != head && !IsCommitOnHead(primary, h.IntegratedCommit) {
 		return "not-integrated", nil
@@ -388,7 +391,16 @@ func emptyWorkflow(dir string) bool {
 	if err != nil {
 		return false
 	}
+	files := 0
 	for _, e := range entries {
+		if e.IsDir() && e.Name() == "receipts" {
+			receipts, err := os.ReadDir(filepath.Join(root, e.Name()))
+			if err != nil || len(receipts) != 0 {
+				return false
+			}
+			continue
+		}
+		files++
 		if !e.Type().IsRegular() {
 			return false
 		}
@@ -404,7 +416,7 @@ func emptyWorkflow(dir string) bool {
 		return false
 	}
 	if info.Size() == 0 {
-		return len(entries) == 1
+		return files == 1
 	}
 	u := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro"}
 	db, err := sql.Open("sqlite", u.String())
@@ -449,7 +461,7 @@ func cacheDirectory(dir, path string, extra []string) (string, bool) {
 		switch name {
 		case "node_modules", ".astro", ".generated", "__pycache__", ".nlab", "dist", "build", "target", "coverage",
 			".cache", ".next", ".nuxt", ".turbo", ".vite", ".pytest_cache", ".mypy_cache", ".ruff_cache",
-			".codegraph", ".code-review-graph", ".umi", ".tanstack", ".output", ".wxt", ".parcel-cache", ".svelte-kit", ".angular", "tmp":
+			".codegraph", ".code-review-graph", ".umi", ".umi-test", ".umi-production", ".tanstack", ".output", ".wxt", ".parcel-cache", ".svelte-kit", ".angular", "tmp":
 		default:
 			matched := rel == "tests/artifacts"
 			for _, v := range extra {

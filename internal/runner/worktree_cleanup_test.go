@@ -71,14 +71,14 @@ func TestFinalizeIntegratedWorktreeAfterPrimaryRebase(t *testing.T) {
 
 func TestFinalizeIntegratedWorktreeWithIgnoredCaches(t *testing.T) {
 	repo := initTestGitRepo(t)
-	commitIntegrationTestFile(t, repo, ".gitignore", ".astro/\n.generated/\n__pycache__/\n.nlab/\ndist/*\n.pytest_cache/\n.jtao/\n")
+	commitIntegrationTestFile(t, repo, ".gitignore", ".umi-test/\n.umi-production/\n.astro/\n.generated/\n__pycache__/\n.nlab/\ndist/*\n.pytest_cache/\n.jtao/\n")
 	wt, err := (WorktreeManager{}).Prepare(repo, "caches", "HEAD")
 	if err != nil {
 		t.Fatal(err)
 	}
 	wt.Integrated, wt.IntegratedCommit = true, wt.InitialHead
 	for _, path := range []string{
-		".astro/types.d.ts", ".generated/schema.json", "pkg/__pycache__/mod.pyc",
+		"src/.umi-test/a", "src/.umi-production/b", ".astro/types.d.ts", ".generated/schema.json", "pkg/__pycache__/mod.pyc",
 		"web/.nlab/cache/index", "dist/index.js", ".pytest_cache/v/cache/nodeids", ".jtao/runtime.txt",
 	} {
 		writeIntegrationTestFile(t, wt.Path, path, "generated")
@@ -435,4 +435,62 @@ func TestFinalizePreservesCheckoutWhenGitRefusesRemoval(t *testing.T) {
 	}
 	assertIntegrationTestFile(t, wt.Path, "dep/README.md", "init\n")
 	assertIntegrationLockReleased(t, repo)
+}
+
+func TestEmptyWorkflowReceipts(t *testing.T) {
+	dir := t.TempDir()
+	receipts := filepath.Join(dir, ".jtao", "workflow", "receipts")
+	if err := os.MkdirAll(receipts, 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeIntegrationTestFile(t, dir, ".jtao/workflow/workflow.db", "")
+	if !emptyWorkflow(dir) {
+		t.Fatal("empty receipts should be safe")
+	}
+	writeIntegrationTestFile(t, receipts, "saved.json", "{}")
+	if emptyWorkflow(dir) {
+		t.Fatal("must preserve saved receipts")
+	}
+}
+
+func TestIntegrationAfterBranchSwitch(t *testing.T) {
+	repo := initTestGitRepo(t)
+	wt, err := (WorktreeManager{}).Prepare(repo, "switch", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitIntegrationTestFile(t, wt.Path, "change", "unique")
+	head := integrationTestGit(t, wt.Path, "rev-parse", "HEAD")
+	wt.Integrated, wt.IntegratedCommit, wt.IntegratedBranch = true, head, "previous"
+	if reason, err := wt.checkIntegration(repo, head); err != nil || reason != "primary-branch-changed" {
+		t.Fatal(reason, err)
+	}
+	integrationTestGit(t, repo, "branch", "previous", head)
+	if reason, err := wt.checkIntegration(repo, head); err != nil || reason != "" {
+		t.Fatal(reason, err)
+	}
+	integrationTestGit(t, repo, "switch", "-c", "current", head)
+	integrationTestGit(t, repo, "branch", "-d", "previous")
+	assertWorktreeRemoved(t, repo, wt)
+}
+
+func TestPrepareRollsBackFailedCheckoutHook(t *testing.T) {
+	repo := initTestGitRepo(t)
+	base := t.TempDir()
+	t.Setenv("JTAO_WORKTREE_ROOT", base)
+	hooks := t.TempDir()
+	integrationTestGit(t, repo, "config", "core.hooksPath", hooks)
+	if err := os.WriteFile(filepath.Join(hooks, "post-checkout"), []byte("#!/bin/sh\necho hook-failed >&2\nexit 1\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	before := integrationTestGit(t, repo, "worktree", "list", "--porcelain")
+	if _, err := (WorktreeManager{}).Prepare(repo, "hook", "HEAD"); err == nil || !strings.Contains(err.Error(), "hook-failed") {
+		t.Fatalf("expected hook error, got %v", err)
+	}
+	if entries, err := os.ReadDir(base); err != nil || len(entries) != 0 {
+		t.Fatal(entries, err)
+	}
+	if after := integrationTestGit(t, repo, "worktree", "list", "--porcelain"); after != before {
+		t.Fatal(after)
+	}
 }

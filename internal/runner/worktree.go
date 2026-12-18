@@ -118,7 +118,14 @@ func (WorktreeManager) PrepareWithOptions(ctx context.Context, opts WorktreePrep
 	repoDir := filepath.Join(parentDir, sanitizeRepoFolderName(filepath.Base(opts.WorkspaceRoot)))
 
 	if _, err := runGit(opts.WorkspaceRoot, "worktree", "add", "--detach", repoDir, baseRef); err != nil {
-		_ = os.Remove(parentDir)
+		// A failing post-checkout hook can leave a registered checkout behind.
+		if info, statErr := os.Lstat(repoDir); statErr == nil && info.IsDir() && filepath.Dir(repoDir) == filepath.Clean(parentDir) {
+			_, _ = runGit(opts.WorkspaceRoot, "worktree", "remove", "--force", "--", repoDir)
+			_ = os.RemoveAll(parentDir)
+			_, _ = runGit(opts.WorkspaceRoot, "worktree", "prune")
+		} else {
+			_ = os.Remove(parentDir)
+		}
 		return WorktreeHandle{}, fmt.Errorf("git worktree add: %w", err)
 	}
 

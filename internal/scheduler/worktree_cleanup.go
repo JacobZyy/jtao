@@ -89,7 +89,7 @@ func cleanupItem(ctx context.Context, db *sql.DB, root, id, reason string, resul
 		}
 		defer lease.Release()
 	}
-	rows, err := db.QueryContext(ctx, `SELECT r.id,r.mode,r.worktree_json,w.status,w.archived_at,w.delivery_state,w.delivery_ref
+	rows, err := db.QueryContext(ctx, `SELECT r.id,r.mode,r.worktree_json,w.status,r.status,w.archived_at,w.delivery_state,w.delivery_ref
 		FROM runs r JOIN work_items w ON w.id=r.work_item_id
 		WHERE w.id=? AND r.worktree_json NOT IN ('','null') AND ((w.status IN ('done','cancelled')
 		AND (w.status='cancelled' OR w.archived_at!='' OR r.status NOT IN ('blocked','failed','merge_pending','stopped'))) OR (? AND `+staleRunSQL+`))`, id, result.stripStale)
@@ -97,11 +97,11 @@ func cleanupItem(ctx context.Context, db *sql.DB, root, id, reason string, resul
 		return err
 	}
 	defer rows.Close()
-	type record struct{ run, mode, raw, status, archived, state, ref string }
+	type record struct{ run, mode, raw, workStatus, runStatus, archived, state, ref string }
 	var records []record
 	for rows.Next() {
 		var r record
-		if err := rows.Scan(&r.run, &r.mode, &r.raw, &r.status, &r.archived, &r.state, &r.ref); err != nil {
+		if err := rows.Scan(&r.run, &r.mode, &r.raw, &r.workStatus, &r.runStatus, &r.archived, &r.state, &r.ref); err != nil {
 			return err
 		}
 		records = append(records, r)
@@ -111,7 +111,7 @@ func cleanupItem(ctx context.Context, db *sql.DB, root, id, reason string, resul
 	}
 	var errs []error
 	for _, r := range records {
-		opts := runner.WorktreeCleanupOptions{Status: r.status, Discard: r.status == "cancelled"}
+		opts := runner.WorktreeCleanupOptions{Status: r.workStatus, Discard: r.workStatus == "cancelled"}
 		if r.archived != "" {
 			opts.Status = "archived"
 			opts.Discard = true
@@ -143,11 +143,25 @@ func cleanupItem(ctx context.Context, db *sql.DB, root, id, reason string, resul
 			if h == nil || !h.Enabled || h.Path == "" {
 				continue
 			}
+			path := h.WorkspacePath
+			if path == "" {
+				path = h.Path
+			}
+			if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+				if !result.DryRun && (h.OwnerRunID == "" || h.OwnerRunID == owner) {
+					h.Path, h.WorkspacePath = "", ""
+					changed = true
+				}
+				continue
+			} else if err != nil {
+				errs = append(errs, err)
+				continue
+			}
 			if h.OwnerRunID != owner {
 				result.Skipped = append(result.Skipped, h.Path+": owner mismatch")
 				continue
 			}
-			strip := r.status != "done" && r.status != "cancelled"
+			strip := result.stripStale && !opts.Discard && (r.runStatus == "blocked" || r.runStatus == "failed" || r.runStatus == "stopped" || r.runStatus == "merge_pending")
 			if !strip && !opts.Discard && !h.Integrated && opts.DeliveryRef == "" {
 				result.Skipped = append(result.Skipped, h.Path+": undelivered")
 				continue
@@ -217,7 +231,7 @@ func SweepTerminalWorktrees(ctx context.Context, wf *workflow.SQLiteService, roo
 
 // Resumable runs retain their checkout. Only explicitly requested, idle
 // checkouts older than a day may lose ignored build artifacts.
-const staleRunSQL = `w.status IN ('blocked','merge_pending','active','approved')
+const staleRunSQL = `w.archived_at='' AND w.status IN ('blocked','merge_pending','active','approved','done')
  AND r.status IN ('blocked','failed','stopped','merge_pending')
  AND julianday(r.updated_at)<=julianday('now','-1 day')`
 

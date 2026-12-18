@@ -264,3 +264,76 @@ func TestSweepAllWorkspacesStripStale(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSweepGhostOwnership(t *testing.T) {
+	root, wf, id := cleanupFixture(t)
+	ctx := t.Context()
+	db, _ := wf.DB(ctx, root)
+	if _, err := wf.SetWorkItemStatus(ctx, root, id, workflow.WorkDone, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, owner := range []string{"", "matching", "other"} {
+		r := recordCheckout(t, root, wf, id, "done")
+		if owner != "matching" {
+			if _, err := db.Exec("UPDATE runs SET worktree_json=json_set(worktree_json,'$.ownerRunId',?) WHERE id=?", owner, r.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if owner == "other" {
+			got, err := SweepTerminalWorktrees(ctx, wf, root, false)
+			if err != nil || len(got.Skipped) != 1 || got.Skipped[0] != r.Worktree.Path+": owner mismatch" {
+				t.Fatal(got, err)
+			}
+		}
+		soloGit(t, root, "worktree", "remove", "--force", "--", r.Worktree.Path)
+		if err := os.Remove(r.Worktree.WorkspacePath); err != nil {
+			t.Fatal(err)
+		}
+		for _, dry := range []bool{true, false} {
+			got, err := SweepTerminalWorktrees(ctx, wf, root, dry)
+			if err != nil || len(got.Skipped)+len(got.Candidates) != 0 {
+				t.Fatal(got, err)
+			}
+			stored, err := loadRun(ctx, db, r.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			clear := !dry && owner != "other"
+			if (stored.Worktree.Path == "") != clear || (stored.Worktree.WorkspacePath == "") != clear {
+				t.Fatal(owner, dry, stored.Worktree)
+			}
+		}
+	}
+}
+
+func TestSweepDoneMergePending(t *testing.T) {
+	root, wf, id := cleanupFixture(t)
+	ctx := t.Context()
+	r := recordCheckout(t, root, wf, id, "merge_pending")
+	dir := r.Worktree.Path
+	writeSoloFile(t, dir, "change", "unmerged")
+	soloGit(t, dir, "add", "change")
+	soloGit(t, dir, "commit", "-m", "unmerged")
+	head := soloGit(t, dir, "rev-parse", "HEAD")
+	cache := filepath.Join(dir, "node_modules")
+	if err := os.MkdirAll(cache, 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeSoloFile(t, cache, "dep", "cache")
+	if _, err := wf.SetWorkItemStatus(ctx, root, id, workflow.WorkDone, true); err != nil {
+		t.Fatal(err)
+	}
+	db, _ := wf.DB(ctx, root)
+	if _, err := db.Exec("UPDATE runs SET updated_at=datetime('now','-2 days') WHERE id=?", r.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, strip := range []bool{false, true} {
+		got, err := SweepAllWorkspaces(ctx, wf, []string{root}, false, strip)
+		if err != nil || got.Removed != 0 || (got.StrippedCount == 1) != strip || soloGit(t, dir, "rev-parse", "HEAD") != head {
+			t.Fatal(got, err)
+		}
+		if _, err := os.Stat(cache); (strip && !os.IsNotExist(err)) || (!strip && err != nil) {
+			t.Fatal(strip, err)
+		}
+	}
+}

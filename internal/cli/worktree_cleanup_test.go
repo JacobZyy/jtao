@@ -65,8 +65,20 @@ func TestWorktreePruneCommandAndUIStartup(t *testing.T) {
 			t.Fatal(err)
 		}
 		var result scheduler.WorktreeSweepResult
-		if err := json.Unmarshal(out.Bytes(), &result); err != nil || result.DryRun != dry || len(result.Candidates) != 1 || (dry && result.Removed != 0) || (!dry && result.Removed != 1) {
+		if err := json.Unmarshal(out.Bytes(), &result); err != nil || result.DryRun != dry || len(result.Candidates) != 0 || len(result.Skipped) != 0 || result.Removed != 0 {
 			t.Fatalf("prune: %s %v", out.String(), err)
+		}
+		run, err := scheduler.LatestRun(ctx, wf, root, "orphan", "")
+		if err != nil || run == nil || run.Worktree == nil {
+			t.Fatalf("load orphan after prune: %v, %v", run, err)
+		}
+		var parent, path string
+		if dry {
+			parent = filepath.Join(root, "jtao-wt-orphan-gone")
+			path = filepath.Join(parent, "repo")
+		}
+		if run.Worktree.Path != path || run.Worktree.WorkspacePath != parent {
+			t.Fatalf("dry-run=%t: unexpected stored paths: %+v", dry, run.Worktree)
 		}
 	}
 	roots := []string{fixture(), fixture()}
