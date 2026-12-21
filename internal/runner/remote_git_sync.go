@@ -303,9 +303,20 @@ func makeRemoteSyncKey(primaryDir, remote, remoteBranch string) (remoteSyncKey, 
 }
 
 func applyRemoteProbeResult(sync PrimaryGitSync, res remoteProbeResult) PrimaryGitSync {
+	head := strings.TrimSpace(res.Head)
+	// A local fetch or pull can advance the tracking ref while the cache is still fresh.
+	if res.Exists && head != "" && sync.RemoteRef != "" && sync.RemoteRef != head {
+		localHead, err := runGit(sync.PrimaryWorktree, "rev-parse", "--verify", "--quiet", sync.RemoteRef+"^{commit}")
+		if err == nil && localHead != head {
+			if older, _ := gitCommitIsAncestor(sync.PrimaryWorktree, head, localHead); older {
+				return sync
+			}
+		}
+	}
+
 	sync.RemoteVerified = true
 	localRev := resolveLocalBranchRev(sync.PrimaryWorktree, sync.Branch)
-	if !res.Exists || strings.TrimSpace(res.Head) == "" {
+	if !res.Exists || head == "" {
 		sync.RemoteHead = ""
 		sync.RemoteRef = ""
 		if localRev != "" {
@@ -315,7 +326,7 @@ func applyRemoteProbeResult(sync PrimaryGitSync, res remoteProbeResult) PrimaryG
 		}
 		return sync
 	}
-	sync.RemoteHead = strings.TrimSpace(res.Head)
+	sync.RemoteHead = head
 	sync.RemoteRef = sync.RemoteHead
 	if localRev != "" {
 		sync.AheadCount = countRevAhead(sync.PrimaryWorktree, localRev, sync.RemoteHead)

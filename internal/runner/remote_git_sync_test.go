@@ -332,3 +332,31 @@ func TestRemoteGitSyncCacheTTLSingleFlightSWRBackoffAndGenerationGuard(t *testin
 		t.Fatalf("expected Force=true to bypass error backoff, got %d calls", errCalls.Load())
 	}
 }
+
+func TestApplyCachedPrefersNewerRemoteHead(t *testing.T) {
+	_, primary, branch := setupSingleBranchRefspecRepo(t)
+	base := integrationTestGit(t, primary, "rev-parse", "HEAD")
+	commitIntegrationTestFile(t, primary, "change.txt", "change\n")
+	tip := integrationTestGit(t, primary, "rev-parse", "HEAD")
+	integrationTestGit(t, primary, "push", "origin", branch)
+	cache := NewRemoteGitSyncCache(0, 0)
+	local := InspectPrimaryGitSync(primary)
+	cache.RecordVerifiedHead(local.PrimaryWorktree, "origin", branch, tip)
+	if local.AheadCount != 1 || local.RemoteRef == "" {
+		t.Fatalf("expected tracking ref one commit behind, got %+v", local)
+	}
+	if got := cache.ApplyCached(local); !got.RemoteVerified || got.RemoteRef != tip || got.AheadCount != 0 {
+		t.Fatalf("expected newer cached head %s, got %+v", tip, got)
+	}
+
+	// Simulate the tracking ref advancing during a pull while the cache still holds base.
+	cache.RecordVerifiedHead(local.PrimaryWorktree, "origin", branch, base)
+	integrationTestGit(t, primary, "fetch", "origin", branch+":refs/remotes/origin/"+branch)
+	local = InspectPrimaryGitSync(primary)
+	if local.AheadCount != 0 || local.RemoteRef == "" {
+		t.Fatalf("expected up-to-date tracking ref, got %+v", local)
+	}
+	if got := cache.ApplyCached(local); got != local {
+		t.Fatalf("stale cache changed local sync from %+v to %+v", local, got)
+	}
+}

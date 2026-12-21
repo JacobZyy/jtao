@@ -778,7 +778,37 @@ func setupOverviewIntegratedCommit(t *testing.T, delivery workflow.DeliveryMode)
 	return wf, repo, commitSHA
 }
 
-func TestOverviewLocalOnlyShowsIntegratedCommitWithoutRemoteSync(t *testing.T) {
+func TestOverviewReconcilesAheadWorkspaceWithAllItemsPushed(t *testing.T) {
+	wf, repo, _ := setupOverviewIntegratedCommit(t, workflow.DeliveryMergeAndPush)
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, out)
+		}
+	}
+	git("push", "origin", "main")
+	// An external push with a narrow fetch refspec leaves origin/main one commit behind.
+	git("config", "remote.origin.fetch", "+refs/heads/other:refs/remotes/origin/other")
+	git("commit", "--allow-empty", "-m", "unrelated change")
+	git("push", "origin", "main")
+	if sync := runner.InspectPrimaryGitSync(repo); sync.AheadCount != 1 {
+		t.Fatalf("expected stale tracking ref, got %+v", sync)
+	}
+
+	snap := CollectOverviewWithOptions(t.Context(), wf, []string{repo}, OverviewOptions{
+		RemoteSync: runner.RemoteSyncOptions{WaitBudget: 2 * time.Second},
+	})
+	if len(snap.Items) != 1 || snap.Items[0].Commit == nil || !snap.Items[0].Commit.Pushed {
+		t.Fatalf("expected one pushed item, got %+v", snap.Items)
+	}
+	if len(snap.Workspaces) != 1 || snap.Workspaces[0].DeliverySummary.AheadCount != 0 {
+		t.Fatalf("expected reconciled workspace with no commits ahead, got %+v", snap.Workspaces)
+	}
+}
+
+func TestOverviewLocalOnlyStaysLocalDuringWorkspaceRefresh(t *testing.T) {
 	wf, repo, hash := setupOverviewIntegratedCommit(t, workflow.DeliveryLocalOnly)
 	snap := CollectOverviewWithOptions(t.Context(), wf, []string{repo}, OverviewOptions{
 		RemoteSync: runner.RemoteSyncOptions{Force: true, WaitBudget: 2 * time.Second},
@@ -793,8 +823,8 @@ func TestOverviewLocalOnlyShowsIntegratedCommitWithoutRemoteSync(t *testing.T) {
 		t.Fatalf("unexpected local delivery: %+v, commit=%+v", item, item.Commit)
 	}
 	sync := runner.ApplyCachedRemoteGitSync(runner.InspectPrimaryGitSync(repo))
-	if !sync.HasRemote || sync.RemoteVerified {
-		t.Fatalf("local_only should skip even forced remote reconciliation: %+v", sync)
+	if !sync.RemoteVerified || sync.AheadCount != 1 {
+		t.Fatalf("workspace refresh should preserve the real unpushed commit: %+v", sync)
 	}
 }
 

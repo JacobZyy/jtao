@@ -409,6 +409,10 @@ func CollectOverviewWithOptions(ctx context.Context, wf *workflow.SQLiteService,
 			summaryByProject[entry.projectPath] = summary
 		}
 
+		if entry.gitSync.HasRemote && (entry.gitSync.AheadCount > 0 || opts.RemoteSync.Force) {
+			addReconcileCandidate(entry.gitSync)
+		}
+
 		items, err := wf.ListWorkItems(ctx, entry.path, nil, 100)
 		if err != nil {
 			if summary.Error == "" {
@@ -481,6 +485,9 @@ func CollectOverviewWithOptions(ctx context.Context, wf *workflow.SQLiteService,
 				remoteBranch: sync.RemoteBranch,
 			}
 			reconciledByKey[key] = sync
+			if summary := summaryByProject[key.primaryDir]; summary != nil && sync.Branch == summary.DeliverySummary.Branch {
+				summary.DeliverySummary.AheadCount = sync.AheadCount
+			}
 			target := targets[key.primaryDir]
 			if sync.RemoteVerified && key.remote == "origin" && key.remoteBranch == target.Branch {
 				target.SHA = sync.RemoteHead
@@ -495,7 +502,6 @@ func CollectOverviewWithOptions(ctx context.Context, wf *workflow.SQLiteService,
 			}
 			if commitSync.Branch == item.PrimaryBranch {
 				item.PrimaryAhead = commitSync.AheadCount
-				summaryByProject[item.ProjectPath].DeliverySummary.AheadCount = commitSync.AheadCount
 			}
 			item.Commit.Pushed = item.Commit.Integrated && runner.IsCommitPushed(commitSync.PrimaryWorktree, item.Commit.Hash, commitSync.RemoteRef)
 			item.CanPush = deriveCanPush(item.DeliveryMode, ref.isGit, commitSync.PrimaryWorktree, item.PrimaryBranch, commitSync.HasRemote, item.Commit)
