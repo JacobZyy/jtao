@@ -421,7 +421,7 @@ func (s *TeamService) runWithSeeds(ctx context.Context, in TeamRunInput, seeds m
 		_ = updateRun(context.WithoutCancel(ctx), db, run)
 		return TeamRunResult{Run: run}, err
 	}
-	scope := reviewScope{root: in.WorkspaceRoot, base: baseTree, objective: detail.Objective, edges: detail.Edges}
+	scope := reviewScope{root: in.WorkspaceRoot, base: baseTree, objective: detail.Objective, contextRefs: detail.ContextRefs, edges: detail.Edges}
 	depsByNode := make(map[string][]string, len(detail.Nodes))
 	nodeByID := make(map[string]workflow.TaskNode, len(detail.Nodes))
 	for _, n := range detail.Nodes {
@@ -1098,7 +1098,7 @@ func (s *TeamService) executeTeamNode(
 	}
 
 	// 5. Build focused node prompt and execute via unified AgentRunner.
-	prompt := buildTeamNodePrompt(node, upstream) + replay.feedback
+	prompt := buildTeamNodePrompt(node, upstream, scope.contextRefs) + replay.feedback
 	turnInput := runner.RunTurnInput{
 		WorkspaceRoot: in.WorkspaceRoot,
 		ExecutionCwd:  execCwd,
@@ -1208,7 +1208,7 @@ func shouldAutoCompleteReadOnlyReview(node workflow.TaskNode, upstream []TeamNod
 	return hasEditableUpstream
 }
 
-func buildTeamNodePrompt(node workflow.TaskNode, upstream []TeamNodeRun) string {
+func buildTeamNodePrompt(node workflow.TaskNode, upstream []TeamNodeRun, refs []workflow.ContextRef) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "## jtao Team Node `%s` (role=%s)\n\n", node.ID, node.Role)
 	fmt.Fprintf(&b, "- Title: %s\n", node.Title)
@@ -1223,6 +1223,7 @@ func buildTeamNodePrompt(node workflow.TaskNode, upstream []TeamNodeRun) string 
 		fmt.Fprintf(&b, "- Verification command (host will execute and verify receipt): `%s` (expected exit=%d)\n",
 			displayCommand(*node.VerifySpec), node.VerifySpec.ExpectedExitCode)
 	}
+	b.WriteString(contextPointers(refs, false))
 	if len(upstream) > 0 {
 		b.WriteString("\n### Upstream Handoffs\n")
 		for _, u := range upstream {

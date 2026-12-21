@@ -34,6 +34,7 @@ func freezeBase(ctx context.Context, db *sql.DB, root, id string, wt *runner.Wor
 
 type reviewScope struct {
 	root, base, objective string
+	contextRefs           []workflow.ContextRef
 	writers               []runner.WorktreeHandle
 	edges                 []workflow.TaskEdge
 }

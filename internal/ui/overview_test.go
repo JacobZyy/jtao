@@ -1305,7 +1305,7 @@ func TestOverviewOriginTranscript(t *testing.T) {
 			wf := workflow.NewService()
 			defer wf.Close()
 			if _, err := wf.CreateWorkItem(t.Context(), workflow.CreateWorkItemInput{
-				WorkspaceRoot: ws, Title: "origin", OriginClient: tc.client, OriginSessionID: sessionID,
+				WorkspaceRoot: ws, Title: "origin", OriginTopicID: "topic-7", OriginClient: tc.client, OriginSessionID: sessionID,
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -1314,7 +1314,7 @@ func TestOverviewOriginTranscript(t *testing.T) {
 				t.Fatalf("expected one WorkItem, got %d", len(snap.Items))
 			}
 			item := snap.Items[0]
-			if item.OriginClient != tc.client || item.OriginSessionID != sessionID || item.OriginTranscriptPath != tc.wantPath {
+			if item.OriginTopicID != "topic-7" || item.OriginClient != tc.client || item.OriginSessionID != sessionID || item.OriginTranscriptPath != tc.wantPath {
 				t.Fatalf("unexpected origin %q/%q with transcript %q", item.OriginClient, item.OriginSessionID, item.OriginTranscriptPath)
 			}
 		})

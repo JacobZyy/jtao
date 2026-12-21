@@ -346,6 +346,8 @@ type workDependencyArg struct {
 }
 
 type workCreateArgs struct {
+	OriginTopicID   string                 `json:"origin_topic_id,omitempty" jsonschema:"Originating topic for milestone notifications"`
+	ContextRefs     []workflow.ContextRef  `json:"context_refs,omitempty" jsonschema:"Up to 20 scheme:value analysis pointers (read-only inputs). Label up to 120 characters and summary up to 240."`
 	DualAxisReview  bool                   `json:"dual_axis_review,omitempty" jsonschema:"Enable standards and specification review for feature, bugfix or refactor"`
 	WorkspaceRoot   string                 `json:"workspace_root,omitempty" jsonschema:"Absolute path to project workspace"`
 	ID              string                 `json:"id,omitempty" jsonschema:"Canonical slug ID"`
@@ -519,6 +521,8 @@ func registerWorkflowTools(srv *mcp.Server, cfg Config) {
 			DeliveryMode:    policy.DeliveryMode,
 			OriginClient:    originClient,
 			OriginSessionID: originSession,
+			OriginTopicID:   in.OriginTopicID,
+			ContextRefs:     in.ContextRefs,
 			DependsOn:       deps,
 			Nodes:           nodes,
 			Edges:           edges,

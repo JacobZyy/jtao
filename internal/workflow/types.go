@@ -3,6 +3,8 @@ package workflow
 import (
 	"context"
 	"fmt"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/JacobZyy/jtao/internal/verifyenv"
 )
@@ -224,6 +226,8 @@ type WorkItemDependency struct {
 
 // WorkItem is the unified top-level plan and delivery ledger.
 type WorkItem struct {
+	OriginTopicID     string               `json:"originTopicId,omitempty"`
+	ContextRefs       []ContextRef         `json:"contextRefs,omitempty"`
 	ID                string               `json:"id"`
 	Title             string               `json:"title"`
 	Objective         string               `json:"objective"`
@@ -245,6 +249,59 @@ type WorkItem struct {
 	UpdatedAt         string               `json:"updatedAt"`
 }
 
+// ContextRef points to analysis input. It never counts as verification evidence.
+type ContextRef struct {
+	Ref     string `json:"ref"`
+	Kind    string `json:"kind,omitempty"`
+	Label   string `json:"label,omitempty"`
+	Summary string `json:"summary,omitempty"`
+}
+
+func normalizeContextRefs(refs []ContextRef) ([]ContextRef, error) {
+	if len(refs) > 20 {
+		return nil, fmt.Errorf("at most 20 context refs allowed")
+	}
+	var out []ContextRef
+	for i, r := range refs {
+		r.Ref = strings.TrimSpace(r.Ref)
+		if err := ValidateEvidenceRef(r.Ref); err != nil {
+			return nil, fmt.Errorf("context ref %d: %w", i, err)
+		}
+		r.Kind = strings.TrimSpace(r.Kind)
+		r.Label = strings.TrimSpace(r.Label)
+		r.Summary = strings.TrimSpace(r.Summary)
+		if utf8.RuneCountInString(r.Label) > 120 || utf8.RuneCountInString(r.Summary) > 240 {
+			return nil, fmt.Errorf("context ref %d exceeds label (120) or summary (240) character limit", i)
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+// DisplayLine renders untrusted analysis text as one list entry.
+func (r ContextRef) DisplayLine(compact bool) string {
+	kind := r.Kind
+	if kind == "" {
+		kind, _, _ = strings.Cut(r.Ref, ":")
+	}
+	line := "- [" + kind + "] " + r.Ref
+	if !compact {
+		if r.Label != "" {
+			line += " — " + r.Label
+		}
+		if r.Summary != "" {
+			line += ": " + r.Summary
+		}
+	}
+	return strings.Map(func(ch rune) rune {
+		switch ch {
+		case '\r', '\n', '\u2028', '\u2029':
+			return ' '
+		}
+		return ch
+	}, line)
+}
+
 // WorkItemDetail bundles a WorkItem with its full DAG.
 type WorkItemDetail struct {
 	WorkItem
@@ -254,6 +311,8 @@ type WorkItemDetail struct {
 
 // CreateWorkItemInput defines a new WorkItem and optional initial graph.
 type CreateWorkItemInput struct {
+	OriginTopicID     string
+	ContextRefs       []ContextRef
 	WorkspaceRoot     string
 	ID                string
 	Title             string

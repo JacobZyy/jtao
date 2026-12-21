@@ -431,7 +431,20 @@ func TestMCPWorkItemOriginSession(t *testing.T) {
 		}
 	}
 
-	call("workflow_work_create", map[string]any{"title": "automatic"})
+	refs := []workflow.ContextRef{{Ref: "t3-thread://v2/a#item=5"}, {Ref: "artifact:a"}, {Ref: "file:a"}, {Ref: "topic:a"}}
+	created := call("workflow_work_create", map[string]any{"title": "automatic", "context_refs": refs, "origin_topic_id": "topic-7"})
+	status := call("workflow_status", map[string]any{"work_item_id": "automatic"})
+	for _, result := range []*mcp.CallToolResult{created, status} {
+		data, err := json.Marshal(result.StructuredContent)
+		if err != nil || !strings.Contains(string(data), `"originTopicId":"topic-7"`) || !strings.Contains(string(data), `"contextRefs":`) {
+			t.Fatalf("missing metadata: %s (%v)", data, err)
+		}
+		for _, r := range refs {
+			if !strings.Contains(string(data), r.Ref) {
+				t.Errorf("missing %s", r.Ref)
+			}
+		}
+	}
 	checkOrigin("automatic", "t3code", "thread-1")
 	call("workflow_work_create", map[string]any{
 		"title": "create", "origin_client": "antigravity", "origin_session_id": "provider-id",

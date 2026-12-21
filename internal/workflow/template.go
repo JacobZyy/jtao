@@ -249,7 +249,17 @@ func renderWorkItemMarkdown(d WorkItemDetail) string {
 	if d.OriginSessionID != "" {
 		fmt.Fprintf(&b, "> origin: `%s` / `%s`\n", d.OriginClient, d.OriginSessionID)
 	}
+	if d.OriginTopicID != "" {
+		fmt.Fprintf(&b, "> origin_topic: `%s`\n", d.OriginTopicID)
+	}
 	fmt.Fprintf(&b, "> updated: %s\n\n", d.UpdatedAt)
+	if len(d.ContextRefs) > 0 {
+		b.WriteString("## Context Pointers\n\n")
+		for _, r := range d.ContextRefs {
+			fmt.Fprintln(&b, r.DisplayLine(false))
+		}
+		b.WriteString("\n")
+	}
 	if len(d.DependsOn) > 0 {
 		b.WriteString("## Dependencies\n\n")
 		for _, dep := range d.DependsOn {

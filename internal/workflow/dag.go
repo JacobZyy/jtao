@@ -218,6 +218,10 @@ func ValidateGraph(nodes []TaskNode, edges []TaskEdge) error {
 
 // CreateWorkItem persists a new WorkItem and its validated Task DAG.
 func (s *SQLiteService) CreateWorkItem(ctx context.Context, in CreateWorkItemInput) (WorkItemDetail, error) {
+	refs, err := normalizeContextRefs(in.ContextRefs)
+	if err != nil {
+		return WorkItemDetail{}, err
+	}
 	title := strings.TrimSpace(in.Title)
 	objective := strings.TrimSpace(in.Objective)
 	if title == "" {
@@ -316,6 +320,7 @@ func (s *SQLiteService) CreateWorkItem(ctx context.Context, in CreateWorkItemInp
 		ID: id, Title: title, Objective: objective, Route: route, Blueprint: blueprint,
 		IsActive: in.SetActive, IsolationMode: isolationMode, DeliveryMode: deliveryMode,
 		BaselineReceiptID: strings.TrimSpace(in.BaselineReceiptID), OriginClient: client,
+		OriginTopicID: strings.TrimSpace(in.OriginTopicID), ContextRefs: refs,
 		OriginSessionID: strings.TrimSpace(in.OriginSessionID), DependsOn: normalizedDeps,
 	}
 	if err := insertWorkItemTx(ctx, tx, item, nodes, edges, s.nowISO()); err != nil {
@@ -338,6 +343,11 @@ func (s *SQLiteService) CreateWorkItem(ctx context.Context, in CreateWorkItemInp
 	return *detail, nil
 }
 
+type workItemMetadata struct {
+	OriginTopicID string       `json:"originTopicId,omitempty"`
+	ContextRefs   []ContextRef `json:"contextRefs,omitempty"`
+}
+
 // insertWorkItemTx stores a normalized plan without starting a scheduler run.
 func insertWorkItemTx(ctx context.Context, tx *sql.Tx, item WorkItem, nodes []TaskNode, edges []TaskEdge, now string) error {
 	if item.IsActive {
@@ -350,10 +360,10 @@ func insertWorkItemTx(ctx context.Context, tx *sql.Tx, item WorkItem, nodes []Ta
 			id, title, objective, route, blueprint, status, is_active, isolation_mode, delivery_mode,
 			baseline_receipt_id, origin_client, origin_session_id, plan_md_path,
 			depends_on_json, metadata_json, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, '{}', ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?)
 	`, item.ID, item.Title, item.Objective, item.Route, item.Blueprint, WorkActive, item.IsActive,
 		item.IsolationMode, item.DeliveryMode, item.BaselineReceiptID, item.OriginClient, item.OriginSessionID,
-		marshalJSON(item.DependsOn, "[]"), now, now)
+		marshalJSON(item.DependsOn, "[]"), marshalJSON(workItemMetadata{OriginTopicID: item.OriginTopicID, ContextRefs: item.ContextRefs}, "{}"), now, now)
 	if err != nil {
 		return fmt.Errorf("insert work_items: %w", err)
 	}
@@ -389,23 +399,27 @@ func (s *SQLiteService) OpenOrCreateWorkItem(ctx context.Context, in CreateWorkI
 
 const workItemColumns = `id, title, objective, route, blueprint, status, is_active,
 	baseline_receipt_id, origin_client, origin_session_id, plan_md_path,
-	depends_on_json, archived_at, created_at, updated_at,
+	depends_on_json, metadata_json, archived_at, created_at, updated_at,
 	isolation_mode, delivery_mode, delivery_state, delivery_ref`
 
 func scanWorkItem(row interface{ Scan(...any) error }) (WorkItem, error) {
 	var wi WorkItem
-	var depsRaw string
+	var depsRaw, metadataRaw string
 	var isActiveInt int
 	if err := row.Scan(
 		&wi.ID, &wi.Title, &wi.Objective, &wi.Route, &wi.Blueprint, &wi.Status, &isActiveInt,
 		&wi.BaselineReceiptID, &wi.OriginClient, &wi.OriginSessionID, &wi.PlanMDPath,
-		&depsRaw, &wi.ArchivedAt, &wi.CreatedAt, &wi.UpdatedAt,
+		&depsRaw, &metadataRaw, &wi.ArchivedAt, &wi.CreatedAt, &wi.UpdatedAt,
 		&wi.IsolationMode, &wi.DeliveryMode, &wi.DeliveryState, &wi.DeliveryRef,
 	); err != nil {
 		return WorkItem{}, err
 	}
 	wi.IsActive = isActiveInt != 0
 	wi.DependsOn = unmarshalDependencies(depsRaw)
+	var meta workItemMetadata
+	if metadataRaw != "" && metadataRaw != "{}" && json.Unmarshal([]byte(metadataRaw), &meta) == nil {
+		wi.OriginTopicID, wi.ContextRefs = meta.OriginTopicID, meta.ContextRefs
+	}
 	return wi, nil
 }
 

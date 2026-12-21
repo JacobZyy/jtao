@@ -340,8 +340,8 @@ func TestPromptsAndSchemasEnforceSchemeValueEvidenceRefsContract(t *testing.T) {
 	}
 
 	prompts := map[string]string{
-		"solo": buildSoloTurnPrompt(node, 1, false, false, "", runner.ProjectHookSummary{}),
-		"team": buildTeamNodePrompt(node, nil),
+		"solo": buildSoloTurnPrompt(node, 1, false, false, "", runner.ProjectHookSummary{}, nil),
+		"team": buildTeamNodePrompt(node, nil, nil),
 	}
 	for name, prompt := range prompts {
 		for _, mustContain := range []string{"scheme:value", "file:path/to/file", "receipt:<id>", "verifySpec", "："} {

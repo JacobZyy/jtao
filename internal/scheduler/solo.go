@@ -688,7 +688,7 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 		_ = updateRun(context.WithoutCancel(ctx), db, run)
 		return SoloRunResult{Run: run}, fmt.Errorf("freeze Git baseline: %w", err)
 	}
-	scope := reviewScope{root: execCwd, base: baseTree, objective: item.Objective}
+	scope := reviewScope{root: execCwd, base: baseTree, objective: item.Objective, contextRefs: item.ContextRefs}
 	var activeProcess bool
 	verify := &hostVerification{
 		workflow: s.Workflow, agent: ag, timeout: turnTimeout, offload: s.offloadHook(),
@@ -1111,7 +1111,7 @@ executeNodes:
 				turnEnv = append(turnEnv, "JTAO_PROJECT_STOP_HOOK=1")
 			}
 		}
-		prompt := buildSoloTurnPrompt(claimed.Node, run.CurrentIteration, bypassWasActive, readOnly, executionInstructions, projectHooks)
+		prompt := buildSoloTurnPrompt(claimed.Node, run.CurrentIteration, bypassWasActive, readOnly, executionInstructions, projectHooks, item.ContextRefs)
 
 		sandboxMode := ""
 		switch {
@@ -1621,7 +1621,7 @@ func resolveAgentRunner(in SoloRunInput) (runner.AgentRunner, string, error) {
 	return ag, provider, err
 }
 
-func buildSoloTurnPrompt(node workflow.TaskNode, iteration int, safeBypass, readOnly bool, executionInstructions string, projectHooks runner.ProjectHookSummary) string {
+func buildSoloTurnPrompt(node workflow.TaskNode, iteration int, safeBypass, readOnly bool, executionInstructions string, projectHooks runner.ProjectHookSummary, refs []workflow.ContextRef) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "## jtao Solo Turn %d — Node `%s`\n\n", iteration, node.ID)
 	if safeBypass {
@@ -1646,6 +1646,7 @@ func buildSoloTurnPrompt(node workflow.TaskNode, iteration int, safeBypass, read
 			b.WriteString("  If sandbox restrictions (such as loopback port binding in httptest or restricted network) prevent running this command inside the sandbox, do NOT report blocked solely for that; complete your code changes and return outcome \"success\" so the host executes and verifies the command.\n")
 		}
 	}
+	b.WriteString(contextPointers(refs, false))
 	if executionInstructions != "" {
 		b.WriteString("\n" + executionInstructions + "\n")
 	}

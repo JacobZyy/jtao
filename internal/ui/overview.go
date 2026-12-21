@@ -184,6 +184,7 @@ type WorkItemProgress struct {
 	ProjectPath          string                  `json:"projectPath"`
 	ProjectLabel         string                  `json:"projectLabel"`
 	OriginClient         string                  `json:"originClient,omitempty"`
+	OriginTopicID        string                  `json:"originTopicId,omitempty"`
 	OriginSessionID      string                  `json:"originSessionId,omitempty"`
 	OriginTranscriptPath string                  `json:"originTranscriptPath,omitempty"`
 	Archived             bool                    `json:"archived,omitempty"`
@@ -774,6 +775,7 @@ func buildWorkItemProgress(
 		ProjectPath:          projectPath,
 		ProjectLabel:         projectLabel,
 		OriginClient:         originClient,
+		OriginTopicID:        detail.OriginTopicID,
 		OriginSessionID:      strings.TrimSpace(detail.OriginSessionID),
 		OriginTranscriptPath: transcriptPath,
 		Archived:             strings.TrimSpace(detail.ArchivedAt) != "",
