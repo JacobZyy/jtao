@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/JacobZyy/jtao/internal/memory"
@@ -404,6 +405,17 @@ type receiptRunArgs struct {
 	CwdRel        string            `json:"cwd_rel,omitempty" jsonschema:"Optional relative subdirectory inside workspace"`
 }
 
+// MCP validates arguments before ContextRef.UnmarshalJSON runs.
+func workCreateSchema() *jsonschema.Schema {
+	schema, err := jsonschema.For[workCreateArgs](nil)
+	if err != nil {
+		panic(err)
+	}
+	refs := schema.Properties["context_refs"]
+	refs.Items = &jsonschema.Schema{AnyOf: []*jsonschema.Schema{refs.Items, {Type: "string"}}}
+	return schema
+}
+
 func registerWorkflowTools(srv *mcp.Server, cfg Config) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "workflow_auto_gate",
@@ -457,7 +469,8 @@ func registerWorkflowTools(srv *mcp.Server, cfg Config) {
 	})
 
 	mcp.AddTool(srv, &mcp.Tool{
-		Name: "workflow_work_create",
+		Name:        "workflow_work_create",
+		InputSchema: workCreateSchema(),
 		Description: "Create a WorkItem with either a built-in blueprint or custom dependency-validated Task DAG. " +
 			"In worktree mode do not add custom node_kind=merge nodes. jtao automatically appends integrate (merge_gate). " +
 			"Independent same-repo WorkItems can run in parallel via isolated git worktrees. Only declare depends_on for genuine code/contract prerequisites. " +

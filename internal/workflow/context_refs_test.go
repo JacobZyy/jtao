@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
@@ -40,6 +41,21 @@ func TestWorkItemContextPointers(t *testing.T) {
 		legacy, err := svc.GetWorkItem(ctx, ws, item.ID)
 		if err != nil || legacy == nil || legacy.OriginTopicID != "" || len(legacy.ContextRefs) != 0 {
 			t.Fatalf("legacy %q: %+v %v", raw, legacy, err)
+		}
+	}
+}
+
+func TestContextRefUnmarshalJSON(t *testing.T) {
+	var ref ContextRef
+	if err := json.Unmarshal([]byte(`{"ref":"artifact:layout","kind":"design","label":"Layout","summary":"Draft"}`), &ref); err != nil || ref != (ContextRef{Ref: "artifact:layout", Kind: "design", Label: "Layout", Summary: "Draft"}) {
+		t.Fatalf("object: %+v, %v", ref, err)
+	}
+	if err := json.Unmarshal([]byte(`"artifact:layout"`), &ref); err != nil || ref != (ContextRef{Ref: "artifact:layout"}) {
+		t.Fatalf("shorthand: %+v, %v", ref, err)
+	}
+	for _, raw := range []string{`""`, `"free text"`, `"artifact:placeholder"`, `{"ref":"artifact:placeholder"}`, `null`, `42`, `{"ref":"file:a","label":"` + strings.Repeat("测", 121) + `"}`} {
+		if err := json.Unmarshal([]byte(raw), &ref); err == nil {
+			t.Errorf("accepted %s", raw)
 		}
 	}
 }

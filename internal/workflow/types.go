@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"unicode/utf8"
@@ -255,6 +256,25 @@ type ContextRef struct {
 	Kind    string `json:"kind,omitempty"`
 	Label   string `json:"label,omitempty"`
 	Summary string `json:"summary,omitempty"`
+}
+
+// UnmarshalJSON accepts a full context pointer or a scheme:value string.
+func (r *ContextRef) UnmarshalJSON(data []byte) error {
+	type plain ContextRef
+	var decoded plain
+	if len(data) > 0 && data[0] == '"' {
+		if err := json.Unmarshal(data, &decoded.Ref); err != nil {
+			return err
+		}
+	} else if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	refs, err := normalizeContextRefs([]ContextRef{ContextRef(decoded)})
+	if err != nil {
+		return err
+	}
+	*r = refs[0]
+	return nil
 }
 
 func normalizeContextRefs(refs []ContextRef) ([]ContextRef, error) {

@@ -432,7 +432,7 @@ func TestMCPWorkItemOriginSession(t *testing.T) {
 	}
 
 	refs := []workflow.ContextRef{{Ref: "t3-thread://v2/a#item=5"}, {Ref: "artifact:a"}, {Ref: "file:a"}, {Ref: "topic:a"}}
-	created := call("workflow_work_create", map[string]any{"title": "automatic", "context_refs": refs, "origin_topic_id": "topic-7"})
+	created := call("workflow_work_create", map[string]any{"title": "automatic", "context_refs": []any{refs[0], refs[1].Ref, refs[2], refs[3].Ref}, "origin_topic_id": "topic-7"})
 	status := call("workflow_status", map[string]any{"work_item_id": "automatic"})
 	for _, result := range []*mcp.CallToolResult{created, status} {
 		data, err := json.Marshal(result.StructuredContent)
@@ -446,6 +446,12 @@ func TestMCPWorkItemOriginSession(t *testing.T) {
 		}
 	}
 	checkOrigin("automatic", "t3code", "thread-1")
+	for _, bad := range []string{"free text", "artifact:placeholder"} {
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "workflow_work_create", Arguments: map[string]any{"title": "invalid", "context_refs": []string{bad}}})
+		if err == nil && !res.IsError {
+			t.Errorf("accepted invalid context ref %q", bad)
+		}
+	}
 	call("workflow_work_create", map[string]any{
 		"title": "create", "origin_client": "antigravity", "origin_session_id": "provider-id",
 	})
