@@ -104,17 +104,6 @@ func (m memoryPortAdapter) EnsureSession(ctx context.Context, ws, sessionID, age
 	return sess.ID, err
 }
 
-func (m memoryPortAdapter) RecallForTurn(ctx context.Context, ws, query, sessionID, agent, workItemID string) (string, error) {
-	res, err := m.svc.RecallForTurn(ctx, memory.TurnRecallInput{
-		WorkspaceRoot: ws,
-		Message:       query,
-		SessionID:     sessionID,
-		Agent:         agent,
-		WorkItemID:    workItemID,
-	})
-	return res.Text, err
-}
-
 func (m memoryPortAdapter) Checkpoint(ctx context.Context, ws, sessionID, workItemID, status, summary string, nextActions, artifacts []string) error {
 	_, err := m.svc.AddCheckpoint(ctx, ws, memory.Checkpoint{
 		SessionID:   sessionID,
@@ -123,18 +112,6 @@ func (m memoryPortAdapter) Checkpoint(ctx context.Context, ws, sessionID, workIt
 		Summary:     summary,
 		NextActions: nextActions,
 		Artifacts:   artifacts,
-	})
-	return err
-}
-
-func (m memoryPortAdapter) UpdateContinuity(ctx context.Context, ws, sessionID, workItemID, intent, summary string, touchedFiles, nextActions []string) error {
-	_, err := m.svc.UpdateContinuity(ctx, ws, memory.Continuity{
-		SessionID:    sessionID,
-		WorkItemID:   workItemID,
-		Intent:       intent,
-		Summary:      summary,
-		TouchedFiles: touchedFiles,
-		NextActions:  nextActions,
 	})
 	return err
 }

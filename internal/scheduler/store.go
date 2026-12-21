@@ -21,9 +21,7 @@ import (
 // without coupling scheduler logic to memory storage internals.
 type MemoryPort interface {
 	EnsureSession(ctx context.Context, workspaceRoot, sessionID, agent, goal, workItemID string) (string, error)
-	RecallForTurn(ctx context.Context, workspaceRoot, query, sessionID, agent, workItemID string) (string, error)
 	Checkpoint(ctx context.Context, workspaceRoot, sessionID, workItemID, status, summary string, nextActions, artifacts []string) error
-	UpdateContinuity(ctx context.Context, workspaceRoot, sessionID, workItemID, intent, summary string, touchedFiles, nextActions []string) error
 	StoreArtifact(ctx context.Context, workspaceRoot, sessionID, workItemID, tool, content string) (string, error)
 }
 

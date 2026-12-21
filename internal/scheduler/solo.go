@@ -1072,10 +1072,6 @@ executeNodes:
 		_ = recordTurnStart(ctx, db, turn)
 
 		// 3. Assemble fresh-context prompt (no unbounded transcript accumulation).
-		recalled := ""
-		if s.Memory != nil {
-			recalled, _ = s.Memory.RecallForTurn(ctx, workspaceRoot, claimed.Node.Title+" "+claimed.Node.Objective, sessionID, run.Provider, "")
-		}
 		executionInstructions := ""
 		if !bypassWasActive && !readOnly {
 			switch {
@@ -1115,7 +1111,7 @@ executeNodes:
 				turnEnv = append(turnEnv, "JTAO_PROJECT_STOP_HOOK=1")
 			}
 		}
-		prompt := buildSoloTurnPrompt(claimed.Node, run.CurrentIteration, recalled, bypassWasActive, readOnly, executionInstructions, projectHooks)
+		prompt := buildSoloTurnPrompt(claimed.Node, run.CurrentIteration, bypassWasActive, readOnly, executionInstructions, projectHooks)
 
 		sandboxMode := ""
 		switch {
@@ -1492,10 +1488,9 @@ executeNodes:
 		run.UpdatedAt = turn.FinishedAt
 		_ = updateRun(persistCtx, db, run)
 
-		// 7. Write checkpoint & continuity into decoupled MemoryPort (best-effort).
+		// 7. Write checkpoint into decoupled MemoryPort (best-effort).
 		if s.Memory != nil && sessionID != "" {
 			_ = s.Memory.Checkpoint(persistCtx, workspaceRoot, sessionID, run.WorkItemID, run.Status, fmt.Sprintf("[iter %d · %s] %s", run.CurrentIteration, claimed.Node.ID, summary), nil, receiptIDs)
-			_ = s.Memory.UpdateContinuity(persistCtx, workspaceRoot, sessionID, run.WorkItemID, claimed.Node.Objective, summary, nil, nil)
 		}
 
 		// Grant exactly one read-only safe_bypass turn before halting on human-gate in unattended mode.
@@ -1626,7 +1621,7 @@ func resolveAgentRunner(in SoloRunInput) (runner.AgentRunner, string, error) {
 	return ag, provider, err
 }
 
-func buildSoloTurnPrompt(node workflow.TaskNode, iteration int, recalled string, safeBypass, readOnly bool, executionInstructions string, projectHooks runner.ProjectHookSummary) string {
+func buildSoloTurnPrompt(node workflow.TaskNode, iteration int, safeBypass, readOnly bool, executionInstructions string, projectHooks runner.ProjectHookSummary) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "## jtao Solo Turn %d — Node `%s`\n\n", iteration, node.ID)
 	if safeBypass {
@@ -1650,9 +1645,6 @@ func buildSoloTurnPrompt(node workflow.TaskNode, iteration int, recalled string,
 				displayCommand(*node.VerifySpec), node.VerifySpec.ExpectedExitCode)
 			b.WriteString("  If sandbox restrictions (such as loopback port binding in httptest or restricted network) prevent running this command inside the sandbox, do NOT report blocked solely for that; complete your code changes and return outcome \"success\" so the host executes and verifies the command.\n")
 		}
-	}
-	if recalled != "" {
-		b.WriteString("\n" + recalled + "\n")
 	}
 	if executionInstructions != "" {
 		b.WriteString("\n" + executionInstructions + "\n")

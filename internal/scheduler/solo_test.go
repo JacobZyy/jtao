@@ -36,17 +36,6 @@ func (a memoryAdapter) EnsureSession(ctx context.Context, ws, sessionID, agent, 
 	return sess.ID, err
 }
 
-func (a memoryAdapter) RecallForTurn(ctx context.Context, ws, query, sessionID, agent, workItemID string) (string, error) {
-	res, err := a.svc.RecallForTurn(ctx, memory.TurnRecallInput{
-		WorkspaceRoot: ws,
-		Message:       query,
-		SessionID:     sessionID,
-		Agent:         agent,
-		WorkItemID:    workItemID,
-	})
-	return res.Text, err
-}
-
 func (a memoryAdapter) Checkpoint(ctx context.Context, ws, sessionID, workItemID, status, summary string, nextActions, artifacts []string) error {
 	_, err := a.svc.AddCheckpoint(ctx, ws, memory.Checkpoint{
 		SessionID:   sessionID,
@@ -55,18 +44,6 @@ func (a memoryAdapter) Checkpoint(ctx context.Context, ws, sessionID, workItemID
 		Summary:     summary,
 		NextActions: nextActions,
 		Artifacts:   artifacts,
-	})
-	return err
-}
-
-func (a memoryAdapter) UpdateContinuity(ctx context.Context, ws, sessionID, workItemID, intent, summary string, touchedFiles, nextActions []string) error {
-	_, err := a.svc.UpdateContinuity(ctx, ws, memory.Continuity{
-		SessionID:    sessionID,
-		WorkItemID:   workItemID,
-		Intent:       intent,
-		Summary:      summary,
-		TouchedFiles: touchedFiles,
-		NextActions:  nextActions,
 	})
 	return err
 }
@@ -85,8 +62,24 @@ func TestSoloGraphDrivenLoopWithRealReceiptRetryAndMemory(t *testing.T) {
 	mem := memory.NewService()
 	defer mem.Close()
 
+	// A shared verb would previously pull this unrelated checkpoint into Solo.
+	port := memoryAdapter{svc: mem}
+	oldSession, err := port.EnsureSession(ctx, ws, "old-session", "mock-codex", "Publish docs", "docs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const historical = "Create archived documentation"
+	if err := port.Checkpoint(ctx, ws, oldSession, "docs", "done", historical, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	hit, err := mem.RecallForTurn(ctx, memory.TurnRecallInput{WorkspaceRoot: ws, Message: "Create a.ok"})
+	if err != nil || !strings.Contains(hit.Text, historical) {
+		t.Fatalf("expected explicit recall to find old checkpoint, got %q, err=%v", hit.Text, err)
+	}
+
 	// Create 2-node DAG: node-a requires a.ok to exist, node-b requires b.ok to exist.
-	_, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
+	largeOutput := strings.Repeat("verification detail ", 300) + "done"
+	_, err = wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
 		WorkspaceRoot: ws,
 		ID:            "checkout-delivery",
 		Title:         "Checkout Delivery",
@@ -105,7 +98,7 @@ func TestSoloGraphDrivenLoopWithRealReceiptRetryAndMemory(t *testing.T) {
 				Title:        "Create b.ok",
 				CanEditFiles: true,
 				MaxRetries:   2,
-				VerifySpec:   &workflow.VerifyCommandSpec{Command: "test", Args: []string{"-f", "b.ok"}, ExpectedExitCode: 0},
+				VerifySpec:   &workflow.VerifyCommandSpec{Command: "cat", Args: []string{"b.ok"}, ExpectedExitCode: 0},
 			},
 		},
 		Edges: []workflow.TaskEdge{{FromNodeID: "node-a", ToNodeID: "node-b"}},
@@ -141,7 +134,7 @@ func TestSoloGraphDrivenLoopWithRealReceiptRetryAndMemory(t *testing.T) {
 			},
 			// Turn 3: agent creates b.ok -> real receipt exitCode=0 -> entire WorkItem completes!
 			func(_ context.Context, in runner.RunTurnInput) (runner.RunTurnResult, error) {
-				_ = os.WriteFile(filepath.Join(in.ExecutionCwd, "b.ok"), []byte("ok"), 0o644)
+				_ = os.WriteFile(filepath.Join(in.ExecutionCwd, "b.ok"), []byte(largeOutput), 0o644)
 				return runner.RunTurnResult{
 					ExitCode: 0,
 					ParsedJSON: map[string]any{
@@ -154,9 +147,17 @@ func TestSoloGraphDrivenLoopWithRealReceiptRetryAndMemory(t *testing.T) {
 		},
 	}
 
+	for i, turn := range mock.turns {
+		mock.turns[i] = func(ctx context.Context, in runner.RunTurnInput) (runner.RunTurnResult, error) {
+			if strings.Contains(in.UserPrompt, historical) || strings.Contains(in.UserPrompt, "## Recalled Project Memory") {
+				t.Errorf("turn %d injected historical memory: %s", i+1, in.UserPrompt)
+			}
+			return turn(ctx, in)
+		}
+	}
 	solo := &SoloService{
 		Workflow: wf,
-		Memory:   memoryAdapter{svc: mem},
+		Memory:   port,
 	}
 	res, err := solo.Run(ctx, SoloRunInput{
 		WorkspaceRoot:  ws,
@@ -175,6 +176,21 @@ func TestSoloGraphDrivenLoopWithRealReceiptRetryAndMemory(t *testing.T) {
 	wiMem, err := mem.RecallForWorkItem(ctx, ws, "checkout-delivery", 4000)
 	if err != nil || len(wiMem.Checkpoints) != 3 {
 		t.Fatalf("expected 3 checkpoints in memory, got err=%v count=%d", err, len(wiMem.Checkpoints))
+	}
+	if cont, err := mem.GetContinuity(ctx, ws, wiMem.Checkpoints[0].SessionID); err != nil || cont != nil {
+		t.Fatalf("expected no Solo continuity, got %+v, err=%v", cont, err)
+	}
+	snap, err := InspectRun(ctx, wf, ws, res.Run.ID, "")
+	if err != nil || len(snap.Turns) != 3 || len(snap.Turns[2].ReceiptIDs) != 1 {
+		t.Fatalf("expected a final verification receipt, err=%v", err)
+	}
+	rec, err := wf.GetReceipt(ctx, ws, snap.Turns[2].ReceiptIDs[0])
+	if err != nil || rec == nil || rec.ArtifactRef == "" {
+		t.Fatalf("expected offloaded output, receipt=%+v err=%v", rec, err)
+	}
+	page, err := mem.ReadArtifact(ctx, ws, rec.ArtifactRef, 0, int64(len(largeOutput)))
+	if err != nil || page.Content != largeOutput {
+		t.Fatalf("unexpected artifact content, bytes=%d err=%v", len(page.Content), err)
 	}
 }
 
