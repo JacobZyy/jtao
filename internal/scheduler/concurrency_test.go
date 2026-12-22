@@ -419,10 +419,10 @@ func TestSoloRunQueuesUntilExecutionSlotReleased(t *testing.T) {
 	}
 
 	res, err := svc.Run(ctx, SoloRunInput{
-		WorkspaceRoot:   ws,
-		WorkItemID:      "wi-queued",
-		DisableWorktree: true,
-		RunnerOverride:  mr,
+		WorkspaceRoot:  ws,
+		WorkItemID:     "wi-queued",
+		IsolationMode:  workflow.IsolationDirect,
+		RunnerOverride: mr,
 	})
 	if err != nil {
 		t.Fatalf("SoloService.Run failed: %v", err)
@@ -675,7 +675,7 @@ func TestSoloHostVerificationSerializesAcrossWorkspaces(t *testing.T) {
 		done := make(chan SoloRunResult, 1)
 		workers.Go(func() {
 			result, err := svc.Run(ctx, SoloRunInput{
-				WorkspaceRoot: ws, WorkItemID: "verify-item", DisableWorktree: true,
+				WorkspaceRoot: ws, WorkItemID: "verify-item", IsolationMode: workflow.IsolationDirect,
 				RunnerOverride: stubAgentRunner{fn: func(context.Context, runner.RunTurnInput) (runner.RunTurnResult, error) {
 					t.Error("expected the host VerifySpec to pass without an agent turn")
 					return runner.RunTurnResult{}, errors.New("unexpected agent turn")

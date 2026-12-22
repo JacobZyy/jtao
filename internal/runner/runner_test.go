@@ -205,7 +205,7 @@ func TestWorktreeLifecyclePreserveAndCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Prepare clean failed: %v", err)
 	}
-	finalClean, err := mgr.Finalize(repo, wtClean, "done", true, false)
+	finalClean, err := mgr.FinalizeWithOptions(repo, wtClean, WorktreeCleanupOptions{Status: "done", AllowNoOutput: true})
 	if err != nil {
 		t.Fatalf("Finalize clean failed: %v", err)
 	}
@@ -225,7 +225,7 @@ func TestWorktreeLifecyclePreserveAndCleanup(t *testing.T) {
 	if err != nil || !changes.Changed || len(changes.Files) != 1 {
 		t.Fatalf("expected detected change, got err=%v changes=%+v", err, changes)
 	}
-	finalDirty, err := mgr.Finalize(repo, wtDirty, "done", true, false)
+	finalDirty, err := mgr.FinalizeWithOptions(repo, wtDirty, WorktreeCleanupOptions{Status: "done", AllowNoOutput: true})
 	if err != nil {
 		t.Fatalf("Finalize dirty failed: %v", err)
 	}
@@ -234,7 +234,7 @@ func TestWorktreeLifecyclePreserveAndCleanup(t *testing.T) {
 	}
 	// The legacy force argument must not override local edits.
 	finalDirty.Integrated = true
-	retry, err := mgr.Finalize(repo, finalDirty, "done", false, true)
+	retry, err := mgr.FinalizeWithOptions(repo, finalDirty, WorktreeCleanupOptions{Status: "done"})
 	if err != nil || !retry.Preserved || retry.CleanupReason != "changes-detected" {
 		t.Fatalf("unsafe cleanup of dirty worktree: %+v, %v", retry, err)
 	}

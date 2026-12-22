@@ -123,11 +123,6 @@ func (h *NodeHandoff) ApprovedReviewFor(tree string) *ReviewVerdict {
 			return cp
 		}
 	}
-	if h.ApprovedTreeHash == tree {
-		if cp := cloneValidPassingVerdict(h.ApprovedVerdict, tree); cp != nil {
-			return cp
-		}
-	}
 	if h.TreeHash == tree {
 		if cp := cloneValidPassingVerdict(h.ReviewVerdict, tree); cp != nil {
 			return cp
@@ -161,35 +156,22 @@ func preserveReviewHistory(previous, current *NodeHandoff) {
 			approved[tree] = cp
 		}
 	}
-	var latest string
 	if previous != nil {
 		for tree, v := range previous.ApprovedReviews {
 			recordApproved(tree, v)
 		}
-		recordApproved(previous.ApprovedTreeHash, previous.ApprovedVerdict)
 		recordApproved(previous.TreeHash, previous.ReviewVerdict)
-		latest = previous.ApprovedTreeHash
-		if approved[latest] == nil && approved[previous.TreeHash] != nil {
-			latest = previous.TreeHash
-		}
 	}
 	// Only the current verdict can add an approval. History belongs to the store.
 	current.ApprovedReviews = nil
 	if cp := cloneValidPassingVerdict(current.ReviewVerdict, current.TreeHash); cp != nil {
-		latest = current.TreeHash
-		approved[latest] = cp
-	}
-
-	// Rebuild legacy fields from the same trusted approvals, even on in-place resume.
-	current.ApprovedTreeHash, current.ApprovedVerdict = "", nil
-	if cp := cloneValidPassingVerdict(approved[latest], latest); cp != nil {
-		current.ApprovedTreeHash, current.ApprovedVerdict = latest, cp
+		approved[current.TreeHash] = cp
 	}
 
 	if len(approved) > maxApprovedReviewHistory {
 		keys := make([]string, 0, len(approved))
 		for k := range approved {
-			if k == current.TreeHash || k == current.ApprovedTreeHash {
+			if k == current.TreeHash {
 				continue
 			}
 			keys = append(keys, k)

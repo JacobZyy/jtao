@@ -30,8 +30,6 @@ type SoloRunInput struct {
 	Provider           string // codex | claude
 	IsolationMode      workflow.IsolationMode
 	DeliveryMode       workflow.DeliveryMode
-	UseWorktree        bool // Legacy worktree opt-in when IsolationMode is omitted
-	DisableWorktree    bool // Legacy worktree opt-out when IsolationMode is omitted
 	IgnoreDependencies bool // Bypass upstream WorkItem dependency waiting
 	IgnoreConcurrency  bool // Bypass run and host verification concurrency limits
 	BaseRef            string
@@ -52,8 +50,6 @@ type SoloResumeInput struct {
 	Pacing             PacingConfig
 	IgnoreDependencies bool
 	IgnoreConcurrency  bool
-	UseWorktree        bool
-	DisableWorktree    bool
 	RunnerOverride     runner.AgentRunner
 }
 
@@ -151,7 +147,7 @@ func (s *SoloService) DryRun(ctx context.Context, in SoloRunInput) (SoloReadines
 	if err != nil {
 		return SoloReadinessReport{}, err
 	}
-	if _, err := policy.useSoloWorktree(in.WorkspaceRoot, in.IsolationMode == workflow.IsolationWorktree || in.UseWorktree); err != nil {
+	if _, err := policy.useSoloWorktree(in.WorkspaceRoot, in.IsolationMode == workflow.IsolationWorktree); err != nil {
 		report.Verdict = "blocked"
 		report.Reasons = append(report.Reasons, err.Error())
 		return report, nil
@@ -236,19 +232,9 @@ func (s *SoloService) Run(ctx context.Context, in SoloRunInput) (SoloRunResult, 
 	if err != nil {
 		return SoloRunResult{}, err
 	}
-	prepareWorktree, err := policy.useSoloWorktree(in.WorkspaceRoot, in.IsolationMode == workflow.IsolationWorktree || in.UseWorktree)
+	prepareWorktree, err := policy.useSoloWorktree(in.WorkspaceRoot, in.IsolationMode == workflow.IsolationWorktree)
 	if err != nil {
 		return SoloRunResult{}, err
-	}
-	if prepareWorktree && policy.DeliveryMode == workflow.DeliveryBranchRelease &&
-		detail.DeliveryMode == workflow.DeliveryBranchRelease && detail.Status == workflow.WorkDone && detail.DeliveryRef == "" {
-		prior, err := latestRunForWorkItem(ctx, db, detail.ID)
-		if err != nil {
-			return SoloRunResult{}, err
-		}
-		if prior != nil && prior.Mode == "solo" && prior.Worktree != nil && prior.Worktree.Enabled && prior.Worktree.Path != "" && !prior.Worktree.Integrated {
-			return SoloRunResult{}, fmt.Errorf("resume Solo run %s to finish releasing its existing worktree at %s", prior.ID, prior.Worktree.Path)
-		}
 	}
 
 	maxIter := in.MaxIterations
@@ -332,21 +318,18 @@ func (s *SoloService) ResumeWithOptions(ctx context.Context, in SoloResumeInput)
 	if detail.Status == workflow.WorkCancelled {
 		return SoloRunResult{}, fmt.Errorf("work item %s is cancelled and cannot be resumed", run.WorkItemID)
 	}
-	if detail.Status == workflow.WorkDone && detail.DeliveryState == workflow.DeliveryReleased {
-		return SoloRunResult{Run: *run, WorkItem: detail.WorkItem, FinalNote: run.SummaryText}, nil
-	}
 	if run.Status == "done" && detail.Status == workflow.WorkDone && run.Worktree != nil &&
-		(run.Worktree.Integrated || detail.DeliveryState == workflow.DeliveryReadyForRelease) && run.Worktree.Path == "" && run.Worktree.WorkspacePath == "" {
+		run.Worktree.Integrated && run.Worktree.Path == "" && run.Worktree.WorkspacePath == "" {
 		return SoloRunResult{Run: *run, WorkItem: detail.WorkItem, FinalNote: run.SummaryText}, nil
 	}
-	policy, err := selectSoloPolicy(detail.WorkItem, SoloRunInput{
-		UseWorktree:     in.UseWorktree,
-		DisableWorktree: in.DisableWorktree || (run.Worktree != nil && !run.Worktree.Enabled && !in.UseWorktree),
-	})
+	policy, err := selectSoloPolicy(detail.WorkItem, SoloRunInput{})
 	if err != nil {
 		return SoloRunResult{}, err
 	}
-	useWorktree, err := policy.useSoloWorktree(workspaceRoot, in.UseWorktree)
+	if run.Worktree != nil && !run.Worktree.Enabled && !policy.readOnly() {
+		policy.IsolationMode = workflow.IsolationDirect
+	}
+	useWorktree, err := policy.useSoloWorktree(workspaceRoot, false)
 	if err != nil {
 		return SoloRunResult{}, err
 	}
@@ -366,22 +349,20 @@ func (s *SoloService) ResumeWithOptions(ctx context.Context, in SoloResumeInput)
 		if !useWorktree {
 			return SoloRunResult{}, fmt.Errorf("cannot resume run %s outside its isolated worktree", run.ID)
 		}
-		if run.Worktree.Path == "" && detail.DeliveryState != workflow.DeliveryReadyForRelease {
+		if run.Worktree.Path == "" {
 			return SoloRunResult{}, fmt.Errorf("cannot resume run %s: isolated worktree was already cleaned up", run.ID)
 		}
-		if run.Worktree.Path != "" {
-			if info, statErr := os.Stat(run.Worktree.Path); statErr != nil || !info.IsDir() {
-				return SoloRunResult{}, fmt.Errorf("cannot resume run %s: preserved worktree missing at %s", run.ID, run.Worktree.Path)
+		if info, statErr := os.Stat(run.Worktree.Path); statErr != nil || !info.IsDir() {
+			return SoloRunResult{}, fmt.Errorf("cannot resume run %s: preserved worktree missing at %s", run.ID, run.Worktree.Path)
+		}
+		if slices.ContainsFunc(run.Worktree.StrippedArtifacts, func(path string) bool {
+			return path == "node_modules" || strings.HasSuffix(path, "/node_modules")
+		}) {
+			if _, err := runner.RunWorktreeSetup(ctx, run.Worktree.Path, run.Provider, os.Environ(), 0); err != nil {
+				return SoloRunResult{}, fmt.Errorf("restore stripped dependencies: %w", err)
 			}
-			if slices.ContainsFunc(run.Worktree.StrippedArtifacts, func(path string) bool {
-				return path == "node_modules" || strings.HasSuffix(path, "/node_modules")
-			}) {
-				if _, err := runner.RunWorktreeSetup(ctx, run.Worktree.Path, run.Provider, os.Environ(), 0); err != nil {
-					return SoloRunResult{}, fmt.Errorf("restore stripped dependencies: %w", err)
-				}
-				run.Worktree.StrippedArtifacts = nil
-				run.Worktree.StrippedAt = ""
-			}
+			run.Worktree.StrippedArtifacts = nil
+			run.Worktree.StrippedAt = ""
 		}
 	}
 
@@ -492,14 +473,6 @@ func selectSoloPolicy(item workflow.WorkItem, in SoloRunInput) (WorkspacePolicy,
 	policy := WorkspacePolicy{IsolationMode: in.IsolationMode, DeliveryMode: in.DeliveryMode}
 	if policy.IsolationMode == "" {
 		policy.IsolationMode = item.IsolationMode
-		if policy.IsolationMode != workflow.IsolationReadOnly {
-			switch {
-			case in.DisableWorktree:
-				policy.IsolationMode = workflow.IsolationDirect
-			case in.UseWorktree:
-				policy.IsolationMode = workflow.IsolationWorktree
-			}
-		}
 	}
 	if policy.DeliveryMode == "" {
 		policy.DeliveryMode = item.DeliveryMode
@@ -528,17 +501,13 @@ func (p WorkspacePolicy) integrationUpstream(ctx context.Context, workspaceRoot 
 }
 
 func (p WorkspacePolicy) useSoloWorktree(workspaceRoot string, required bool) (bool, error) {
-	if p.readOnly() || (p.IsolationMode != workflow.IsolationWorktree && p.DeliveryMode != workflow.DeliveryBranchRelease) {
+	if p.readOnly() || p.IsolationMode != workflow.IsolationWorktree {
 		return false, nil
-	}
-	if p.IsolationMode == workflow.IsolationDirect {
-		_, err := runner.CurrentGitBranch(workspaceRoot)
-		return false, err
 	}
 	if runner.IsGitRepo(workspaceRoot) {
 		return true, nil
 	}
-	if required || p.DeliveryMode == workflow.DeliveryBranchRelease {
+	if required {
 		return false, fmt.Errorf("worktree isolation requires a Git repository at %s", workspaceRoot)
 	}
 	return false, nil
@@ -551,10 +520,9 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 		if err != nil {
 			return SoloRunResult{Run: run}, err
 		}
-		policy.publish = IsPRMode(actions)
+		policy.publish = policy.DeliveryMode == workflow.DeliveryMergeAndPush && IsPRMode(actions)
 	}
 	readOnly := policy.readOnly()
-	branchRelease := !readOnly && policy.DeliveryMode == workflow.DeliveryBranchRelease
 	if policy.IsolationMode != item.IsolationMode || policy.DeliveryMode != item.DeliveryMode {
 		if err := s.Workflow.SetWorkItemPolicy(ctx, workspaceRoot, item.ID, policy.IsolationMode, policy.DeliveryMode); err != nil {
 			run.Status = "failed"
@@ -565,12 +533,6 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 		}
 		item.IsolationMode, item.DeliveryMode = policy.IsolationMode, policy.DeliveryMode
 		item.DeliveryState, item.DeliveryRef = "", ""
-	}
-	if branchRelease && item.Status == workflow.WorkDone && item.DeliveryState == workflow.DeliveryReadyForRelease {
-		run.Status = "done"
-		run.SummaryText = "branch ready for release: " + item.DeliveryRef
-		run.UpdatedAt = s.now().UTC().Format(time.RFC3339Nano)
-		return SoloRunResult{Run: run, WorkItem: item, FinalNote: run.SummaryText}, updateRun(ctx, db, run)
 	}
 
 	// Wait for dependencies before preparing a worktree so it branches from the current HEAD.
@@ -723,7 +685,6 @@ func (s *SoloService) executeLoop(ctx context.Context, db *sql.DB, workspaceRoot
 	}
 
 	refresh := approvalRefresh{service: s, scope: &scope}
-executeNodes:
 	for {
 		// 1. Check stop control or context cancellation before starting a new turn.
 		latest, _ := loadRun(ctx, db, run.ID)
@@ -1079,10 +1040,6 @@ executeNodes:
 				executionInstructions = policy.soloIntegrationPrompt(claimed.Node, gitState, integrationFeedback)
 			case integrationNodeID != "":
 				executionInstructions = "Only develop and verify this business node inside the isolated worktree. Leave your changes uncommitted for the integration node. Do not run git commit or integrate into the primary worktree, even if repository instructions normally require automatic integration."
-			case branchRelease && isolated:
-				executionInstructions = "Develop and verify in this isolated worktree. Leave your changes for the host to commit to the release branch after verification. Do not merge or push."
-			case branchRelease:
-				executionInstructions = "Develop and verify in this checkout. If you made changes, commit only your task's files to the current branch with native hooks enabled. Do not merge or push."
 			case isolated:
 				executionInstructions = "Keep your changes in this isolated worktree. Do not merge, integrate, or push."
 			case policy.IsolationMode == workflow.IsolationDirect:
@@ -1527,27 +1484,10 @@ executeNodes:
 			return SoloRunResult{Run: run, Turns: turnsExecuted}, fmt.Errorf("persist merge pending status: %w", err)
 		}
 	}
-	var releaseRef string
-	if run.Status == "done" && branchRelease {
-		branch, err := s.finishSoloBranchRelease(ctx, workspaceRoot, run, item.Title)
-		if err != nil {
-			retry, e := refresh.retry(ctx, workspaceRoot, item.ID, nil, err)
-			if retry {
-				run.Status, finalNote = "running", ""
-				goto executeNodes
-			}
-			err = e
-			run.Status = "blocked"
-			finalNote = fmt.Sprintf("prepare release branch: %v", err)
-		} else {
-			releaseRef = branch
-			finalNote = "branch ready for release: " + branch
-		}
-	}
 	if isolated {
-		finalWT, cleanupErr := s.finalizeSoloWorktree(ctx, db, workspaceRoot, run, activeProcess, releaseRef)
+		finalWT, cleanupErr := s.finalizeSoloWorktree(ctx, db, workspaceRoot, run, activeProcess)
 		run.Worktree = &finalWT
-		if run.Status == "done" && finalWT.Preserved && (finalWT.Integrated || releaseRef != "") {
+		if run.Status == "done" && finalWT.Preserved && finalWT.Integrated {
 			finalNote += fmt.Sprintf(". Worktree preserved at %s (%s)", finalWT.Path, finalWT.CleanupReason)
 		}
 		if cleanupErr != nil {

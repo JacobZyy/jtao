@@ -69,12 +69,9 @@ func readHead(ctx context.Context, dir string) (DeployCommit, error) {
 }
 
 // Always compare against the sampled HEAD, even if the workspace moves during
-// detection. Without an installed SHA the timestamp is only an estimate.
+// detection.
 func (s *DeployTargetStatus) loadPending(ctx context.Context) error {
 	revisions := []string{s.InstalledCommit + ".." + s.HeadCommit}
-	if s.InstalledCommit == "" {
-		revisions = []string{fmt.Sprintf("--since=@%d", s.InstalledAt.Unix()+1), s.HeadCommit}
-	}
 	commits, err := gitLog(ctx, s.WorkspacePath, pendingLimit, revisions...)
 	if err != nil {
 		return err

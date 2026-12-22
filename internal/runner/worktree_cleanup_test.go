@@ -86,87 +86,6 @@ func TestFinalizeIntegratedWorktreeWithIgnoredCaches(t *testing.T) {
 	assertWorktreeRemoved(t, repo, wt)
 }
 
-func TestFinalizeBranchRelease(t *testing.T) {
-	repo := initTestGitRepo(t)
-	commitIntegrationTestFile(t, repo, ".gitignore", "dist/\n")
-	wt, err := (WorktreeManager{}).Prepare(repo, "release", "HEAD")
-	if err != nil {
-		t.Fatal(err)
-	}
-	writeIntegrationTestFile(t, wt.Path, "delivery.txt", "verified")
-	branch, err := CommitWorktreeRelease(wt, "wi-release", "Deliver changes")
-	if err != nil {
-		t.Fatal(err)
-	}
-	head := integrationTestGit(t, wt.Path, "rev-parse", "HEAD")
-	writeIntegrationTestFile(t, wt.Path, "dist/index.js", "build output")
-	opts := WorktreeCleanupOptions{Status: "done", DeliveryState: "ready_for_release", DeliveryRef: branch}
-	assertTerminalWorktreeRemoved(t, repo, wt.preserve("not-integrated"), opts, "branch-released")
-	if tip := integrationTestGit(t, repo, "rev-parse", "--verify", "refs/heads/"+branch); tip != head || tip == wt.InitialHead {
-		t.Fatalf("release branch points at %s, want %s", tip, head)
-	}
-	if primary := integrationTestGit(t, repo, "rev-parse", "HEAD"); primary != wt.InitialHead {
-		t.Fatalf("primary moved to %s", primary)
-	}
-}
-
-func TestFinalizeBranchReleaseRequiresMatchingCleanCheckout(t *testing.T) {
-	repo := initTestGitRepo(t)
-	commitIntegrationTestFile(t, repo, ".gitignore", ".jtao/workflow/*.db*\n")
-	mgr := WorktreeManager{}
-	for _, tc := range []struct{ name, reason string }{
-		{"running", "status-running"},
-		{"not-ready", "not-integrated"},
-		{"missing-ref", "not-integrated"},
-		{"different-branch", "active-worktree"},
-		{"different-tip", "delivery-ref-mismatch"},
-		{"detached", "active-worktree"},
-		{"dirty", "changes-detected"},
-		{"untracked", "changes-detected"},
-		{"hidden", "hidden-index-changes"},
-		{"workflow", "ignored-local-files"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			wt, err := mgr.Prepare(repo, tc.name, "HEAD")
-			if err != nil {
-				t.Fatal(err)
-			}
-			branch := "release/" + tc.name
-			integrationTestGit(t, wt.Path, "switch", "-c", branch)
-			opts := WorktreeCleanupOptions{Status: "done", DeliveryState: "ready_for_release", DeliveryRef: branch}
-			switch tc.name {
-			case "running":
-				opts.Status = "running"
-			case "not-ready":
-				opts.DeliveryState = ""
-			case "missing-ref":
-				opts.DeliveryRef = ""
-			case "different-branch":
-				integrationTestGit(t, wt.Path, "switch", "-c", "another-at-same-tip")
-			case "different-tip":
-				integrationTestGit(t, wt.Path, "switch", "--detach")
-				commitIntegrationTestFile(t, wt.Path, "extra", "not on the release branch")
-			case "detached":
-				integrationTestGit(t, wt.Path, "switch", "--detach")
-			case "dirty":
-				writeIntegrationTestFile(t, wt.Path, "README.md", "local edits")
-			case "untracked":
-				writeIntegrationTestFile(t, wt.Path, "notes", "untracked")
-			case "hidden":
-				integrationTestGit(t, wt.Path, "update-index", "--skip-worktree", "README.md")
-				writeIntegrationTestFile(t, wt.Path, "README.md", "hidden edits")
-			case "workflow":
-				writeIntegrationTestFile(t, wt.Path, ".jtao/workflow/workflow.db-shm", "workflow state")
-			}
-			got, err := mgr.FinalizeWithOptions(repo, wt, opts)
-			if err != nil || !got.Preserved || got.CleanupReason != tc.reason || got.Path != wt.Path || !IsLinkedWorktree(wt.Path) {
-				t.Fatalf("want preserved %s, got %+v, %v", tc.reason, got, err)
-			}
-			assertIntegrationLockReleased(t, repo)
-		})
-	}
-}
-
 func TestFinalizeTerminalDiscard(t *testing.T) {
 	for _, status := range []string{"cancelled", "archived"} {
 		t.Run(status, func(t *testing.T) {
@@ -368,7 +287,7 @@ func TestFinalizePreservesUnsafeWorktree(t *testing.T) {
 					wt.IntegratedCommit = integrationTestGit(t, path, "rev-parse", "HEAD")
 				}
 			}
-			got, err := mgr.Finalize(repo, wt, "done", false, true)
+			got, err := mgr.FinalizeWithOptions(repo, wt, WorktreeCleanupOptions{Status: "done"})
 			if err != nil || !got.Preserved || got.CleanupReason != tc.reason || got.Path != wt.Path || got.WorkspacePath != wt.WorkspacePath {
 				t.Fatalf("want preserved %s, got %+v, %v", tc.reason, got, err)
 			}
@@ -390,7 +309,7 @@ func TestFinalizeRequiresCompletedRun(t *testing.T) {
 	}
 	wt.Integrated = true
 	for _, status := range []string{"running", "waiting", "paused", "failed", "blocked", "backoff", "merge_pending", "human-gate", "stopped", "cancelled", "archived", "unknown"} {
-		got, err := mgr.Finalize(repo, wt, status, false, true)
+		got, err := mgr.FinalizeWithOptions(repo, wt, WorktreeCleanupOptions{Status: status})
 		if err != nil || !got.Preserved || got.CleanupReason != "status-"+status || got.Path != wt.Path || !IsLinkedWorktree(wt.Path) {
 			t.Fatalf("unsafe cleanup for %s: %+v, %v", status, got, err)
 		}
@@ -405,7 +324,7 @@ func TestFinalizeRequiresCompletedRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := mgr.Finalize(repo, wt, "done", true, true)
+	got, err := mgr.FinalizeWithOptions(repo, wt, WorktreeCleanupOptions{Status: "done"})
 	if err != nil || !got.Preserved || got.CleanupReason != "integration-locked" || !IsLinkedWorktree(wt.Path) {
 		t.Fatalf("unsafe cleanup during integration: %+v, %v", got, err)
 	}
@@ -429,7 +348,7 @@ func TestFinalizePreservesCheckoutWhenGitRefusesRemoval(t *testing.T) {
 	// Git refuses unforced removal of a checkout with a populated submodule.
 	integrationTestGit(t, wt.Path, "-c", "protocol.file.allow=always", "submodule", "update", "--init")
 	wt.Integrated = true
-	got, err := mgr.Finalize(repo, wt, "done", true, true)
+	got, err := mgr.FinalizeWithOptions(repo, wt, WorktreeCleanupOptions{Status: "done"})
 	if err == nil || !got.Preserved || got.CleanupReason != "remove-failed" || got.Path != wt.Path || got.WorkspacePath != wt.WorkspacePath {
 		t.Fatalf("lost metadata after Git refused removal: %+v, %v", got, err)
 	}

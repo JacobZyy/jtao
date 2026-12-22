@@ -289,11 +289,11 @@ func (s *SoloService) finishHostIntegration(
 
 // Both host-only and agent-assisted integration finish here, while this run
 // still holds the work-item lease and after the last verification has exited.
-func (s *SoloService) finalizeSoloWorktree(ctx context.Context, db *sql.DB, workspaceRoot string, run RunRecord, activeProcess bool, releaseRef string) (runner.WorktreeHandle, error) {
+func (s *SoloService) finalizeSoloWorktree(ctx context.Context, db *sql.DB, workspaceRoot string, run RunRecord, activeProcess bool) (runner.WorktreeHandle, error) {
 	wt := *run.Worktree
-	if run.Status == "done" && (wt.Integrated || releaseRef != "") {
+	if run.Status == "done" && wt.Integrated {
 		wt.Preserved = true
-		if run.Mode != "solo" || wt.OwnerRunID != run.ID || (wt.IntegrationNodeID == "" && releaseRef == "") {
+		if run.Mode != "solo" || wt.OwnerRunID != run.ID || wt.IntegrationNodeID == "" {
 			wt.CleanupReason = "unowned-worktree"
 			return wt, nil
 		}
@@ -322,31 +322,7 @@ func (s *SoloService) finalizeSoloWorktree(ctx context.Context, db *sql.DB, work
 			return wt, err
 		}
 	}
-	if releaseRef != "" {
-		return s.Worktree.FinalizeWithOptions(workspaceRoot, wt, runner.WorktreeCleanupOptions{Status: run.Status, DeliveryState: string(workflow.DeliveryReadyForRelease), DeliveryRef: releaseRef})
-	}
-	return s.Worktree.Finalize(workspaceRoot, wt, run.Status, true, true)
-}
-
-func (s *SoloService) finishSoloBranchRelease(ctx context.Context, workspaceRoot string, run RunRecord, title string) (string, error) {
-	cwd := runner.ResolveExecutionCwd(workspaceRoot, run.Worktree)
-	if err := s.checkSoloApprovals(ctx, workspaceRoot, run.WorkItemID, cwd, ""); err != nil {
-		return "", err
-	}
-	var branch string
-	var err error
-	if run.Worktree != nil && run.Worktree.Enabled {
-		branch, err = runner.CommitWorktreeRelease(*run.Worktree, run.WorkItemID, title)
-	} else {
-		branch, err = runner.CurrentGitBranch(workspaceRoot)
-	}
-	if err != nil {
-		return "", err
-	}
-	if err := s.checkSoloApprovals(ctx, workspaceRoot, run.WorkItemID, cwd, "HEAD"); err != nil {
-		return "", err
-	}
-	return branch, s.Workflow.MarkWorkItemReadyForRelease(ctx, workspaceRoot, run.WorkItemID, branch)
+	return s.Worktree.FinalizeWithOptions(workspaceRoot, wt, runner.WorktreeCleanupOptions{Status: run.Status})
 }
 
 func (p WorkspacePolicy) soloIntegrationPrompt(node workflow.TaskNode, state runner.WorktreeCommitState, feedback string) string {

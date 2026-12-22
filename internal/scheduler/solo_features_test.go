@@ -208,11 +208,11 @@ func TestSoloPermissionBlockerStopsWithoutBlindRetryAndPersistsBlocker(t *testin
 
 	svc := &SoloService{Workflow: wf}
 	res, err := svc.Run(ctx, SoloRunInput{
-		WorkspaceRoot:   ws,
-		WorkItemID:      "wi-perm-block",
-		Provider:        "codex",
-		DisableWorktree: true,
-		RunnerOverride:  mockRunner,
+		WorkspaceRoot:  ws,
+		WorkItemID:     "wi-perm-block",
+		Provider:       "codex",
+		IsolationMode:  workflow.IsolationDirect,
+		RunnerOverride: mockRunner,
 	})
 	if err != nil {
 		t.Fatalf("Solo Run returned unexpected error: %v", err)
@@ -323,11 +323,11 @@ func TestSoloWaitsForUpstreamWorkItemDependencyBeforeRunning(t *testing.T) {
 	}
 
 	res, err := svc.Run(ctx, SoloRunInput{
-		WorkspaceRoot:   wsDown,
-		WorkItemID:      "wi-frontend",
-		Provider:        "codex",
-		DisableWorktree: true,
-		RunnerOverride:  mockRunner,
+		WorkspaceRoot:  wsDown,
+		WorkItemID:     "wi-frontend",
+		Provider:       "codex",
+		IsolationMode:  workflow.IsolationDirect,
+		RunnerOverride: mockRunner,
 	})
 	if err != nil {
 		t.Fatalf("downstream Solo Run error: %v", err)
@@ -421,7 +421,7 @@ func TestSoloIntegrationRetriesConcurrentStaleBaseAndVerifiesRebasedCommit(t *te
 	res, err := svc.Run(ctx, SoloRunInput{
 		WorkspaceRoot:  repo,
 		WorkItemID:     "wi-conflict-auto",
-		UseWorktree:    true,
+		IsolationMode:  workflow.IsolationWorktree,
 		MaxIterations:  2,
 		RunnerOverride: mockRunner,
 	})
@@ -490,11 +490,11 @@ func TestSoloVerifyNodeHostPrecheckPassesZeroToken(t *testing.T) {
 
 	svc := &SoloService{Workflow: wf}
 	res, err := svc.Run(ctx, SoloRunInput{
-		WorkspaceRoot:   ws,
-		WorkItemID:      "wi-verify-zero-token",
-		DisableWorktree: true,
-		MaxIterations:   2,
-		RunnerOverride:  mockRunner,
+		WorkspaceRoot:  ws,
+		WorkItemID:     "wi-verify-zero-token",
+		IsolationMode:  workflow.IsolationDirect,
+		MaxIterations:  2,
+		RunnerOverride: mockRunner,
 	})
 	if err != nil {
 		t.Fatalf("Solo Run: %v", err)
@@ -551,11 +551,11 @@ func TestSoloVerifyNodeHostPrecheckFailureFeedsRealOutputToAgent(t *testing.T) {
 
 	svc := &SoloService{Workflow: wf}
 	res, err := svc.Run(ctx, SoloRunInput{
-		WorkspaceRoot:   ws,
-		WorkItemID:      "wi-verify-fix-after-precheck",
-		DisableWorktree: true,
-		MaxIterations:   3,
-		RunnerOverride:  mockRunner,
+		WorkspaceRoot:  ws,
+		WorkItemID:     "wi-verify-fix-after-precheck",
+		IsolationMode:  workflow.IsolationDirect,
+		MaxIterations:  3,
+		RunnerOverride: mockRunner,
 	})
 	if err != nil {
 		t.Fatalf("Solo Run: %v", err)
@@ -592,11 +592,11 @@ func TestSoloResumeAllowsProviderOverride(t *testing.T) {
 
 	svc := &SoloService{Workflow: wf}
 	first, err := svc.Run(ctx, SoloRunInput{
-		WorkspaceRoot:   ws,
-		WorkItemID:      "wi-resume-provider",
-		Provider:        "codex",
-		DisableWorktree: true,
-		MaxIterations:   1,
+		WorkspaceRoot: ws,
+		WorkItemID:    "wi-resume-provider",
+		Provider:      "codex",
+		IsolationMode: workflow.IsolationDirect,
+		MaxIterations: 1,
 		RunnerOverride: stubAgentRunner{fn: func(_ context.Context, _ runner.RunTurnInput) (runner.RunTurnResult, error) {
 			return runner.RunTurnResult{
 				ParsedJSON: map[string]any{
@@ -612,11 +612,10 @@ func TestSoloResumeAllowsProviderOverride(t *testing.T) {
 	}
 
 	resumed, err := svc.ResumeWithOptions(ctx, SoloResumeInput{
-		WorkspaceRoot:   ws,
-		RunID:           first.Run.ID,
-		Provider:        "claude",
-		DisableWorktree: true,
-		MaxIterations:   2,
+		WorkspaceRoot: ws,
+		RunID:         first.Run.ID,
+		Provider:      "claude",
+		MaxIterations: 2,
 		RunnerOverride: stubAgentRunner{fn: func(_ context.Context, _ runner.RunTurnInput) (runner.RunTurnResult, error) {
 			return soloSuccess("completed after resume")
 		}},
@@ -687,11 +686,11 @@ func TestSoloTransientNetworkDisconnectBacksOffWithoutConsumingNodeRetries(t *te
 	}
 
 	res, err := svc.Run(ctx, SoloRunInput{
-		WorkspaceRoot:   ws,
-		WorkItemID:      "wi-infra-backoff-recover",
-		DisableWorktree: true,
-		MaxIterations:   10,
-		RunnerOverride:  mockRunner,
+		WorkspaceRoot:  ws,
+		WorkItemID:     "wi-infra-backoff-recover",
+		IsolationMode:  workflow.IsolationDirect,
+		MaxIterations:  10,
+		RunnerOverride: mockRunner,
 	})
 	if err != nil {
 		t.Fatalf("Solo Run: %v", err)
@@ -779,11 +778,11 @@ func TestSoloConsecutiveInfraFailuresAbortCleanlyAndPreserveExactError(t *testin
 	}
 
 	res, err := svc.Run(ctx, SoloRunInput{
-		WorkspaceRoot:   ws,
-		WorkItemID:      "wi-infra-abort",
-		DisableWorktree: true,
-		MaxIterations:   10,
-		RunnerOverride:  mockRunner,
+		WorkspaceRoot:  ws,
+		WorkItemID:     "wi-infra-abort",
+		IsolationMode:  workflow.IsolationDirect,
+		MaxIterations:  10,
+		RunnerOverride: mockRunner,
 	})
 	if err != nil {
 		t.Fatalf("Solo Run: %v", err)

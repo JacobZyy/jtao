@@ -117,26 +117,6 @@ func TestPublishIntegrationStacksAndRotates(t *testing.T) {
 	}
 }
 
-func TestExplicitPublishNameAndRetry(t *testing.T) {
-	dir, git := publishRepo(t)
-	git("branch", "jtao/legacy/old")
-	for _, id := range []string{"short", "legacy"} {
-		wt := WorktreeHandle{Path: addIntegrationTestWorktree(t, dir), Enabled: true}
-		writeIntegrationTestFile(t, wt.Path, id, id)
-		name, err := CommitWorktreeRelease(wt, id, id)
-		want := "jtao/" + id
-		if id == "legacy" {
-			want += "-" + hashText(wt.Path)[:6]
-		}
-		if err != nil || name != want {
-			t.Fatalf("%s %v", name, err)
-		}
-		if retry, err := CommitWorktreeRelease(wt, id, id); err != nil || retry != name {
-			t.Fatalf("retry: %s %v", retry, err)
-		}
-	}
-}
-
 func TestPartiallyLandedPublishTrailers(t *testing.T) {
 	dir, git := publishRepo(t)
 	git("switch", "-c", "dev")

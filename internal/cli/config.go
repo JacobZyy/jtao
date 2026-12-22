@@ -110,7 +110,7 @@ func newConfigCmd(app *App) *cobra.Command {
 		},
 	}
 	setCmd.Flags().StringVar(&isolationMode, "isolation-mode", "", "worktree, direct, or readonly")
-	setCmd.Flags().StringVar(&deliveryMode, "delivery-mode", "", "merge_and_push, branch_release, local_only, or report_only")
+	setCmd.Flags().StringVar(&deliveryMode, "delivery-mode", "", "merge_and_push, local_only, or report_only")
 
 	cfgCmd.AddCommand(concCmd, newExecutionConfigCmd(app), getCmd, setCmd)
 	return cfgCmd

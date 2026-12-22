@@ -20,7 +20,6 @@ const (
 	targetsKey = "deployTargets"
 
 	StrategySymlink = "symlink_commit_dir"
-	StrategyBinary  = "binary_mtime"
 	StrategyCommand = "command"
 
 	RestartNone      = "none"
@@ -84,7 +83,7 @@ func (t DeployTargetConfig) validate() error {
 		return fmt.Errorf("invalid timeoutSec %d", t.Actions.TimeoutSec)
 	}
 	switch t.Detect.Strategy {
-	case StrategySymlink, StrategyBinary:
+	case StrategySymlink:
 		if t.Detect.Path == "" {
 			return fmt.Errorf("detect.path is required for %s", t.Detect.Strategy)
 		}

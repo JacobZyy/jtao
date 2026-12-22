@@ -97,7 +97,6 @@ func TestMCPServerToolDiscoveryAndRoundTrip(t *testing.T) {
 			"merge_and_push integrates into the primary worktree's currently checked-out branch",
 			"tracks remote status", "manual UI Push button", "NEVER automatically runs git push",
 			"local_only integrates into the primary checkout", "no remote fetch or push",
-			"branch_release commits to a dedicated release branch", "without modifying the primary checkout",
 			"report_only is read-only")
 	}
 	for _, tool := range []string{"scheduler_solo_start", "scheduler_team_start"} {

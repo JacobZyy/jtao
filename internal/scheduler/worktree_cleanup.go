@@ -89,7 +89,7 @@ func cleanupItem(ctx context.Context, db *sql.DB, root, id, reason string, resul
 		}
 		defer lease.Release()
 	}
-	rows, err := db.QueryContext(ctx, `SELECT r.id,r.mode,r.worktree_json,w.status,r.status,w.archived_at,w.delivery_state,w.delivery_ref
+	rows, err := db.QueryContext(ctx, `SELECT r.id,r.mode,r.worktree_json,w.status,r.status,w.archived_at
 		FROM runs r JOIN work_items w ON w.id=r.work_item_id
 		WHERE w.id=? AND r.worktree_json NOT IN ('','null') AND ((w.status IN ('done','cancelled')
 		AND (w.status='cancelled' OR w.archived_at!='' OR r.status NOT IN ('blocked','failed','merge_pending','stopped'))) OR (? AND `+staleRunSQL+`))`, id, result.stripStale)
@@ -97,11 +97,11 @@ func cleanupItem(ctx context.Context, db *sql.DB, root, id, reason string, resul
 		return err
 	}
 	defer rows.Close()
-	type record struct{ run, mode, raw, workStatus, runStatus, archived, state, ref string }
+	type record struct{ run, mode, raw, workStatus, runStatus, archived string }
 	var records []record
 	for rows.Next() {
 		var r record
-		if err := rows.Scan(&r.run, &r.mode, &r.raw, &r.workStatus, &r.runStatus, &r.archived, &r.state, &r.ref); err != nil {
+		if err := rows.Scan(&r.run, &r.mode, &r.raw, &r.workStatus, &r.runStatus, &r.archived); err != nil {
 			return err
 		}
 		records = append(records, r)
@@ -115,9 +115,6 @@ func cleanupItem(ctx context.Context, db *sql.DB, root, id, reason string, resul
 		if r.archived != "" {
 			opts.Status = "archived"
 			opts.Discard = true
-		} else if r.state == string(workflow.DeliveryReadyForRelease) {
-			opts.DeliveryState = r.state
-			opts.DeliveryRef = r.ref
 		}
 		handles := map[string]*runner.WorktreeHandle{}
 		var payload any
@@ -162,7 +159,7 @@ func cleanupItem(ctx context.Context, db *sql.DB, root, id, reason string, resul
 				continue
 			}
 			strip := result.stripStale && !opts.Discard && (r.runStatus == "blocked" || r.runStatus == "failed" || r.runStatus == "stopped" || r.runStatus == "merge_pending")
-			if !strip && !opts.Discard && !h.Integrated && opts.DeliveryRef == "" {
+			if !strip && !opts.Discard && !h.Integrated {
 				result.Skipped = append(result.Skipped, h.Path+": undelivered")
 				continue
 			}

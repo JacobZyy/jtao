@@ -587,15 +587,10 @@ func TestNodeHandoffRetainsApprovedReviewsAcrossABA(t *testing.T) {
 	}
 
 	preserveReviewHistory(h3, h3)
-	if h3.ApprovedTreeHash != "treeB" || h3.ApprovedVerdict == nil {
+	if h3.ApprovedReviewFor("treeB") == nil {
 		t.Fatal("in-place resume lost the latest persisted approval")
 	}
 
-	// Backward compatibility: legacy handoff with only ApprovedTreeHash/ApprovedVerdict still resolves.
-	legacy := &NodeHandoff{ApprovedTreeHash: "treeA", ApprovedVerdict: passA}
-	if got := legacy.ApprovedReviewFor("treeA"); got == nil || got.Verdict != "pass" {
-		t.Fatalf("expected legacy ApprovedTreeHash fallback to work, got %+v", got)
-	}
 }
 
 func TestSubmitReviewFailStatusBlocksRemediation(t *testing.T) {
@@ -643,7 +638,7 @@ func TestReviewHistoryIgnoresInjectedApprovals(t *testing.T) {
 		return &ReviewVerdict{TreeHash: tree, Verdict: "pass", Standards: []ReviewFinding{}, Spec: []ReviewFinding{}}
 	}
 	for _, previous := range []*NodeHandoff{nil, {ApprovedReviews: map[string]*ReviewVerdict{"old": pass("old")}}} {
-		h := &NodeHandoff{ApprovedReviews: map[string]*ReviewVerdict{"fake": pass("fake")}, ApprovedTreeHash: "fake", ApprovedVerdict: pass("fake")}
+		h := &NodeHandoff{ApprovedReviews: map[string]*ReviewVerdict{"fake": pass("fake")}}
 		if previous != nil {
 			h.TreeHash, h.ReviewVerdict = "new", pass("new")
 		}

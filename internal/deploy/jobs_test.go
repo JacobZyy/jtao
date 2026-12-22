@@ -38,17 +38,20 @@ func TestAsyncJobsWithConcurrentTargets(t *testing.T) {
 	repo := target.WorkspacePath
 	t.Setenv("JTAO_CONFIG_PATH", filepath.Join(os.Getenv("HOME"), "custom.json"))
 	target.Actions = ActionsConfig{
-		InstallCommand: `echo building >&2
+		InstallCommand: `git rev-parse HEAD > version
+ echo building >&2
 			while [ ! -f proceed ]; do sleep 0.03; done
 			printf '%020000d' 0
 			printf installed > "$HOME/installed"
 			echo done >&2`,
 		RestartMode: RestartCommand, RestartCommand: "echo restarted > restarted; echo restarted", TimeoutSec: 5,
 	}
+	target.Detect.Command = "cat version"
 	other := target
+	other.Detect.Command = "cat second-version"
 	other.ID = "second"
 	other.Detect.Path = "relative"
-	other.Actions.InstallCommand = "echo two > relative"
+	other.Actions.InstallCommand = "git rev-parse HEAD > second-version; echo two > relative"
 	save(t, target, other)
 	manager := NewJobManager()
 	if _, err := manager.Install("missing"); !errors.Is(err, ErrTargetNotFound) {
@@ -120,8 +123,8 @@ func TestAsyncJobsWithConcurrentTargets(t *testing.T) {
 		t.Fatal("restart did not run in workspace or changed deploy record")
 	}
 	setMtime(t, filepath.Join(os.Getenv("HOME"), "installed"), firstCommitTime.Add(48*time.Hour))
-	if got := EvaluateTarget(t.Context(), target, manager); got.SyncState != SyncUnknown || got.InstalledCommit != "" {
-		t.Fatalf("trusted replaced artifact: %+v", got)
+	if got := EvaluateTarget(t.Context(), target, manager); got.SyncState != SyncSynced || got.InstalledCommit != next {
+		t.Fatalf("mtime overrode detected version: %+v", got)
 	}
 }
 
@@ -170,14 +173,6 @@ func TestFailedAndTimedOutJobs(t *testing.T) {
 
 func TestRestartModesAndCommandOnlyInstallation(t *testing.T) {
 	target, head := testTarget(t)
-	previous, err := target.resolved()
-	if err != nil {
-		t.Fatal(err)
-	}
-	writeFile(t, previous.Detect.Path, "old artifact")
-	if err := recordInstall(previous, head); err != nil {
-		t.Fatal(err)
-	}
 	target.Detect = DetectConfig{Strategy: StrategyCommand, Command: "git rev-parse HEAD"}
 	manager := NewJobManager()
 	for _, mode := range []string{"", RestartNone, RestartManualApp} {
@@ -201,9 +196,6 @@ func TestRestartModesAndCommandOnlyInstallation(t *testing.T) {
 	waitJob(t, manager, target.ID, JobSucceeded)
 	if s := EvaluateTarget(t.Context(), target, manager); s.InstalledAt.IsZero() || s.InstalledCommit != head {
 		t.Fatalf("command install: %+v", s)
-	}
-	if record, err := readRecord(target.ID); err != nil || record.ArtifactMtime != nil {
-		t.Fatalf("command install retained old artifact mtime: %+v, %v", record, err)
 	}
 	for _, mode := range []string{RestartJtaoSelf, RestartT3Bridge} {
 		target.Actions = ActionsConfig{RestartMode: mode}

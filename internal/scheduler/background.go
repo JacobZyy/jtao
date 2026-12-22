@@ -27,8 +27,6 @@ type BackgroundSoloInput struct {
 	Provider           string
 	IsolationMode      workflow.IsolationMode
 	DeliveryMode       workflow.DeliveryMode
-	UseWorktree        bool
-	DisableWorktree    bool
 	IgnoreDependencies bool
 	IgnoreConcurrency  bool
 	BaseRef            string
@@ -46,16 +44,16 @@ type BackgroundSoloInput struct {
 
 // BackgroundTeamInput configures an asynchronous detached Team DAG launch.
 type BackgroundTeamInput struct {
-	WorkspaceRoot string
-	WorkItemID    string
-	Provider      string
+	WorkspaceRoot     string
+	WorkItemID        string
+	Provider          string
 	Concurrency       int
 	IgnoreConcurrency bool
 	UseWorktree       bool
-	BaseRef       string
-	Snapshot      bool
-	TimeoutSec    int
-	BinaryPath    string
+	BaseRef           string
+	Snapshot          bool
+	TimeoutSec        int
+	BinaryPath        string
 }
 
 // BackgroundResumeInput configures an asynchronous resume of a Solo or Team run.
@@ -97,13 +95,11 @@ func StartBackgroundSolo(ctx context.Context, wf *workflow.SQLiteService, in Bac
 	// Fast synchronous preflight (zero model calls).
 	soloSvc := &SoloService{Workflow: wf}
 	rep, err := soloSvc.DryRun(ctx, SoloRunInput{
-		WorkspaceRoot:   ws,
-		WorkItemID:      wi.ID,
-		Provider:        provider,
-		IsolationMode:   in.IsolationMode,
-		DeliveryMode:    in.DeliveryMode,
-		UseWorktree:     in.UseWorktree,
-		DisableWorktree: in.DisableWorktree,
+		WorkspaceRoot: ws,
+		WorkItemID:    wi.ID,
+		Provider:      provider,
+		IsolationMode: in.IsolationMode,
+		DeliveryMode:  in.DeliveryMode,
 	})
 	if err != nil {
 		return BackgroundStartResult{}, err
@@ -129,12 +125,6 @@ func StartBackgroundSolo(ctx context.Context, wf *workflow.SQLiteService, in Bac
 	}
 	if in.DeliveryMode != "" {
 		args = append(args, "--delivery-mode", string(in.DeliveryMode))
-	}
-	if in.UseWorktree {
-		args = append(args, "--worktree")
-	}
-	if in.DisableWorktree {
-		args = append(args, "--no-worktree")
 	}
 	if in.IgnoreDependencies {
 		args = append(args, "--ignore-dependencies")

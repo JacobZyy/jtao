@@ -356,7 +356,7 @@ type workCreateArgs struct {
 	Objective       string                 `json:"objective,omitempty" jsonschema:"WorkItem objective"`
 	Blueprint       string                 `json:"blueprint,omitempty" jsonschema:"single | feature | bugfix | refactor | security"`
 	IsolationMode   workflow.IsolationMode `json:"isolation_mode,omitempty" jsonschema:"worktree | direct | readonly (defaults to workspace policy)"`
-	DeliveryMode    workflow.DeliveryMode  `json:"delivery_mode,omitempty" jsonschema:"Delivery defaults to workspace policy. With worktree isolation, merge_and_push integrates into the primary worktree's currently checked-out branch, tracks remote status, and enables the manual UI Push button. It NEVER automatically runs git push. local_only integrates into the primary checkout with no remote fetch or push. branch_release commits to a dedicated release branch without modifying the primary checkout. report_only is read-only."`
+	DeliveryMode    workflow.DeliveryMode  `json:"delivery_mode,omitempty" jsonschema:"Delivery defaults to workspace policy. With worktree isolation, merge_and_push integrates into the primary worktree's currently checked-out branch, tracks remote status, and enables the manual UI Push button. It NEVER automatically runs git push. local_only integrates into the primary checkout with no remote fetch or push. With primary open_pr, merge_and_push uses a shared publish branch. report_only is read-only."`
 	OriginClient    string                 `json:"origin_client,omitempty" jsonschema:"Fallback origin client when T3CODE_THREAD_ID is unset"`
 	OriginSessionID string                 `json:"origin_session_id,omitempty" jsonschema:"Fallback origin session ID when T3CODE_THREAD_ID is unset"`
 	DependsOn       []workDependencyArg    `json:"depends_on,omitempty" jsonschema:"Optional upstream WorkItem dependencies. Only set for genuine code/contract prerequisites (cross-repo contract, shared abstraction/removal prerequisite, or heavy refactor of the same source file). Do NOT chain unrelated same-repo WorkItems just because another run is active or touches a shared test file — Solo/Team runs use isolated git worktrees and AI merge integration by default. When serializing on a specific source file, depend on the exact WorkItem modifying that file rather than tail-chaining onto the latest active WorkItem."`
@@ -692,8 +692,7 @@ type soloStartArgs struct {
 	WorkItemID         string                 `json:"work_item_id,omitempty" jsonschema:"WorkItem ID (defaults to active WorkItem)"`
 	Provider           string                 `json:"provider,omitempty" jsonschema:"Agent CLI provider: codex (default) | claude"`
 	IsolationMode      workflow.IsolationMode `json:"isolation_mode,omitempty" jsonschema:"worktree | direct | readonly (defaults to WorkItem policy)"`
-	DeliveryMode       workflow.DeliveryMode  `json:"delivery_mode,omitempty" jsonschema:"Delivery defaults to WorkItem policy. With worktree isolation, merge_and_push integrates into the primary worktree's currently checked-out branch, tracks remote status, and enables the manual UI Push button. It NEVER automatically runs git push. local_only integrates into the primary checkout with no remote fetch or push. branch_release commits to a dedicated release branch without modifying the primary checkout. report_only is read-only."`
-	UseWorktree        *bool                  `json:"use_worktree,omitempty" jsonschema:"Legacy isolation option: true selects worktree, false selects direct"`
+	DeliveryMode       workflow.DeliveryMode  `json:"delivery_mode,omitempty" jsonschema:"Delivery defaults to WorkItem policy. With worktree isolation, merge_and_push integrates into the primary worktree's currently checked-out branch, tracks remote status, and enables the manual UI Push button. It NEVER automatically runs git push. local_only integrates into the primary checkout with no remote fetch or push. With primary open_pr, merge_and_push uses a shared publish branch. report_only is read-only."`
 	IgnoreDependencies bool                   `json:"ignore_dependencies,omitempty" jsonschema:"Bypass upstream WorkItem dependency waiting and start immediately"`
 	IgnoreConcurrency  bool                   `json:"ignore_concurrency,omitempty" jsonschema:"Bypass global/per-workspace execution concurrency limits"`
 	BaseRef            string                 `json:"base_ref,omitempty" jsonschema:"This Git ref sets only the starting commit of the isolated worktree (default: HEAD). merge_and_push and local_only still integrate into primary HEAD on the currently checked-out branch."`
@@ -763,23 +762,12 @@ func registerSchedulerTools(srv *mcp.Server, cfg Config) {
 		if err != nil {
 			return nil, scheduler.BackgroundStartResult{}, err
 		}
-		useWT := false
-		disableWT := false
-		if in.UseWorktree != nil {
-			if *in.UseWorktree {
-				useWT = true
-			} else {
-				disableWT = true
-			}
-		}
 		res, err := scheduler.StartBackgroundSolo(ctx, cfg.Workflow, scheduler.BackgroundSoloInput{
 			WorkspaceRoot:      ws,
 			WorkItemID:         in.WorkItemID,
 			Provider:           in.Provider,
 			IsolationMode:      in.IsolationMode,
 			DeliveryMode:       in.DeliveryMode,
-			UseWorktree:        useWT,
-			DisableWorktree:    disableWT,
 			IgnoreDependencies: in.IgnoreDependencies,
 			IgnoreConcurrency:  in.IgnoreConcurrency,
 			BaseRef:            in.BaseRef,

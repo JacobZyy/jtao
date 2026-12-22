@@ -11,12 +11,10 @@ import (
 )
 
 // Records are keyed by target ID in deploy-state.json, separate from the
-// user-editable commands. The mtime retains the filesystem's full precision.
+// user-editable commands.
 type installRecord struct {
 	InstalledCommit string    `json:"installedCommit"`
 	InstalledAt     time.Time `json:"installedAt"`
-	// Write null for pathless installs to clear a previous artifact timestamp.
-	ArtifactMtime *time.Time `json:"artifactMtime"`
 }
 
 func statePath() (string, error) {
@@ -51,11 +49,9 @@ func readRecord(id string) (installRecord, error) {
 func recordInstall(target DeployTargetConfig, commit string) error {
 	record := installRecord{InstalledCommit: commit, InstalledAt: time.Now().UTC()}
 	if target.Detect.Path != "" {
-		info, err := os.Stat(target.Detect.Path)
-		if err != nil {
+		if _, err := os.Stat(target.Detect.Path); err != nil {
 			return fmt.Errorf("stat installed artifact: %w", err)
 		}
-		record.ArtifactMtime = new(info.ModTime().UTC())
 	}
 
 	path, err := statePath()

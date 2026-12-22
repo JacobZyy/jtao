@@ -148,7 +148,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/workitems/start", s.handleStart)
 	mux.HandleFunc("/api/workitems/cancel", s.handleCancel)
 	mux.HandleFunc("/api/workspaces/push", localDeploy(s.handleWorkspacePush))
-	mux.HandleFunc("/api/workitems/mark-released", localDeploy(s.handleMarkReleased))
 	mux.HandleFunc("/api/workitems/push", s.handlePush)
 	mux.HandleFunc("/api/workitems/archive", s.handleArchive)
 	mux.HandleFunc("/api/workitems/log", s.handleWorkItemLog)
@@ -425,35 +424,6 @@ func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
-}
-
-func (s *Server) handleMarkReleased(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSONError(w, 405, "POST required")
-		return
-	}
-	var req struct {
-		WorkspacePath string `json:"workspacePath"`
-		WorkItemID    string `json:"workItemId"`
-		PRURL         string `json:"prUrl,omitempty"`
-	}
-	if err := decodeStrictJSONBody(r, &req); err != nil {
-		writeJSONError(w, 400, err.Error())
-		return
-	}
-	if strings.TrimSpace(req.WorkspacePath) == "" || strings.TrimSpace(req.WorkItemID) == "" {
-		writeJSONError(w, 400, "workspacePath and workItemId are required")
-		return
-	}
-	if s.Workflow == nil {
-		writeJSONError(w, 503, "workflow unavailable")
-		return
-	}
-	if err := s.Workflow.MarkWorkItemReleased(r.Context(), req.WorkspacePath, req.WorkItemID, req.PRURL); err != nil {
-		writeJSONError(w, 409, err.Error())
-		return
-	}
-	writeJSON(w, 200, map[string]string{"workItemId": req.WorkItemID, "deliveryState": string(workflow.DeliveryReleased)})
 }
 
 func (s *Server) handleWorkspacePush(w http.ResponseWriter, r *http.Request) {

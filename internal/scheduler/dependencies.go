@@ -133,13 +133,6 @@ func EvaluateWorkItemDependenciesWithOptions(
 			itemStatus.Status = "done"
 			isSolo := upSnap != nil && upSnap.Run.Mode == "solo"
 			policy := WorkspacePolicy{IsolationMode: upDetail.IsolationMode, DeliveryMode: upDetail.DeliveryMode}
-			if isSolo && !policy.readOnly() && policy.DeliveryMode == workflow.DeliveryBranchRelease && upDetail.DeliveryRef == "" {
-				res.AllSatisfied = false
-				itemStatus.Reason = "等待上游工单完成发布分支"
-				waitingParts = append(waitingParts, fmt.Sprintf("%s/%s（待交付分支）", filepath.Base(depWS), dep.WorkItemID))
-				res.Items = append(res.Items, itemStatus)
-				continue
-			}
 
 			hasWorktree := upSnap != nil && upSnap.Run.Worktree != nil && upSnap.Run.Worktree.Enabled
 			// Older local_only runs completed in the isolated worktree without an integration gate.

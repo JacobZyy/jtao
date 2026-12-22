@@ -647,7 +647,7 @@ func (s *TeamService) runWithSeeds(ctx context.Context, in TeamRunInput, seeds m
 		}
 		wt := *node.Worktree
 		if wt.CleanupReason != "setup-failed" && wt.CleanupReason != "prepare-failed" {
-			wt, _ = s.Worktree.Finalize(in.WorkspaceRoot, wt, run.Status, true, false)
+			wt, _ = s.Worktree.FinalizeWithOptions(in.WorkspaceRoot, wt, runner.WorktreeCleanupOptions{Status: run.Status, AllowNoOutput: true})
 		}
 		node.Worktree = &wt
 		if run.TeamWorktrees == nil {

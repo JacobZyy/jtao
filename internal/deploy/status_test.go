@@ -51,7 +51,7 @@ func testTarget(t *testing.T) (DeployTargetConfig, string) {
 	testGit(t, home, firstCommitTime, "init", "-q", repo)
 	return DeployTargetConfig{
 		ID: "sample", Label: "Sample", WorkspacePath: repo, Kind: "binary",
-		Detect: DetectConfig{Strategy: StrategyBinary, Path: "~/installed"},
+		Detect: DetectConfig{Strategy: StrategyCommand, Command: "git rev-parse HEAD", Path: "~/installed"},
 	}, addRevision(t, repo, "", 0)
 }
 
@@ -120,31 +120,6 @@ func TestSymlinkVersionAndPendingCommits(t *testing.T) {
 	target.Detect.Path = "~/invalid"
 	if got := EvaluateTarget(t.Context(), target, nil); got.SyncState != SyncUnknown || got.InstalledCommit != "" {
 		t.Fatalf("partial SHA segment accepted: %+v", got)
-	}
-}
-
-func TestPreexistingBinaryWithoutState(t *testing.T) {
-	target, head := testTarget(t)
-	latest := addRevision(t, target.WorkspacePath, head, 1)
-	path := filepath.Join(os.Getenv("HOME"), "installed")
-	s := EvaluateTarget(t.Context(), target, nil)
-	if s.SyncState != SyncUnknown || s.Error == "" || s.HeadCommit != latest {
-		t.Fatalf("missing artifact: %+v", s)
-	}
-	writeFile(t, path, "binary")
-	stale := firstCommitTime.Add(10 * time.Minute)
-	setMtime(t, path, stale)
-	s = EvaluateTarget(t.Context(), target, nil)
-	if s.SyncState != SyncOutdated || s.InstalledCommit != "" || !s.InstalledAt.Equal(stale) ||
-		s.PendingCount != 1 || s.PendingCommits[0].Hash != latest {
-		t.Fatalf("stale preexisting binary: %+v", s)
-	}
-	setMtime(t, path, firstCommitTime.Add(time.Hour))
-	if s := EvaluateTarget(t.Context(), target, nil); s.SyncState != SyncSynced || s.InstalledCommit != "" || s.PendingCount != 0 {
-		t.Fatalf("fresh preexisting binary: %+v", s)
-	}
-	if _, err := os.Stat(os.Getenv("JTAO_STATE_DIR")); !os.IsNotExist(err) {
-		t.Fatalf("evaluation wrote runtime state: %v", err)
 	}
 }
 

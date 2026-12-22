@@ -181,7 +181,7 @@ func newWorkCmd(app *App) *cobra.Command {
 	createCmd.Flags().BoolVar(&dualAxis, "dual-axis-review", false, "Enable standards and specification review for feature, bugfix or refactor")
 	createCmd.Flags().StringVar(&blueprint, "blueprint", "single", "single|feature|bugfix|refactor|security")
 	createCmd.Flags().StringVar(&isolationMode, "isolation-mode", "", "worktree|direct|readonly (defaults to workspace policy)")
-	createCmd.Flags().StringVar(&deliveryMode, "delivery-mode", "", "merge_and_push|branch_release|local_only|report_only (defaults to workspace policy)")
+	createCmd.Flags().StringVar(&deliveryMode, "delivery-mode", "", "merge_and_push|local_only|report_only (defaults to workspace policy)")
 	createCmd.Flags().StringVar(&graphFile, "graph", "", "Path to JSON file with {nodes, edges, dependsOn}. Prefer verifySpec command + args array + env object")
 	createCmd.Flags().StringVar(&originClient, "origin-client", "", "Fallback origin client when T3CODE_THREAD_ID is unset")
 	createCmd.Flags().StringVar(&originSessionID, "origin-session-id", "", "Fallback origin session ID when T3CODE_THREAD_ID is unset")
@@ -448,7 +448,7 @@ func newSoloCmd(app *App) *cobra.Command {
 	}
 
 	var wiID, runIDFlag, provider, baseRef, isolationMode, deliveryMode string
-	var useWorktree, disableWorktree, ignoreDeps, ignoreConcurrency, dryRun, unattended, safeBypass bool
+	var ignoreDeps, ignoreConcurrency, dryRun, unattended, safeBypass bool
 	var maxIter, timeoutSec, quotaMax, quotaWinMin, cadenceBaseSec, cadenceMaxSec, quietThreshold int
 	runCmd := &cobra.Command{
 		Use:   "run",
@@ -469,8 +469,6 @@ func newSoloCmd(app *App) *cobra.Command {
 				Provider:           provider,
 				IsolationMode:      workflow.IsolationMode(isolationMode),
 				DeliveryMode:       workflow.DeliveryMode(deliveryMode),
-				UseWorktree:        useWorktree,
-				DisableWorktree:    disableWorktree,
 				IgnoreDependencies: ignoreDeps,
 				IgnoreConcurrency:  ignoreConcurrency,
 				BaseRef:            baseRef,
@@ -508,9 +506,7 @@ func newSoloCmd(app *App) *cobra.Command {
 	runCmd.Flags().StringVar(&runIDFlag, "run-id", "", "Optional pre-allocated Run ID")
 	runCmd.Flags().StringVar(&provider, "provider", "codex", "codex|claude")
 	runCmd.Flags().StringVar(&isolationMode, "isolation-mode", "", "worktree|direct|readonly (defaults to WorkItem policy)")
-	runCmd.Flags().StringVar(&deliveryMode, "delivery-mode", "", "merge_and_push|branch_release|local_only|report_only (defaults to WorkItem policy)")
-	runCmd.Flags().BoolVar(&useWorktree, "worktree", false, "Legacy option to select worktree isolation")
-	runCmd.Flags().BoolVar(&disableWorktree, "no-worktree", false, "Legacy option to select direct isolation")
+	runCmd.Flags().StringVar(&deliveryMode, "delivery-mode", "", "merge_and_push|local_only|report_only (defaults to WorkItem policy)")
 	runCmd.Flags().BoolVar(&ignoreDeps, "ignore-dependencies", false, "Bypass upstream WorkItem dependency wait and start immediately")
 	runCmd.Flags().BoolVar(&ignoreConcurrency, "ignore-concurrency", false, "Bypass run and host verification concurrency limits")
 	runCmd.Flags().StringVar(&baseRef, "base-ref", "HEAD", "Base git ref for worktree isolation")

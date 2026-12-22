@@ -52,7 +52,7 @@ func TestDeployCommands(t *testing.T) {
 	git("update-ref", "HEAD", head)
 	target := deploy.DeployTargetConfig{
 		ID: "tool", WorkspacePath: dir, Kind: "binary",
-		Detect: deploy.DetectConfig{Strategy: deploy.StrategyBinary, Path: "tool"},
+		Detect: deploy.DetectConfig{Strategy: deploy.StrategyCommand, Command: "git rev-parse HEAD", Path: "tool"},
 		Actions: deploy.ActionsConfig{
 			InstallCommand: "echo installed > tool; echo ready",
 			RestartMode:    deploy.RestartCommand, RestartCommand: "cat tool > restarted; echo restarted",

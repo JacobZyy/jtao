@@ -111,7 +111,7 @@ func TestFinishActionModes(t *testing.T) {
 	const policy = "/api/config/workspace-policy"
 	const action = "/api/workspaces/finish-action"
 	prefix := fmt.Sprintf(`{"workspacePath":%q,`, root)
-	deliveryRequest(t, s, policy, prefix+`"finishActions":[{"id":"build","kind":"command","command":"printf applied","previewCommand":"printf plan"},{"id":"fail","kind":"command","command":"printf '%70000s' x; printf problem >&2; exit 3"}]}`, 200, nil)
+	deliveryRequest(t, s, policy, prefix+`"finishActions":[{"id":"build","kind":"command","primary":true,"command":"printf applied","previewCommand":"printf plan"},{"id":"fail","kind":"command","command":"printf '%70000s' x; printf problem >&2; exit 3"}]}`, 200, nil)
 	var settings struct {
 		FinishActions []struct{ PreviewCommand string }
 	}

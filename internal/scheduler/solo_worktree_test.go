@@ -151,7 +151,6 @@ exit 1
 	}}
 	svc := &SoloService{Workflow: wf}
 
-	// Note: UseWorktree is false and DisableWorktree is false -> auto-enabled because repo is a git repo.
 	res, err := svc.Run(ctx, SoloRunInput{
 		WorkspaceRoot:  repo,
 		WorkItemID:     "wi-wt-auto",
@@ -718,7 +717,9 @@ func TestSoloDoesNotAttachIntegrationWithoutGitWorktree(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := t.Context()
 			ws := t.TempDir()
+			var isolation workflow.IsolationMode
 			if test.git {
+				isolation = workflow.IsolationDirect
 				ws = initSoloGitRepo(t)
 			}
 			wf := workflow.NewService()
@@ -737,7 +738,7 @@ func TestSoloDoesNotAttachIntegrationWithoutGitWorktree(t *testing.T) {
 			}}
 			svc := &SoloService{Workflow: wf}
 			res, err := svc.Run(ctx, SoloRunInput{
-				WorkspaceRoot: ws, WorkItemID: item.ID, MaxIterations: 1, DisableWorktree: test.git, RunnerOverride: fake,
+				WorkspaceRoot: ws, WorkItemID: item.ID, MaxIterations: 1, IsolationMode: isolation, RunnerOverride: fake,
 			})
 			if err != nil || res.Run.Status != "done" || res.Run.MaxIterations != 1 || res.Turns != 1 {
 				t.Fatalf("expected an unmodified Solo run: %+v (%v)", res, err)
@@ -747,122 +748,6 @@ func TestSoloDoesNotAttachIntegrationWithoutGitWorktree(t *testing.T) {
 				t.Fatalf("unexpected integration node: %+v (%v)", detail, err)
 			}
 		})
-	}
-}
-
-func TestSoloBranchReleaseCommitsWithoutIntegrating(t *testing.T) {
-	repo := initSoloGitRepo(t)
-	initialHead := soloGit(t, repo, "rev-parse", "HEAD")
-	wf := workflow.NewService()
-	t.Cleanup(func() { _ = wf.Close() })
-	ctx := t.Context()
-	item, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
-		WorkspaceRoot: repo,
-		Title:         "Deliver on branch",
-		SetActive:     true,
-		Nodes: []workflow.TaskNode{{
-			ID: "build", VerifySpec: &workflow.VerifyCommandSpec{Command: "test", Args: []string{"-f", "deliver.txt"}},
-		}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	svc := &SoloService{Workflow: wf}
-	var source string
-	res, err := svc.Run(ctx, SoloRunInput{
-		WorkspaceRoot: repo, WorkItemID: item.ID, DeliveryMode: workflow.DeliveryBranchRelease,
-		RunnerOverride: stubAgentRunner{fn: func(_ context.Context, in runner.RunTurnInput) (runner.RunTurnResult, error) {
-			if in.ExecutionCwd == repo || !strings.Contains(in.UserPrompt, "release branch") {
-				t.Fatalf("expected branch-release worktree execution, got %+v", in)
-			}
-			source = in.ExecutionCwd
-			writeSoloFile(t, in.ExecutionCwd, "deliver.txt", "release output")
-			return soloSuccess("built release branch contents")
-		}},
-	})
-	if err != nil || res.Run.Status != "done" || res.Turns != 1 {
-		t.Fatalf("branch release did not complete: %+v, %v", res, err)
-	}
-	wt := res.Run.Worktree
-	if wt == nil || wt.Preserved || wt.Path != "" || wt.WorkspacePath != "" || wt.Integrated || wt.IntegrationNodeID != "" || wt.CleanupReason != "branch-released" {
-		t.Fatalf("unexpected release worktree: %+v", wt)
-	}
-	detail, err := wf.GetWorkItem(ctx, repo, item.ID)
-	if err != nil || detail == nil || len(detail.Nodes) != 1 || detail.IsActive || detail.DeliveryMode != workflow.DeliveryBranchRelease ||
-		detail.DeliveryState != workflow.DeliveryReadyForRelease || detail.DeliveryRef == "" {
-		t.Fatalf("unexpected persisted branch delivery: %+v, %v", detail, err)
-	}
-	if _, err := os.Stat(filepath.Dir(source)); !os.IsNotExist(err) {
-		t.Fatalf("release worktree still exists: %s (%v)", source, err)
-	}
-	if tip := soloGit(t, repo, "rev-parse", "refs/heads/"+detail.DeliveryRef); tip == initialHead {
-		t.Fatal("release branch lacks a new commit")
-	}
-	if output := soloGit(t, repo, "show", detail.DeliveryRef+":deliver.txt"); output != "release output" {
-		t.Fatalf("release branch does not contain the verified change: %q", output)
-	}
-	if head := soloGit(t, repo, "rev-parse", "HEAD"); head != initialHead {
-		t.Fatalf("primary advanced during branch release: %s -> %s", initialHead, head)
-	}
-	if eval := EvaluateWorkItemDependencies(ctx, wf, repo, []workflow.WorkItemDependency{{WorkItemID: item.ID}}); !eval.AllSatisfied {
-		t.Fatalf("branch release did not satisfy a done dependency: %+v", eval)
-	}
-
-	resumed, err := svc.Resume(ctx, repo, res.Run.ID, 0, time.Minute, PacingConfig{}, stubAgentRunner{fn: func(context.Context, runner.RunTurnInput) (runner.RunTurnResult, error) {
-		t.Fatal("resuming a completed branch release must not invoke the agent")
-		return runner.RunTurnResult{}, nil
-	}})
-	if err != nil || resumed.Run.Status != "done" || resumed.WorkItem.DeliveryRef != detail.DeliveryRef {
-		t.Fatalf("branch release was not retained on resume: %+v, %v", resumed, err)
-	}
-}
-
-func TestSoloBranchReleaseResumesAfterCommitHookFailure(t *testing.T) {
-	repo := initSoloGitRepo(t)
-	hook := filepath.Join(repo, ".git", "hooks", "pre-commit")
-	if err := os.WriteFile(hook, []byte("#!/bin/sh\necho 'release hook rejected commit' >&2\nexit 1\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	ctx := t.Context()
-	wf := workflow.NewService()
-	t.Cleanup(func() { _ = wf.Close() })
-	item, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
-		WorkspaceRoot: repo, Title: "Release after hook retry", DeliveryMode: workflow.DeliveryBranchRelease,
-		Nodes: []workflow.TaskNode{{ID: "edit"}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	svc := &SoloService{Workflow: wf}
-	input := SoloRunInput{
-		WorkspaceRoot: repo, WorkItemID: item.ID,
-		RunnerOverride: stubAgentRunner{fn: func(_ context.Context, in runner.RunTurnInput) (runner.RunTurnResult, error) {
-			writeSoloFile(t, in.ExecutionCwd, "output.txt", "verified changes")
-			return soloSuccess("verified changes", "file:output.txt")
-		}},
-	}
-	first, err := svc.Run(ctx, input)
-	if err != nil || first.Run.Status != "blocked" || first.WorkItem.DeliveryRef != "" ||
-		first.Run.Worktree == nil || !first.Run.Worktree.Preserved || !strings.Contains(first.FinalNote, "release hook rejected commit") {
-		t.Fatalf("failed delivery should preserve the worktree without marking readiness: %+v, %v", first, err)
-	}
-	if _, err := svc.Run(ctx, input); err == nil || !strings.Contains(err.Error(), first.Run.ID) {
-		t.Fatalf("a new run should direct the operator back to the preserved worktree, got %v", err)
-	}
-	if err := os.Remove(hook); err != nil {
-		t.Fatal(err)
-	}
-	resumed, err := svc.Resume(ctx, repo, first.Run.ID, 0, time.Minute, PacingConfig{}, stubAgentRunner{fn: func(context.Context, runner.RunTurnInput) (runner.RunTurnResult, error) {
-		t.Fatal("retrying branch delivery must not rerun completed nodes")
-		return runner.RunTurnResult{}, nil
-	}})
-	if err != nil || resumed.Run.Status != "done" || resumed.Turns != 0 ||
-		resumed.WorkItem.DeliveryState != workflow.DeliveryReadyForRelease {
-		t.Fatalf("resume did not finish delivery: %+v, %v", resumed, err)
-	}
-	if got := soloGit(t, repo, "show", resumed.WorkItem.DeliveryRef+":output.txt"); got != "verified changes" {
-		t.Fatalf("resumed release lost verified changes: %q", got)
 	}
 }
 

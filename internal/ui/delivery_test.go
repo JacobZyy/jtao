@@ -39,12 +39,14 @@ func TestDeliverySettings(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(ws, ".jtao"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(ws, ".jtao", "project.json"), []byte(`{"finishActions":[{"id":"send","kind":"git_push"},{"id":"review","kind":"open_pr","promptTemplate":"Review"}]}`), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(ws, ".jtao", "project.json"), []byte(`{"finishActions":[{"id":"send","kind":"git_push"},{"id":"review","kind":"open_pr","primary":true,"promptTemplate":"Review"}]}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	s := new(Server)
 	const path = "/api/config/workspace-policy"
 	prefix := fmt.Sprintf(`{"workspacePath":%q,`, ws)
+	deliveryRequest(t, s, path, prefix+`"finishActions":[{"id":"pr","kind":"open_pr"}]}`, 400, nil)
+	deliveryRequest(t, s, path, prefix+`"finishActions":[{"id":"pr","kind":"open_pr","primary":true},{"id":"send","kind":"git_push","primary":true}]}`, 400, nil)
 	deliveryRequest(t, s, path, prefix+`"finishActions":[{"id":"send","kind":"agent_handoff","unexpected":1}]}`, 400, nil)
 	deliveryRequest(t, s, path, prefix+`"finishActions":[{"id":"send","kind":"agent_handoff","primary":true,"provider":"agent","promptTemplate":"Publish"}]}`, 200, nil)
 	deliveryRequest(t, s, path, prefix+`"completionChecklist":["verify"]}`, 200, nil)
@@ -54,7 +56,7 @@ func TestDeliverySettings(t *testing.T) {
 		t.Fatalf("%+v", got)
 	}
 	actions, err := scheduler.ReadFinishActions(ws)
-	if err != nil || len(actions) != 2 || actions[0].Kind != "agent_handoff" || !actions[0].Primary || actions[0].Provider != "agent" || actions[0].PromptTemplate != "Publish" || actions[0].LocalExecutable || actions[1].Kind != "open_pr" || actions[1].LocalExecutable {
+	if err != nil || len(actions) != 2 || actions[0].Kind != "agent_handoff" || !actions[0].Primary || actions[0].Provider != "agent" || actions[0].PromptTemplate != "Publish" || actions[0].LocalExecutable || actions[1].Primary || actions[1].Kind != "open_pr" || actions[1].LocalExecutable {
 		t.Fatalf("%+v %v", actions, err)
 	}
 	deliveryRequest(t, s, "/api/workspaces/finish-action", prefix+`"actionId":"send","workItemId":"wi"}`, 409, nil)

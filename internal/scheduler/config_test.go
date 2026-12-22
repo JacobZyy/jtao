@@ -52,7 +52,7 @@ func TestExecutionConfigSharesConfigFileWithOtherWriters(t *testing.T) {
 		func() error {
 			return deploy.SaveTargets([]deploy.DeployTargetConfig{{
 				ID: "sample", Kind: "binary", WorkspacePath: workspace,
-				Detect: deploy.DetectConfig{Strategy: deploy.StrategyBinary, Path: "bin/tool"},
+				Detect: deploy.DetectConfig{Strategy: deploy.StrategySymlink, Path: "bin/tool"},
 			}})
 		},
 		func() error {
@@ -152,5 +152,28 @@ func TestExecutionConfigRejectsInvalidSettings(t *testing.T) {
 	}
 	if _, err := LoadExecutionConfig(); err == nil {
 		t.Fatal("loaded execution config with a malformed childEnv")
+	}
+}
+
+func TestWorkspaceFinishActionPrimary(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("JTAO_CONFIG_PATH", filepath.Join(t.TempDir(), "config.json"))
+	actions := []FinishActionConfig{{ID: "push", Kind: "git_push"}, {ID: "pr", Kind: "open_pr", Primary: true}}
+	save := func() error {
+		_, err := WriteWorkspaceSettings(root, WorkspaceSettings{FinishActions: actions})
+		return err
+	}
+	if err := save(); err != nil {
+		t.Fatal(err)
+	}
+	for _, primary := range []bool{false, true} {
+		actions[0].Primary, actions[1].Primary = primary, primary
+		if err := save(); err == nil {
+			t.Fatalf("accepted both actions with primary=%v", primary)
+		}
+	}
+	got, err := ReadFinishActions(root)
+	if err != nil || !IsPRMode(got) || got[0].Primary {
+		t.Fatalf("invalid update changed primary action: %+v, %v", got, err)
 	}
 }

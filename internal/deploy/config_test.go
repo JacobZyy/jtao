@@ -73,7 +73,7 @@ func TestTargetsRoundTripAndPreserveFieldsByID(t *testing.T) {
 	one.Actions.InstallCommand = ""
 	want := []DeployTargetConfig{{
 		ID: "two", Kind: "binary", WorkspacePath: "~/other",
-		Detect:  DetectConfig{Strategy: StrategyBinary, Path: "bin/tool", ProcessMatch: "tool"},
+		Detect:  DetectConfig{Strategy: StrategySymlink, Path: "bin/tool", ProcessMatch: "tool"},
 		Actions: ActionsConfig{InstallCommand: "make", RestartMode: RestartCommand, RestartCommand: "run", TimeoutSec: 20},
 	}, one}
 	save(t, want...)
@@ -115,7 +115,7 @@ func TestTargetValidationLeavesOriginalFileIntact(t *testing.T) {
 		func(c *DeployTargetConfig) { c.WorkspacePath = "" },
 		func(c *DeployTargetConfig) { c.Kind = "other" },
 		func(c *DeployTargetConfig) { c.Detect.Strategy = "other" },
-		func(c *DeployTargetConfig) { c.Detect.Strategy = StrategyBinary },
+		func(c *DeployTargetConfig) { c.Detect.Strategy = StrategySymlink },
 		func(c *DeployTargetConfig) { c.Detect.Command = "" },
 		func(c *DeployTargetConfig) { c.Actions.RestartMode = RestartCommand },
 		func(c *DeployTargetConfig) { c.Actions.RestartMode = "other" },

@@ -144,7 +144,7 @@ func TestLiveWorkerCancelCleanup(t *testing.T) {
 				return soloSuccess("late response")
 			}}
 			if mode == "solo" {
-				_, err := (&SoloService{Workflow: wf}).Run(ctx, SoloRunInput{WorkspaceRoot: root, WorkItemID: id, UseWorktree: true, RunnerOverride: agent})
+				_, err := (&SoloService{Workflow: wf}).Run(ctx, SoloRunInput{WorkspaceRoot: root, WorkItemID: id, IsolationMode: workflow.IsolationWorktree, RunnerOverride: agent})
 				if err != nil {
 					t.Fatal(err)
 				}

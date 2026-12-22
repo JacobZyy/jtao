@@ -244,78 +244,6 @@ func TestDeriveProgressStateMergePending(t *testing.T) {
 	}
 }
 
-func TestServerOverviewExposesDelivery(t *testing.T) {
-	ctx := context.Background()
-	wf := workflow.NewService()
-	defer wf.Close()
-
-	ws := t.TempDir()
-	const workItemID = "wi-release"
-	const branch = "release/wi-release"
-	if _, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{
-		WorkspaceRoot: ws,
-		ID:            workItemID,
-		Title:         "Branch release",
-		Objective:     "Publish a release branch",
-		IsolationMode: workflow.IsolationDirect,
-		DeliveryMode:  workflow.DeliveryBranchRelease,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := wf.SetWorkItemStatus(ctx, ws, workItemID, workflow.WorkDone, true); err != nil {
-		t.Fatal(err)
-	}
-	if err := wf.MarkWorkItemReadyForRelease(ctx, ws, workItemID, branch); err != nil {
-		t.Fatal(err)
-	}
-
-	srv := &Server{
-		Workflow: wf,
-		ResolveWorkspaces: func() ([]string, error) {
-			return []string{ws}, nil
-		},
-	}
-	res := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/api/overview", nil))
-	if res.Code != http.StatusOK {
-		t.Fatalf("GET /api/overview returned %d: %s", res.Code, res.Body)
-	}
-	var snap struct {
-		Workspaces []WorkspaceSummary `json:"workspaces"`
-		Items      []map[string]any   `json:"items"`
-	}
-	if err := json.Unmarshal(res.Body.Bytes(), &snap); err != nil {
-		t.Fatal(err)
-	}
-	if len(snap.Items) != 1 {
-		t.Fatalf("got %d items, want 1", len(snap.Items))
-	}
-	for key, want := range map[string]any{
-		"isolationMode": "direct",
-		"deliveryMode":  "branch_release",
-		"deliveryState": "ready_for_release",
-		"deliveryRef":   branch,
-	} {
-		if got := snap.Items[0][key]; got != want {
-			t.Errorf("%s = %v, want %v", key, got, want)
-		}
-	}
-	pending := snap.Workspaces[0].DeliverySummary.PendingReleaseBranches
-	if len(pending) != 1 || pending[0].WorkItemID != workItemID || pending[0].Branch != branch || pending[0].Title != "Branch release" {
-		t.Fatalf("%+v", pending)
-	}
-	const path = "/api/workitems/mark-released"
-	body := fmt.Sprintf(`{"workspacePath":%q,"workItemId":%q,"prUrl":"https://example.org/1"}`, ws, workItemID)
-	deliveryRequest(t, srv, path, body+"{}", 400, nil)
-	deliveryRequest(t, srv, path, body, 200, nil)
-	var after OverviewSnapshot
-	deliveryRequest(t, srv, "/api/overview", "", 200, &after)
-	if len(after.Workspaces[0].DeliverySummary.PendingReleaseBranches) != 0 || after.Items[0].DeliveryState != workflow.DeliveryReleased || after.Items[0].DeliveryRef != "https://example.org/1" {
-		t.Fatalf("%+v", after)
-	}
-	deliveryRequest(t, srv, path, body, 409, nil)
-}
-
 func TestServerEndpointsReadOnlyAndSSE(t *testing.T) {
 	ctx := context.Background()
 	wf := workflow.NewService()
@@ -463,9 +391,9 @@ func TestServerWorkspacePolicyEndpoint(t *testing.T) {
 
 	updated := scheduler.WorkspacePolicy{
 		IsolationMode: workflow.IsolationDirect,
-		DeliveryMode:  workflow.DeliveryBranchRelease,
+		DeliveryMode:  workflow.DeliveryReportOnly,
 	}
-	assertPolicy(request(http.MethodPost, path, fmt.Sprintf(`{"workspacePath":%q,"deliveryMode":"branch_release"}`, workspace)), updated)
+	assertPolicy(request(http.MethodPost, path, fmt.Sprintf(`{"workspacePath":%q,"deliveryMode":"report_only"}`, workspace)), updated)
 	assertPolicy(request(http.MethodGet, path+"?workspace="+url.QueryEscape(t.TempDir()), ""), defaults)
 
 	for _, test := range []struct {
@@ -475,7 +403,7 @@ func TestServerWorkspacePolicyEndpoint(t *testing.T) {
 		status int
 	}{
 		{"missing workspace query", http.MethodGet, "", http.StatusBadRequest},
-		{"missing workspace path", http.MethodPost, `{"deliveryMode":"branch_release"}`, http.StatusBadRequest},
+		{"missing workspace path", http.MethodPost, `{"deliveryMode":"report_only"}`, http.StatusBadRequest},
 		{"invalid JSON", http.MethodPost, "{", http.StatusBadRequest},
 		{"missing modes", http.MethodPost, fmt.Sprintf(`{"workspacePath":%q}`, workspace), http.StatusBadRequest},
 		{"invalid isolation mode", http.MethodPost, fmt.Sprintf(`{"workspacePath":%q,"isolationMode":"unknown"}`, workspace), http.StatusBadRequest},
@@ -1200,7 +1128,7 @@ func TestCollectOverviewCanPushOnlyForTaskWithOwnUnpushedHeadCommit(t *testing.T
 	}
 
 	for _, mode := range []workflow.DeliveryMode{
-		workflow.DeliveryBranchRelease, workflow.DeliveryLocalOnly, workflow.DeliveryReportOnly,
+		workflow.DeliveryLocalOnly, workflow.DeliveryReportOnly,
 	} {
 		t.Run(string(mode), func(t *testing.T) {
 			if err := wf.SetWorkItemPolicy(ctx, repo, "wi-owner", workflow.IsolationWorktree, mode); err != nil {
@@ -1727,7 +1655,7 @@ func TestOverviewReconcilesStaleLocalTrackingRefAndSingleBranchRefspec(t *testin
 	}
 }
 
-func TestOverviewDefaultBranchAndRelease(t *testing.T) {
+func TestOverviewDefaultBranchAheadCount(t *testing.T) {
 	for _, key := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_NAMESPACE"} {
 		t.Setenv(key, "")
 		os.Unsetenv(key)
@@ -1757,27 +1685,17 @@ func TestOverviewDefaultBranchAndRelease(t *testing.T) {
 	wf := workflow.NewService()
 	defer wf.Close()
 	ctx := t.Context()
-	if _, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{WorkspaceRoot: repo, ID: "wi-test", Title: "feature", Objective: "ship", DeliveryMode: workflow.DeliveryBranchRelease}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := wf.SetWorkItemStatus(ctx, repo, "wi-test", workflow.WorkDone, true); err != nil {
-		t.Fatal(err)
-	}
-	if err := wf.MarkWorkItemReadyForRelease(ctx, repo, "wi-test", "dev"); err != nil {
+	if _, err := wf.CreateWorkItem(ctx, workflow.CreateWorkItemInput{WorkspaceRoot: repo, Title: "Feature"}); err != nil {
 		t.Fatal(err)
 	}
 	d := CollectOverview(ctx, wf, []string{repo}).Workspaces[0].DeliverySummary
-	if d.DefaultBranch != "main" || d.AheadOfDefaultCount != 1 || len(d.PendingItems) != 1 || len(d.PendingReleaseBranches) != 1 {
+	if d.DefaultBranch != "main" || d.AheadOfDefaultCount != 1 {
 		t.Fatalf("%+v", d)
 	}
 	git("update-ref", "refs/remotes/origin/main", "HEAD")
 	snap := CollectOverview(ctx, wf, []string{repo})
 	d = snap.Workspaces[0].DeliverySummary
-	if d.AheadOfDefaultCount != 0 || len(d.PendingItems) != 0 || len(d.PendingReleaseBranches) != 0 || snap.Items[0].DeliveryState != workflow.DeliveryReleased {
+	if d.AheadOfDefaultCount != 0 {
 		t.Fatalf("%+v", d)
-	}
-	wi, err := wf.GetWorkItem(ctx, repo, "wi-test")
-	if err != nil || wi.DeliveryState != workflow.DeliveryReleased || wi.DeliveryRef != "dev" {
-		t.Fatalf("%+v %v", wi, err)
 	}
 }

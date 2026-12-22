@@ -43,10 +43,9 @@ func NormalizeIsolationMode(mode IsolationMode) (IsolationMode, error) {
 type DeliveryMode string
 
 const (
-	DeliveryMergeAndPush  DeliveryMode = "merge_and_push"
-	DeliveryBranchRelease DeliveryMode = "branch_release"
-	DeliveryLocalOnly     DeliveryMode = "local_only"
-	DeliveryReportOnly    DeliveryMode = "report_only"
+	DeliveryMergeAndPush DeliveryMode = "merge_and_push"
+	DeliveryLocalOnly    DeliveryMode = "local_only"
+	DeliveryReportOnly   DeliveryMode = "report_only"
 )
 
 // NormalizeDeliveryMode validates a mode and applies the default when omitted.
@@ -54,20 +53,16 @@ func NormalizeDeliveryMode(mode DeliveryMode) (DeliveryMode, error) {
 	switch mode {
 	case "":
 		return DeliveryMergeAndPush, nil
-	case DeliveryMergeAndPush, DeliveryBranchRelease, DeliveryLocalOnly, DeliveryReportOnly:
+	case DeliveryMergeAndPush, DeliveryLocalOnly, DeliveryReportOnly:
 		return mode, nil
 	default:
-		return "", fmt.Errorf("invalid deliveryMode %q, expected merge_and_push, branch_release, local_only, or report_only", mode)
+		return "", fmt.Errorf("invalid deliveryMode %q, expected merge_and_push, local_only, or report_only", mode)
 	}
 }
 
 // DeliveryState records the delivery lifecycle separately from work item status.
 // An empty value means that delivery has yet to be recorded.
 type DeliveryState string
-
-const DeliveryReleased DeliveryState = "released"
-
-const DeliveryReadyForRelease DeliveryState = "ready_for_release"
 
 // Disposition is the deterministic workflow classification of a turn.
 type Disposition string
@@ -172,8 +167,6 @@ type NodeHandoff struct {
 	TreeHash           string                    `json:"treeHash,omitempty"`
 	ReviewVerdict      *ReviewVerdict            `json:"reviewVerdict,omitempty"`
 	RejectedTreeHashes []string                  `json:"rejectedTreeHashes,omitempty"`
-	ApprovedTreeHash   string                    `json:"approvedTreeHash,omitempty"`
-	ApprovedVerdict    *ReviewVerdict            `json:"approvedVerdict,omitempty"`
 	ApprovedReviews    map[string]*ReviewVerdict `json:"approvedReviews,omitempty"`
 	Status             string                    `json:"status"` // pass | blocked | needs-input | fail
 	Summary            string                    `json:"summary"`

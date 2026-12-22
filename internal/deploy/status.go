@@ -147,12 +147,8 @@ func (s *DeployTargetStatus) inspect(ctx context.Context, t DeployTargetConfig, 
 		}
 	}
 
-	outdated := v.commit != head.Hash
-	if v.commit == "" {
-		outdated = v.mtime.Before(head.CommittedAt)
-	}
 	switch {
-	case outdated:
+	case v.commit != head.Hash:
 		s.SyncState = SyncOutdated
 		return s.loadPending(ctx)
 	case s.RunningVersionStale:

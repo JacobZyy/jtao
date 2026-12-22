@@ -1403,40 +1403,9 @@ func IntegrateWorktree(ctx context.Context, in IntegrateWorktreeInput) (Integrat
 func CurrentGitBranch(dir string) (string, error) {
 	ref, err := runGit(dir, "symbolic-ref", "--quiet", "HEAD")
 	if err != nil {
-		return "", fmt.Errorf("branch release requires a checked-out branch in %s: %w", dir, err)
+		return "", fmt.Errorf("expected a checked-out branch in %s: %w", dir, err)
 	}
 	return strings.TrimPrefix(ref, "refs/heads/"), nil
-}
-
-// CommitWorktreeRelease keeps verified changes on a named branch in the isolated worktree.
-func CommitWorktreeRelease(wt WorktreeHandle, workItemID, title string) (string, error) {
-	if !wt.Enabled || !IsLinkedWorktree(wt.Path) {
-		return "", fmt.Errorf("branch release requires an isolated worktree")
-	}
-	if IsRebaseInProgress(wt.Path) {
-		return "", fmt.Errorf("worktree has an unfinished rebase")
-	}
-	branch, _ := CurrentGitBranch(wt.Path)
-	if !strings.HasPrefix(branch, "jtao/") {
-		branch = "jtao/" + workItemID
-		if refs, err := runGit(wt.Path, "for-each-ref", "--format=%(refname)", "refs/heads/"+branch); err == nil && refs != "" {
-			branch += "-" + hashText(wt.Path)[:6]
-		}
-		if _, err := runGit(wt.Path, "switch", "-c", branch); err != nil {
-			return "", err
-		}
-	}
-	if _, _, err := commitPendingWorktreeChanges(wt.Path, IntegrateWorktreeInput{WorkItemID: workItemID, Title: title}); err != nil {
-		return "", err
-	}
-	dirty, err := listIntegrationDirtyFiles(wt.Path)
-	if err != nil {
-		return "", err
-	}
-	if len(dirty) != 0 {
-		return "", fmt.Errorf("release branch has uncommitted changes: %s", summarizeFileList(dirty))
-	}
-	return branch, nil
 }
 
 func commitPendingWorktreeChanges(sourceDir string, in IntegrateWorktreeInput) ([]string, string, error) {

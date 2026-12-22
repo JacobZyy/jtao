@@ -33,19 +33,8 @@ func (h WorktreeHandle) removed(reason string) WorktreeHandle {
 // requesting Discard. A run status alone never authorizes forced removal.
 type WorktreeCleanupOptions struct {
 	Status        string
-	DeliveryState string
-	DeliveryRef   string
 	Discard       bool
 	AllowNoOutput bool
-}
-
-// Finalize only considers the checkout handed to it by the caller. The legacy
-// preserveOnChange flag cannot bypass checks. Team can also release a clean
-// checkout with no output.
-func (m WorktreeManager) Finalize(workspaceRoot string, h WorktreeHandle, finalStatus string, _ bool, requireIntegration bool) (WorktreeHandle, error) {
-	return m.FinalizeWithOptions(workspaceRoot, h, WorktreeCleanupOptions{
-		Status: finalStatus, AllowNoOutput: !requireIntegration,
-	})
 }
 
 // FinalizeWithOptions removes a delivered checkout or explicitly discards a
@@ -65,10 +54,6 @@ func (WorktreeManager) FinalizeWithOptions(workspaceRoot string, h WorktreeHandl
 	case status != "done":
 		return h.preserve("status-" + status), nil
 	case h.IntegrationError != "":
-		return h.preserve("not-integrated"), nil
-	case opts.DeliveryState == "ready_for_release" && strings.TrimSpace(opts.DeliveryRef) != "":
-		removalReason = "branch-released"
-	case opts.DeliveryState != "" || opts.DeliveryRef != "":
 		return h.preserve("not-integrated"), nil
 	case h.Integrated:
 		removalReason = "integrated"
@@ -116,7 +101,7 @@ func (WorktreeManager) FinalizeWithOptions(workspaceRoot string, h WorktreeHandl
 		}
 		args = append(args, "--force")
 		removeParent = os.RemoveAll
-	} else if reason, err := h.checkDelivery(primary, gitDir, opts.DeliveryRef); reason != "" {
+	} else if reason, err := h.checkDelivery(primary, gitDir); reason != "" {
 		return h.preserve(reason), err
 	}
 
@@ -134,27 +119,16 @@ func (WorktreeManager) FinalizeWithOptions(workspaceRoot string, h WorktreeHandl
 	return h.removed(removalReason), nil
 }
 
-func (h WorktreeHandle) checkDelivery(primary, gitDir, deliveryRef string) (string, error) {
+func (h WorktreeHandle) checkDelivery(primary, gitDir string) (string, error) {
 	head, err := runGit(h.Path, "rev-parse", "--verify", "HEAD")
 	if err != nil {
 		return "head-check-failed", err
 	}
-	if deliveryRef == "" {
-		if reason, err := h.checkIntegration(primary, head); reason != "" {
-			return reason, err
-		}
+	if reason, err := h.checkIntegration(primary, head); reason != "" {
+		return reason, err
 	}
 	if reason, err := checkWorktreeFiles(h.Path); reason != "" {
 		return reason, err
-	}
-	if deliveryRef != "" {
-		// A symbolic HEAD stays unchanged when the branch tip moves.
-		ref := "refs/heads/" + deliveryRef
-		tip, err := runGit(primary, "show-ref", "--verify", "--hash", ref)
-		if err != nil || tip != head {
-			return "delivery-ref-mismatch", err
-		}
-		return checkWorktreeActivity(gitDir, "ref: "+ref)
 	}
 	return checkWorktreeActivity(gitDir, head)
 }

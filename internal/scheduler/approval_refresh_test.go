@@ -10,13 +10,9 @@ import (
 )
 
 func TestSoloApprovalRefresh(t *testing.T) {
-	for _, scenario := range []string{"rebase", "rebase-verify-failure", "release", "release-remediation"} {
+	for _, scenario := range []string{"rebase", "rebase-verify-failure", "late-edit", "late-edit-remediation"} {
 		t.Run(scenario, func(t *testing.T) {
-			mode := workflow.DeliveryLocalOnly
-			if strings.HasPrefix(scenario, "release") {
-				mode = workflow.DeliveryBranchRelease
-			}
-			remediate := scenario == "release-remediation"
+			remediate := scenario == "late-edit-remediation"
 			ctx := context.Background()
 			root := initSoloGitRepo(t)
 			wf := workflow.NewService()
@@ -31,8 +27,8 @@ func TestSoloApprovalRefresh(t *testing.T) {
 				nodes[1].VerifySpec = &workflow.VerifyCommandSpec{Command: "sh", Args: []string{"-c", "test ! -f primary || grep -q fixed feature"}}
 			}
 			edges := []workflow.TaskEdge{{FromNodeID: "edit", ToNodeID: "check"}, {FromNodeID: "check", ToNodeID: "inspect"}}
-			release := mode == workflow.DeliveryBranchRelease
-			if release {
+			lateEdit := strings.HasPrefix(scenario, "late-edit")
+			if lateEdit {
 				nodes = append(nodes, workflow.TaskNode{ID: "late", Title: "Late edit", CanEditFiles: true})
 				edges = append(edges, workflow.TaskEdge{FromNodeID: "inspect", ToNodeID: "late"})
 			}
@@ -58,7 +54,7 @@ func TestSoloApprovalRefresh(t *testing.T) {
 						t.Fatal(e)
 					}
 					trees = append(trees, tree)
-					if reviews == 1 && !release {
+					if reviews == 1 && !lateEdit {
 						writeSoloFile(t, root, "primary", "upstream\n")
 						soloGit(t, root, "add", "primary")
 						soloGit(t, root, "commit", "-m", "advance primary")
@@ -83,6 +79,9 @@ func TestSoloApprovalRefresh(t *testing.T) {
 					writeSoloFile(t, cwd, "feature", "feature fixed\n")
 				case strings.Contains(in.UserPrompt, "Node `integrate`"):
 					soloGit(t, cwd, "add", "feature")
+					if lateEdit {
+						soloGit(t, cwd, "add", "late")
+					}
 					soloGit(t, cwd, "commit", "-m", "deliver feature")
 				case strings.Contains(in.UserPrompt, "Node `late`"):
 					writeSoloFile(t, cwd, "late", "late\n")
@@ -91,7 +90,7 @@ func TestSoloApprovalRefresh(t *testing.T) {
 				}
 				return soloSuccess("ok")
 			}}
-			res, err := (&SoloService{Workflow: wf}).Run(ctx, SoloRunInput{WorkspaceRoot: root, WorkItemID: "refresh", DeliveryMode: mode, RunnerOverride: fake})
+			res, err := (&SoloService{Workflow: wf}).Run(ctx, SoloRunInput{WorkspaceRoot: root, WorkItemID: "refresh", DeliveryMode: workflow.DeliveryLocalOnly, RunnerOverride: fake})
 			wantReviews := 2
 			if remediate {
 				wantReviews++
@@ -100,11 +99,9 @@ func TestSoloApprovalRefresh(t *testing.T) {
 				t.Fatalf("reviews=%d status=%s %s %v", reviews, res.Run.Status, res.FinalNote, err)
 			}
 			finalTree := trees[len(trees)-1]
-			if !release {
-				tree, e := runner.ScopedTree(root, "HEAD")
-				if e != nil || tree != finalTree || !res.Run.Worktree.Integrated {
-					t.Fatalf("primary tree %s want %s: %v", tree, finalTree, e)
-				}
+			tree, e := runner.ScopedTree(root, "HEAD")
+			if e != nil || tree != finalTree || !res.Run.Worktree.Integrated {
+				t.Fatalf("primary tree %s want %s: %v", tree, finalTree, e)
 			}
 			d, err := wf.GetWorkItem(ctx, root, "refresh")
 			if err != nil {
@@ -209,6 +206,10 @@ func TestSoloApprovedReviewReuseABA(t *testing.T) {
 			case strings.Contains(in.UserPrompt, "Node `late`"):
 				writeSoloFile(t, in.ExecutionCwd, "feature.go", "state-B\n")
 				return soloSuccess("state B", "file:feature.go")
+			case strings.Contains(in.UserPrompt, "Node `integrate`"):
+				soloGit(t, in.ExecutionCwd, "add", "feature.go")
+				soloGit(t, in.ExecutionCwd, "commit", "-m", "deliver")
+				return soloSuccess("integrate")
 			case strings.Contains(in.UserPrompt, "Frozen diff"):
 				reviewCalls++
 				tree, e := runner.ScopedTree(in.ExecutionCwd, "")
@@ -216,7 +217,7 @@ func TestSoloApprovedReviewReuseABA(t *testing.T) {
 					t.Fatal(e)
 				}
 				reviewedTrees = append(reviewedTrees, tree)
-				// After passing review on B (call 2), revert file back to A so branch-release
+				// After passing review on B (call 2), revert file back to A so integration
 				// refreshes approvals on A and must reuse the cached A approval with 0 new model calls.
 				if reviewCalls == 2 {
 					writeSoloFile(t, in.ExecutionCwd, "feature.go", "state-A\n")
@@ -229,7 +230,7 @@ func TestSoloApprovedReviewReuseABA(t *testing.T) {
 		}}
 
 		res, err := (&SoloService{Workflow: wf}).Run(ctx, SoloRunInput{
-			WorkspaceRoot: root, WorkItemID: id, DeliveryMode: workflow.DeliveryBranchRelease, RunnerOverride: fake, MaxIterations: 15,
+			WorkspaceRoot: root, WorkItemID: id, DeliveryMode: workflow.DeliveryLocalOnly, RunnerOverride: fake, MaxIterations: 15,
 		})
 		if err != nil || res.Run.Status != "done" {
 			t.Fatalf("expected done, got status=%s note=%s err=%v", res.Run.Status, res.FinalNote, err)
@@ -272,6 +273,10 @@ func TestSoloApprovedReviewReuseABA(t *testing.T) {
 			case strings.Contains(in.UserPrompt, "Node `late`"):
 				writeSoloFile(t, in.ExecutionCwd, "feature.go", "state-B\n")
 				return soloSuccess("state B", "file:feature.go")
+			case strings.Contains(in.UserPrompt, "Node `integrate`"):
+				soloGit(t, in.ExecutionCwd, "add", "feature.go")
+				soloGit(t, in.ExecutionCwd, "commit", "-m", "deliver")
+				return soloSuccess("integrate")
 			case strings.Contains(in.UserPrompt, "Frozen diff"):
 				reviewCalls++
 				if reviewCalls == 2 {
@@ -295,7 +300,7 @@ func TestSoloApprovedReviewReuseABA(t *testing.T) {
 
 		svc := &SoloService{Workflow: wf}
 		res, err := svc.Run(ctx, SoloRunInput{
-			WorkspaceRoot: root, WorkItemID: id, DeliveryMode: workflow.DeliveryBranchRelease, RunnerOverride: fake, MaxIterations: 15,
+			WorkspaceRoot: root, WorkItemID: id, DeliveryMode: workflow.DeliveryLocalOnly, RunnerOverride: fake, MaxIterations: 15,
 		})
 		if err != nil || res.Run.Status != "human-gate" || reviewCalls != 3 {
 			t.Fatalf("expected human-gate after A(pass)->B(pass)->C(reject), got status=%s calls=%d note=%s err=%v", res.Run.Status, reviewCalls, res.FinalNote, err)

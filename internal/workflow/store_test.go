@@ -65,14 +65,14 @@ func TestWorkItemPolicyMigrationAndPersistence(t *testing.T) {
 
 	created, err := svc.CreateWorkItem(ctx, CreateWorkItemInput{
 		WorkspaceRoot: ws,
-		Title:         "Release branch",
+		Title:         "Local changes",
 		IsolationMode: IsolationDirect,
-		DeliveryMode:  DeliveryBranchRelease,
+		DeliveryMode:  DeliveryLocalOnly,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if created.IsolationMode != IsolationDirect || created.DeliveryMode != DeliveryBranchRelease {
+	if created.IsolationMode != IsolationDirect || created.DeliveryMode != DeliveryLocalOnly {
 		t.Fatalf("work item did not retain policy: %+v", created.WorkItem)
 	}
 	db, err := svc.DB(ctx, ws)
@@ -80,7 +80,7 @@ func TestWorkItemPolicyMigrationAndPersistence(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := db.ExecContext(ctx, `UPDATE work_items SET delivery_state = ?, delivery_ref = ? WHERE id = ?`,
-		"released", "refs/heads/release-branch", created.ID); err != nil {
+		"test-state", "test-ref", created.ID); err != nil {
 		t.Fatal(err)
 	}
 	if err := svc.Close(); err != nil {
@@ -91,8 +91,8 @@ func TestWorkItemPolicyMigrationAndPersistence(t *testing.T) {
 		t.Fatalf("list created work item: %+v, %v", items, err)
 	}
 	if item := items[0]; item.ID != created.ID || item.IsolationMode != IsolationDirect ||
-		item.DeliveryMode != DeliveryBranchRelease || item.DeliveryState != "released" ||
-		item.DeliveryRef != "refs/heads/release-branch" {
+		item.DeliveryMode != DeliveryLocalOnly || item.DeliveryState != "test-state" ||
+		item.DeliveryRef != "test-ref" {
 		t.Fatalf("unexpected persisted delivery data: %+v", item)
 	}
 }

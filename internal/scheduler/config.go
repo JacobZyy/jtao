@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/JacobZyy/jtao/internal/configfile"
@@ -117,7 +118,11 @@ type FinishActionConfig struct {
 
 func (settings WorkspaceSettings) ValidateFinishActions() error {
 	seen := map[string]bool{}
+	primaryCount := 0
 	for _, a := range settings.FinishActions {
+		if a.Primary {
+			primaryCount++
+		}
 		id := strings.TrimSpace(a.ID)
 		if id == "" || seen[id] {
 			return fmt.Errorf("invalid or duplicate finish action ID %q", id)
@@ -128,6 +133,9 @@ func (settings WorkspaceSettings) ValidateFinishActions() error {
 		default:
 			return fmt.Errorf("unknown finish action kind %q", a.Kind)
 		}
+	}
+	if len(settings.FinishActions) > 0 && primaryCount != 1 {
+		return fmt.Errorf("finish actions require exactly one primary action")
 	}
 	return nil
 }
@@ -251,6 +259,9 @@ func (config policyConfig) writePolicy(path, workspace string, policy WorkspaceP
 		return err
 	}
 	if update.FinishActions != nil {
+		if err := update.ValidateFinishActions(); err != nil {
+			return err
+		}
 		fields["finishActions"], _ = json.Marshal(update.FinishActions)
 	}
 	if update.CompletionChecklist != nil {
@@ -297,6 +308,13 @@ func ReadFinishActions(root string) ([]FinishAction, error) {
 		var defs []FinishActionConfig
 		if err := json.Unmarshal(raw, &defs); err != nil {
 			return nil, fmt.Errorf("finishActions: %w", err)
+		}
+		// An explicit workspace primary takes precedence over the project's primary,
+		// including when the two actions have different IDs.
+		if i == 1 && slices.ContainsFunc(defs, func(d FinishActionConfig) bool { return d.Primary }) {
+			for j := range actions {
+				actions[j].Primary = false
+			}
 		}
 		seen := map[string]bool{}
 		for _, d := range defs {

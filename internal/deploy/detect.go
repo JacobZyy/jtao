@@ -40,22 +40,6 @@ func detect(ctx context.Context, t DeployTargetConfig) (installation, error) {
 		if v.commit == "" {
 			return v, fmt.Errorf("no commit directory in resolved path")
 		}
-	case StrategyBinary:
-		record, err := readRecord(t.ID)
-		if err != nil {
-			return v, err
-		}
-		if record.InstalledCommit == "" {
-			// Pre-existing binary: the only evidence is its mtime.
-			return v, nil
-		}
-		if record.ArtifactMtime == nil || !v.mtime.Equal(*record.ArtifactMtime) {
-			return v, fmt.Errorf("artifact changed since the recorded install")
-		}
-		v.commit = record.InstalledCommit
-		if !record.InstalledAt.IsZero() {
-			v.installedAt = record.InstalledAt
-		}
 	case StrategyCommand:
 		commit, err := commandCommit(ctx, t)
 		if err != nil {

@@ -87,7 +87,7 @@ func TestDeployConfigAndValidation(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{"other":true}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	const target = `{"id":"demo","kind":"binary","workspacePath":"~","detect":{"strategy":"binary_mtime","path":"bin/demo"}}`
+	const target = `{"id":"demo","kind":"binary","workspacePath":"~","detect":{"strategy":"symlink_commit_dir","path":"bin/demo"}}`
 	const valid = `{"deployTargets":[` + target + `]}`
 	deployRequest(t, "POST", config, valid, 200, &cfg)
 	if len(cfg.DeployTargets) != 1 || cfg.DeployTargets[0].ID != "demo" {
@@ -112,7 +112,7 @@ func TestDeployConfigAndValidation(t *testing.T) {
 		strings.Replace(valid, `"~"`, `"~/config.json"`, 1),
 		strings.Replace(valid, "bin/demo", "", 1),
 		strings.Replace(valid, "bin/demo", `bin/\u0000demo`, 1),
-		strings.Replace(valid, "binary_mtime", "command", 1),
+		strings.Replace(valid, "symlink_commit_dir", "command", 1),
 		strings.Replace(valid, `"detect":`, `"actions":{"restartMode":"command"},"detect":`, 1),
 		strings.Replace(valid, `"detect":`, `"actions":{"installCommand":" "},"detect":`, 1),
 		strings.Replace(valid, `"detect":`, `"actions":{"installCommand":"echo\u0000x"},"detect":`, 1),
@@ -181,23 +181,21 @@ func deployFixture(t *testing.T) deploy.DeployTargetConfig {
 		return strings.TrimSpace(string(out))
 	}
 	git("init", "-q")
-	git("update-ref", "HEAD", git("commit-tree", git("mktree"), "-m", "New version"))
+	old := git("commit-tree", git("mktree"), "-m", "Old version")
+	git("update-ref", "HEAD", git("commit-tree", git("mktree"), "-p", old, "-m", "New version"))
 	path := filepath.Join(dir, "tool")
-	if err := os.WriteFile(path, []byte("old"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(path, time.Unix(1, 0), time.Unix(1, 0)); err != nil {
+	if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return deploy.DeployTargetConfig{
 		ID: "demo", Kind: "binary", WorkspacePath: dir,
-		Detect: deploy.DetectConfig{Strategy: deploy.StrategyBinary, Path: "tool"},
+		Detect: deploy.DetectConfig{Strategy: deploy.StrategyCommand, Command: "cat tool", Path: "tool"},
 		Actions: deploy.ActionsConfig{
 			InstallCommand: `echo building
 				while [ ! -f proceed ]; do sleep 0.02; done
 				echo packaging
 				while [ ! -f finish ]; do sleep 0.02; done
-				echo new > tool`,
+				git rev-parse HEAD > tool`,
 			RestartMode: deploy.RestartCommand, RestartCommand: "echo failed >&2; exit 7", TimeoutSec: 5,
 		},
 	}
