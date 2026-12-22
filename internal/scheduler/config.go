@@ -134,8 +134,8 @@ func (settings WorkspaceSettings) ValidateFinishActions() error {
 			return fmt.Errorf("unknown finish action kind %q", a.Kind)
 		}
 	}
-	if len(settings.FinishActions) > 0 && primaryCount != 1 {
-		return fmt.Errorf("finish actions require exactly one primary action")
+	if primaryCount > 1 {
+		return fmt.Errorf("at most one finish action can be primary")
 	}
 	return nil
 }

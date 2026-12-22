@@ -33,6 +33,20 @@ func deliveryRequest(t *testing.T, s *Server, path, body string, want int, out a
 	}
 }
 
+func TestFinishActionPrimarySaves(t *testing.T) {
+	ws := t.TempDir()
+	t.Setenv("JTAO_CONFIG_PATH", filepath.Join(t.TempDir(), "config.json"))
+	s := new(Server)
+	const path = "/api/config/workspace-policy"
+	prefix := fmt.Sprintf(`{"workspacePath":%q,`, ws)
+	const command = `{"id":"build","kind":"command","command":"make build"}`
+	const pr = `{"id":"pr","kind":"open_pr","primary":true}`
+	deliveryRequest(t, s, path, prefix+`"finishActions":[`+command+`]}`, 200, nil)
+	deliveryRequest(t, s, path, prefix+`"deliveryMode":"local_only","finishActions":[`+command+`]}`, 200, nil)
+	deliveryRequest(t, s, path, prefix+`"finishActions":[`+command+`,`+pr+`]}`, 200, nil)
+	deliveryRequest(t, s, path, prefix+`"finishActions":[`+pr+`,{"id":"send","kind":"git_push","primary":true}]}`, 400, nil)
+}
+
 func TestDeliverySettings(t *testing.T) {
 	ws := t.TempDir()
 	t.Setenv("JTAO_CONFIG_PATH", filepath.Join(t.TempDir(), "config.json"))
@@ -45,8 +59,6 @@ func TestDeliverySettings(t *testing.T) {
 	s := new(Server)
 	const path = "/api/config/workspace-policy"
 	prefix := fmt.Sprintf(`{"workspacePath":%q,`, ws)
-	deliveryRequest(t, s, path, prefix+`"finishActions":[{"id":"pr","kind":"open_pr"}]}`, 400, nil)
-	deliveryRequest(t, s, path, prefix+`"finishActions":[{"id":"pr","kind":"open_pr","primary":true},{"id":"send","kind":"git_push","primary":true}]}`, 400, nil)
 	deliveryRequest(t, s, path, prefix+`"finishActions":[{"id":"send","kind":"agent_handoff","unexpected":1}]}`, 400, nil)
 	deliveryRequest(t, s, path, prefix+`"finishActions":[{"id":"send","kind":"agent_handoff","primary":true,"provider":"agent","promptTemplate":"Publish"}]}`, 200, nil)
 	deliveryRequest(t, s, path, prefix+`"completionChecklist":["verify"]}`, 200, nil)

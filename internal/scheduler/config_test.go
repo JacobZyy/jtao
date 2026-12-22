@@ -158,7 +158,7 @@ func TestExecutionConfigRejectsInvalidSettings(t *testing.T) {
 func TestWorkspaceFinishActionPrimary(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("JTAO_CONFIG_PATH", filepath.Join(t.TempDir(), "config.json"))
-	actions := []FinishActionConfig{{ID: "push", Kind: "git_push"}, {ID: "pr", Kind: "open_pr", Primary: true}}
+	actions := []FinishActionConfig{{ID: "build", Kind: "command", Command: "make build"}}
 	save := func() error {
 		_, err := WriteWorkspaceSettings(root, WorkspaceSettings{FinishActions: actions})
 		return err
@@ -166,11 +166,13 @@ func TestWorkspaceFinishActionPrimary(t *testing.T) {
 	if err := save(); err != nil {
 		t.Fatal(err)
 	}
-	for _, primary := range []bool{false, true} {
-		actions[0].Primary, actions[1].Primary = primary, primary
-		if err := save(); err == nil {
-			t.Fatalf("accepted both actions with primary=%v", primary)
-		}
+	actions = append(actions, FinishActionConfig{ID: "pr", Kind: "open_pr", Primary: true})
+	if err := save(); err != nil {
+		t.Fatal(err)
+	}
+	actions[0].Primary = true
+	if err := save(); err == nil {
+		t.Fatal("accepted two primary finish actions")
 	}
 	got, err := ReadFinishActions(root)
 	if err != nil || !IsPRMode(got) || got[0].Primary {
