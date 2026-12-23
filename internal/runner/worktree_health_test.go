@@ -7,12 +7,30 @@ import (
 	"time"
 )
 
-func TestWorktreeHealthScan(t *testing.T) {
-	for free, want := range map[uint64]string{4: "critical", 5: "warning", 15: "ok"} {
-		if diskStatus(free, 100) != want {
-			t.Fatal(free)
+func TestDiskStatus(t *testing.T) {
+	const gib = 1 << 30
+	for _, tc := range []struct {
+		free, total uint64
+		want        string
+	}{
+		{0, 0, "unknown"},
+		{4, 100, "critical"},
+		{5, 100, "warning"},
+		{15, 100, "ok"},
+		{12, 460, "critical"},
+		{15, 460, "warning"},
+		{18, 460, "warning"},
+		{35, 460, "warning"},
+		{40, 460, "ok"},
+		{68, 460, "ok"},
+	} {
+		if got := diskStatus(tc.free*gib, tc.total*gib); got != tc.want {
+			t.Errorf("%d GiB free of %d GiB: got %s, want %s", tc.free, tc.total, got, tc.want)
 		}
 	}
+}
+
+func TestWorktreeHealthScan(t *testing.T) {
 	repo, h := cacheFixture(t, "dist/\n")
 	dir := filepath.Join(h.Path, "dist")
 	writeIntegrationTestFile(t, dir, "a", "hello")
@@ -25,8 +43,12 @@ func TestWorktreeHealthScan(t *testing.T) {
 	if size, err := WorktreeSize(t.Context(), dir); err != nil || size != 5 {
 		t.Fatal(size, err)
 	}
-	report := ScanWorktreeHealth(t.Context(), []string{repo, repo})
-	if report.WorktreeCount != 1 || report.WorktreeBytes < 5 || report.TotalBytes == 0 || len(report.Errors) > 0 {
+	scratch := t.TempDir()
+	report := ScanWorktreeHealth(t.Context(), []string{
+		"", "  ", scratch, filepath.Join(scratch, "missing"), repo + "/.", repo, repo,
+	})
+	if report.WorktreeCount != 1 || report.Worktrees[0].WorkspacePath != repo ||
+		report.WorktreeBytes < 5 || report.TotalBytes == 0 || len(report.Errors) > 0 {
 		t.Fatalf("%+v", report)
 	}
 }

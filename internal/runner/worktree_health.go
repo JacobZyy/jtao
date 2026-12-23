@@ -91,9 +91,9 @@ func diskStatus(free, total uint64) string {
 		return "unknown"
 	}
 	switch ratio := float64(free) / float64(total); {
-	case ratio < 0.05:
+	case ratio < 0.05 && free < 15<<30:
 		return "critical"
-	case ratio < 0.15:
+	case ratio < 0.15 && free < 40<<30:
 		return "warning"
 	default:
 		return "ok"
@@ -114,10 +114,22 @@ func ScanWorktreeHealth(ctx context.Context, roots []string) WorktreeHealth {
 		h.TotalBytes = uint64(stat.Blocks) * uint64(stat.Bsize)
 	}
 	h.Status = diskStatus(h.FreeBytes, h.TotalBytes)
+	seenRoots := map[string]bool{}
 	seen := map[string]bool{}
 	for _, root := range roots {
 		if ctx.Err() != nil {
 			break
+		}
+		if strings.TrimSpace(root) == "" {
+			continue
+		}
+		root = filepath.Clean(root)
+		if seenRoots[root] {
+			continue
+		}
+		seenRoots[root] = true
+		if !IsGitRepo(root) {
+			continue
 		}
 		raw, err := exec.CommandContext(ctx, "git", "-C", root, "worktree", "list", "--porcelain", "-z").Output()
 		if err != nil {
