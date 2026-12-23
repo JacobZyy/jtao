@@ -31,7 +31,7 @@ func TestVerifiedGeneratedDelivery(t *testing.T) {
 		writeIntegrationTestFile(t, dir, ".codex/rules/a.md", "rule")
 		writeIntegrationTestFile(t, dir, ".codex/zzcommon-spec-version", "v1")
 	}
-	writeIntegrationTestFile(t, h.Path, "typegen.d.ts", "type X = string")
+	writeIntegrationTestFile(t, h.Path, "typegen.d.ts", "// @generated\ntype X = string")
 	if reason, err := checkWorktreeFiles(h.Path); reason != "ignored-local-files" || err != nil {
 		t.Fatal(reason, err)
 	}
@@ -92,5 +92,36 @@ func TestTypegenProof(t *testing.T) {
 		if safeGeneratedArtifact(h.Path, repo, "typegen.d.ts") != test.want {
 			t.Fatal(test)
 		}
+	}
+}
+
+func TestMonorepoTypegenProof(t *testing.T) {
+	repo, h := cacheFixture(t, "typegen.d.ts\npackage.json\n")
+	const name = "packages/eslint-config/src/typegen.d.ts"
+	const manifest = "packages/eslint-config/package.json"
+	const script = `{"scripts":{"typegen":"tool"}}`
+	const banner = "/* eslint-disable */\n/* prettier-ignore */\ntype X = string"
+	check := func(content string, allowed bool) {
+		t.Helper()
+		writeIntegrationTestFile(t, h.Path, name, content)
+		var d WorktreeDiagnostics
+		inspectIgnored(h.Path, repo, name, nil, true, &d)
+		if (len(d.IgnoredFiles) == 0) != allowed {
+			t.Fatal(content, d)
+		}
+	}
+	check("// @generated\ntype X = string", true)
+	check(banner, false)
+	writeIntegrationTestFile(t, h.Path, manifest, script)
+	check("type X = string", false)
+	check("/* eslint-disable */\ntype X = string", false)
+	check(banner, true)
+	writeIntegrationTestFile(t, h.Path, manifest, `{"scripts":{"typegen":" "}}`)
+	check(banner, false)
+	writeIntegrationTestFile(t, h.Path, "package.json", script)
+	check(banner, true)
+	writeIntegrationTestFile(t, h.Path, "typegen.d.ts", "type X = string")
+	if safeGeneratedArtifact(h.Path, repo, "typegen.d.ts") {
+		t.Fatal("script alone allowed handwritten file")
 	}
 }

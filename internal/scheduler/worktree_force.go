@@ -102,13 +102,19 @@ func ForceRemoveWorktree(ctx context.Context, wf *workflow.SQLiteService, roots 
 		return out, errors.New("active-lease")
 	}
 	defer lease.Release()
-	var mode, raw, status string
-	err = db.QueryRowContext(ctx, `SELECT r.mode,r.worktree_json,w.status FROM runs r JOIN work_items w ON w.id=r.work_item_id WHERE r.id=? AND w.id=?`, q.RunID, q.WorkItemID).Scan(&mode, &raw, &status)
+	var mode, raw, workStatus, archivedAt, targetRunStatus string
+	err = db.QueryRowContext(ctx, `SELECT r.mode,r.worktree_json,w.status,w.archived_at,r.status
+        FROM runs r JOIN work_items w ON w.id=r.work_item_id
+        WHERE r.id=? AND w.id=?`, q.RunID, q.WorkItemID).
+		Scan(&mode, &raw, &workStatus, &archivedAt, &targetRunStatus)
 	if err != nil {
 		return out, errors.New("run-mismatch")
 	}
-	if status != "done" && status != "cancelled" {
+	if workStatus != "done" && workStatus != "cancelled" {
 		return out, errors.New("not-terminal")
+	}
+	if workStatus != "cancelled" && archivedAt == "" && targetRunStatus != "done" {
+		return out, errors.New("run-not-terminal")
 	}
 	h, updated, err := q.selectedHandle(mode, raw)
 	if err != nil {
@@ -131,11 +137,12 @@ func ForceRemoveWorktree(ctx context.Context, wf *workflow.SQLiteService, roots 
 		}
 		res, err := tx.ExecContext(ctx, `UPDATE runs SET worktree_json=? WHERE id=? AND work_item_id=? AND mode=? AND worktree_json=?
  AND EXISTS(SELECT 1 FROM run_leases WHERE lease_key=? AND run_id=? AND julianday(expires_at)>julianday('now'))
- AND EXISTS(SELECT 1 FROM work_items WHERE id=? AND status=?)
+ AND EXISTS(SELECT 1 FROM work_items w WHERE w.id=? AND w.status=?
+    AND (w.status='cancelled' OR w.archived_at!='' OR runs.status='done'))
  AND NOT EXISTS(SELECT 1 FROM runs WHERE work_item_id=? AND status NOT IN ('done','cancelled','failed','blocked','stopped','crashed','merge_pending'))
  AND NOT EXISTS(SELECT 1 FROM run_leases l JOIN runs r ON r.id=l.run_id WHERE r.work_item_id=? AND julianday(l.expires_at)>julianday('now'))
  AND NOT EXISTS(SELECT 1 FROM run_turns t JOIN runs r ON r.id=t.run_id WHERE r.work_item_id=? AND t.phase_state='started')`,
-			updated, q.RunID, q.WorkItemID, mode, raw, key, lease.runID, q.WorkItemID, status, q.WorkItemID, q.WorkItemID, q.WorkItemID)
+			updated, q.RunID, q.WorkItemID, mode, raw, key, lease.runID, q.WorkItemID, workStatus, q.WorkItemID, q.WorkItemID, q.WorkItemID)
 		if err != nil {
 			return err
 		}

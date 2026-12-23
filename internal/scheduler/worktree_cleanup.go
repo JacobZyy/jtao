@@ -104,6 +104,10 @@ func cleanupItem(ctx context.Context, db *sql.DB, root, id, reason string, resul
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
+	if code := workerConflict(ctx, db, key, id); code != "" {
+		result.Skipped = append(result.Skipped, WorktreeSkipItem{WorkspacePath: root, WorkItemID: id, Reason: code})
+		return nil
+	}
 	if !result.DryRun {
 		lease, err := AcquireLease(ctx, db, key, newRunID("cleanup"))
 		if err != nil {
@@ -167,11 +171,7 @@ func cleanupItem(ctx context.Context, db *sql.DB, root, id, reason string, resul
 			if h == nil || !h.Enabled || h.Path == "" {
 				continue
 			}
-			path := h.WorkspacePath
-			if path == "" {
-				path = h.Path
-			}
-			if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+			if _, err := os.Lstat(h.Path); errors.Is(err, os.ErrNotExist) {
 				if !result.DryRun && (h.OwnerRunID == "" || h.OwnerRunID == owner) {
 					h.Path, h.WorkspacePath = "", ""
 					changed = true
@@ -225,6 +225,7 @@ func cleanupItem(ctx context.Context, db *sql.DB, root, id, reason string, resul
 				stripped, stripErr := runner.StripWorktreeArtifacts(*h)
 				if stripErr != nil {
 					result.Errors = append(result.Errors, WorktreeSweepError{root, h.Path, "strip-failed", stripErr.Error()})
+					errs = append(errs, fmt.Errorf("run %s: %w", r.run, stripErr))
 				}
 				if len(stripped.StrippedArtifacts) > len(h.StrippedArtifacts) {
 					result.StrippedCount++

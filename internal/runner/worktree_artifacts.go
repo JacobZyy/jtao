@@ -37,10 +37,11 @@ func inspectIgnored(dir, primary, path string, extra []string, integrated bool, 
 	_, cache := cacheDirectory(dir, path, extra)
 	bin := strings.HasPrefix(path, "bin/")
 	codex := strings.HasPrefix(path, ".codex/")
-	if bin || codex || path == "typegen.d.ts" {
+	artifact := bin || codex || filepath.Base(path) == "typegen.d.ts"
+	if artifact {
 		cache = false
 	}
-	generated := integrated && (bin || codex || path == "typegen.d.ts")
+	generated := integrated && artifact
 	if bin && generated {
 		info, err := os.Lstat(filepath.Join(dir, "go.mod"))
 		generated = err == nil && info.Mode().IsRegular()
@@ -99,21 +100,20 @@ func safeGeneratedArtifact(dir, primary, path string) bool {
 		return err == nil
 	case strings.HasPrefix(path, ".codex/rules/") || path == ".codex/zzcommon-spec-version":
 		return primary != "" && identicalFiles(dir, primary, path)
-	case path == "typegen.d.ts":
+	case filepath.Base(path) == "typegen.d.ts":
 		if primary != "" && identicalFiles(dir, primary, path) {
-			return true
-		}
-		var pkg struct {
-			Scripts map[string]string `json:"scripts"`
-		}
-		if raw, err := regularContents(filepath.Join(dir, "package.json")); err == nil && json.Unmarshal(raw, &pkg) == nil && strings.TrimSpace(pkg.Scripts["typegen"]) != "" {
 			return true
 		}
 		raw, err := regularContents(full)
 		if err != nil {
 			return false
 		}
-		header, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(string(raw))), "\n")
+		header, rest, _ := strings.Cut(strings.TrimSpace(string(raw)), "\n")
+		if strings.TrimSpace(header) == "/* eslint-disable */" {
+			second, _, _ := strings.Cut(rest, "\n")
+			return strings.TrimSpace(second) == "/* prettier-ignore */" && hasTypegenScript(dir, path)
+		}
+		header = strings.ToLower(header)
 		if !strings.HasPrefix(header, "//") && !strings.HasPrefix(header, "/*") {
 			return false
 		}
@@ -125,4 +125,29 @@ func safeGeneratedArtifact(dir, primary, path string) bool {
 		}
 	}
 	return false
+}
+
+// Check only the nearest package and the repository root.
+func hasTypegenScript(dir, path string) bool {
+	if !filepath.IsLocal(path) {
+		return false
+	}
+	hasScript := func(raw []byte) bool {
+		var pkg struct {
+			Scripts map[string]string `json:"scripts"`
+		}
+		return json.Unmarshal(raw, &pkg) == nil && strings.TrimSpace(pkg.Scripts["typegen"]) != ""
+	}
+	for parent := filepath.Dir(path); parent != "."; parent = filepath.Dir(parent) {
+		raw, err := regularContents(filepath.Join(dir, parent, "package.json"))
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err == nil && hasScript(raw) {
+			return true
+		}
+		break
+	}
+	raw, err := regularContents(filepath.Join(dir, "package.json"))
+	return err == nil && hasScript(raw)
 }

@@ -55,8 +55,10 @@ func TestForceRemoveGuards(t *testing.T) {
 	exec("UPDATE run_leases SET expires_at='2000-01-01T00:00:00Z'")
 	refuse(q)
 	lease.Release()
-	exec("UPDATE runs SET status='running'")
-	refuse(q)
+	for _, status := range []string{"running", "blocked", "failed", "stopped", "merge_pending"} {
+		exec("UPDATE runs SET status=?", status)
+		refuse(q)
+	}
 	exec("UPDATE runs SET status='done'")
 	exec("INSERT INTO run_turns(id,run_id,work_item_id,node_id,iteration,phase_state,started_at) VALUES('t',?,?,'edit',1,'started','')", r.ID, id)
 	refuse(q)
@@ -198,5 +200,23 @@ func TestSweepDiagnosticPayload(t *testing.T) {
 	raw, _ := json.Marshal(got)
 	if item.WorkspacePath != root || item.WorkItemTitle != "cleanup" || item.WorkItemID != id || item.RunID != r.ID || item.Head != r.Worktree.InitialHead || item.PrimaryBranch != "main" || item.IntegratedBranch != "main" || item.IntegratedCommit != item.Head || item.Bytes <= 0 || !item.CanForceRemove || item.Reason != "ignored-local-files" || len(item.IgnoredFiles) != 1 || item.IgnoredFiles[0] != ".env.local" || strings.Contains(string(raw), "secret") {
 		t.Fatal(string(raw))
+	}
+}
+
+func TestForceRemoveDiscardedRun(t *testing.T) {
+	for _, tc := range []struct{ status, archived string }{{"done", "2026-01-01T00:00:00Z"}, {"cancelled", ""}} {
+		t.Run(tc.status, func(t *testing.T) {
+			ctx := t.Context()
+			root, wf, id := cleanupFixture(t)
+			r := recordCheckout(t, root, wf, id, "blocked")
+			db, _ := wf.DB(ctx, root)
+			if _, err := db.Exec("UPDATE work_items SET status=?, archived_at=? WHERE id=?", tc.status, tc.archived, id); err != nil {
+				t.Fatal(err)
+			}
+			q := ForceRemoveRequest{WorkspacePath: root, WorkItemID: id, RunID: r.ID, Path: r.Worktree.Path, ExpectedHead: r.Worktree.InitialHead, Confirm: true}
+			if got, err := ForceRemoveWorktree(ctx, wf, []string{root}, q); err != nil || got.Removed != 1 {
+				t.Fatal(got, err)
+			}
+		})
 	}
 }

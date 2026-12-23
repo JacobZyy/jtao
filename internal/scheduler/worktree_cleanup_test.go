@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -335,5 +336,73 @@ func TestSweepDoneMergePending(t *testing.T) {
 		if _, err := os.Stat(cache); (strip && !os.IsNotExist(err)) || (!strip && err != nil) {
 			t.Fatal(strip, err)
 		}
+	}
+}
+
+func TestSweepExpiredLiveWorker(t *testing.T) {
+	root, wf, id := cleanupFixture(t)
+	ctx := t.Context()
+	r := recordCheckout(t, root, wf, id, "done")
+	db, _ := wf.DB(ctx, root)
+	if _, err := db.Exec("UPDATE work_items SET status='cancelled'"); err != nil {
+		t.Fatal(err)
+	}
+	key := "workitem:" + id
+	lease, err := AcquireLease(ctx, db, key, r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+	if _, err := db.Exec("UPDATE run_leases SET expires_at='2000-01-01T00:00:00Z'"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := SweepTerminalWorktrees(ctx, wf, root, false)
+	if err != nil || len(got.Skipped) != 1 || got.Skipped[0].Reason != "live-worker" || got.Skipped[0].WorkItemID != id {
+		t.Fatal(got, err)
+	}
+	info, err := loadLeaseByKey(ctx, db, key)
+	if err != nil || info == nil || info.RunID != r.ID || info.Alive {
+		t.Fatal(info, err)
+	}
+	if _, err := os.Stat(r.Worktree.Path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSweepMissingCheckoutWithSibling(t *testing.T) {
+	root, wf, id := cleanupFixture(t)
+	ctx := t.Context()
+	r := recordCheckout(t, root, wf, id, "done")
+	db, _ := wf.DB(ctx, root)
+	if _, err := db.Exec("UPDATE work_items SET status='done'"); err != nil {
+		t.Fatal(err)
+	}
+	writeSoloFile(t, r.Worktree.WorkspacePath, "keep", "sibling")
+	soloGit(t, root, "worktree", "remove", r.Worktree.Path)
+	if _, err := SweepTerminalWorktrees(ctx, wf, root, false); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := loadRun(ctx, db, r.ID)
+	if err != nil || stored.Worktree.Path != "" || stored.Worktree.WorkspacePath != "" {
+		t.Fatal(stored, err)
+	}
+	if _, err := os.Stat(filepath.Join(r.Worktree.WorkspacePath, "keep")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSweepStripFailure(t *testing.T) {
+	root, wf, id := cleanupFixture(t)
+	ctx := t.Context()
+	r := recordCheckout(t, root, wf, id, "blocked")
+	db, _ := wf.DB(ctx, root)
+	if _, err := db.Exec("UPDATE runs SET updated_at=datetime('now','-2 days')"); err != nil {
+		t.Fatal(err)
+	}
+	admin := soloGit(t, r.Worktree.Path, "rev-parse", "--absolute-git-dir")
+	writeSoloFile(t, admin, "index.lock", "")
+	got, err := SweepAllWorkspaces(ctx, wf, []string{root}, false, true)
+	if err == nil || !strings.Contains(err.Error(), r.ID) || len(got.Errors) != 1 || got.Errors[0].Code != "strip-failed" {
+		t.Fatal(got, err)
 	}
 }

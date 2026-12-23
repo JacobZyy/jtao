@@ -87,6 +87,17 @@ func TestForceRemoveEndpoint(t *testing.T) {
 	if _, err := os.Stat(h.Path); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.Exec("UPDATE runs SET status='merge_pending' WHERE id='solo'"); err != nil {
+		t.Fatal(err)
+	}
+	var conflict struct{ Code string }
+	response := call("POST", valid, "", local, 409)
+	if json.Unmarshal([]byte(response), &conflict) != nil || conflict.Code != "run-not-terminal" {
+		t.Fatal(response)
+	}
+	if _, err := db.Exec("UPDATE runs SET status='done' WHERE id='solo'"); err != nil {
+		t.Fatal(err)
+	}
 	var result scheduler.ForceRemoveResult
 	body := call("POST", valid, "http://localhost", local, 200)
 	if json.Unmarshal([]byte(body), &result) != nil || result.Removed != 1 || result.Path != h.Path || result.FreedBytes <= 0 {
