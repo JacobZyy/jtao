@@ -125,3 +125,34 @@ func TestDiskHealthCommands(t *testing.T) {
 		}
 	}
 }
+
+func TestPruneStructuredOutput(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("JTAO_STATE_DIR", "")
+	t.Setenv("JTAO_REGISTRY_PATH", filepath.Join(t.TempDir(), "registry.json"))
+	for _, asJSON := range []bool{false, true} {
+		cmd := NewRootCmd()
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		args := []string{"work", "prune-worktrees", "--workspace", root}
+		if asJSON {
+			args = append(args, "--json")
+		}
+		cmd.SetArgs(args)
+		if err := cmd.Execute(); err != nil {
+			t.Fatal(err)
+		}
+		if asJSON {
+			var got scheduler.WorktreeSweepResult
+			if err := json.Unmarshal(out.Bytes(), &got); err != nil || got.Errors == nil || len(got.Skipped) != 1 || got.Skipped[0].Reason != "no-workflow-database" || got.Skipped[0].WorkspacePath != root {
+				t.Fatal(out.String(), err)
+			}
+		} else if !bytes.Contains(out.Bytes(), []byte("skipped "+root+" (no-workflow-database)")) {
+			t.Fatal(out.String())
+		}
+	}
+	got := formatWorktreeSweep(scheduler.WorktreeSweepResult{Errors: []scheduler.WorktreeSweepError{{WorkspacePath: root, Code: "sweep-failed", Detail: "failed"}}})
+	if !bytes.Contains([]byte(got), []byte("error "+root+" (sweep-failed) failed")) {
+		t.Fatal(got)
+	}
+}

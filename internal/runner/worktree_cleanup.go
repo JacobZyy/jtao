@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -28,6 +27,11 @@ func (h WorktreeHandle) removed(reason string) WorktreeHandle {
 	return h
 }
 
+type WorktreeDiagnostics struct {
+	Head, PrimaryBranch, IntegratedBranch, IntegratedCommit string
+	IgnoredFiles                                            []string
+}
+
 // WorktreeCleanupOptions describes the terminal work item that owns a checkout.
 // The caller must establish that the run and its workers have stopped before
 // requesting Discard. A run status alone never authorizes forced removal.
@@ -35,11 +39,15 @@ type WorktreeCleanupOptions struct {
 	Status        string
 	Discard       bool
 	AllowNoOutput bool
+	Diagnostics   *WorktreeDiagnostics
 }
 
 // FinalizeWithOptions removes a delivered checkout or explicitly discards a
 // cancelled or archived work item. All modes share the same ownership checks.
 func (WorktreeManager) FinalizeWithOptions(workspaceRoot string, h WorktreeHandle, opts WorktreeCleanupOptions) (WorktreeHandle, error) {
+	if opts.Diagnostics != nil {
+		*opts.Diagnostics = WorktreeDiagnostics{IntegratedBranch: h.IntegratedBranch, IntegratedCommit: h.IntegratedCommit}
+	}
 	if !h.Enabled || h.Path == "" {
 		return h, nil
 	}
@@ -62,9 +70,7 @@ func (WorktreeManager) FinalizeWithOptions(workspaceRoot string, h WorktreeHandl
 	default:
 		return h.preserve("not-integrated"), nil
 	}
-	if !filepath.IsAbs(h.Path) || filepath.Clean(h.Path) != h.Path || filepath.Dir(h.Path) != h.WorkspacePath ||
-		strings.TrimSpace(h.OwnerRunID) == "" || h.InitialHead == "" ||
-		!strings.HasPrefix(filepath.Base(h.WorkspacePath), "jtao-wt-"+sanitizeDirToken(h.OwnerRunID)+"-") {
+	if !h.validOwnerPath() {
 		return h.preserve("unowned-worktree"), nil
 	}
 
@@ -101,7 +107,7 @@ func (WorktreeManager) FinalizeWithOptions(workspaceRoot string, h WorktreeHandl
 		}
 		args = append(args, "--force")
 		removeParent = os.RemoveAll
-	} else if reason, err := h.checkDelivery(primary, gitDir); reason != "" {
+	} else if reason, err := h.checkDelivery(primary, gitDir, opts.Diagnostics); reason != "" {
 		return h.preserve(reason), err
 	}
 
@@ -119,22 +125,62 @@ func (WorktreeManager) FinalizeWithOptions(workspaceRoot string, h WorktreeHandl
 	return h.removed(removalReason), nil
 }
 
-func (h WorktreeHandle) checkDelivery(primary, gitDir string) (string, error) {
+// PreservedDiagnostics reads only Git metadata for an undelivered checkout.
+// No file or history scan is needed to show the HEAD a user can confirm.
+func (h WorktreeHandle) PreservedDiagnostics(root string) WorktreeDiagnostics {
+	d := WorktreeDiagnostics{IntegratedBranch: h.IntegratedBranch, IntegratedCommit: h.IntegratedCommit}
+	if !h.validOwnerPath() {
+		return d
+	}
+	common, err := ResolveGitCommonDir(root)
+	if err != nil {
+		return d
+	}
+	primary, err := ResolvePrimaryWorktree(root)
+	if err != nil {
+		return d
+	}
+	gitDir, reason, err := h.checkRegistration(common, root, primary, true)
+	if err != nil || reason != "" {
+		return d
+	}
+	head, err := runGit(h.Path, "rev-parse", "--verify", "HEAD")
+	if err != nil {
+		return d
+	}
+	if reason, _ := checkWorktreeActivity(gitDir, head); reason != "" {
+		return d
+	}
+	d.Head = head
+	d.PrimaryBranch, _ = CurrentGitBranch(primary)
+	return d
+}
+
+func (h WorktreeHandle) checkDelivery(primary, gitDir string, d *WorktreeDiagnostics) (string, error) {
+	if d == nil {
+		d = &WorktreeDiagnostics{}
+	}
 	head, err := runGit(h.Path, "rev-parse", "--verify", "HEAD")
 	if err != nil {
 		return "head-check-failed", err
 	}
-	if reason, err := h.checkIntegration(primary, head); reason != "" {
+	d.Head = head
+	if reason, err := h.checkIntegrationContext(primary, head, d); reason != "" {
 		return reason, err
 	}
-	if reason, err := checkWorktreeFiles(h.Path); reason != "" {
+	if reason, err := inspectWorktreeFiles(h.Path, primary, h.Integrated, d); reason != "" {
 		return reason, err
 	}
 	return checkWorktreeActivity(gitDir, head)
 }
 
 func (h WorktreeHandle) checkIntegration(primary, head string) (string, error) {
+	return h.checkIntegrationContext(primary, head, &WorktreeDiagnostics{})
+}
+
+func (h WorktreeHandle) checkIntegrationContext(primary, head string, d *WorktreeDiagnostics) (string, error) {
 	branch, target, err := readPrimaryWorktreeHead(primary)
+	d.PrimaryBranch = branch
 	if err != nil {
 		return "primary-check-failed", err
 	}
@@ -163,14 +209,18 @@ func (h WorktreeHandle) checkRegistration(common, workspaceRoot, primary string,
 			return "", "invalid-worktree", err
 		}
 	}
-	if !IsLinkedWorktree(h.Path) {
+	if info, err := os.Lstat(filepath.Join(h.Path, ".git")); err != nil || !info.Mode().IsRegular() || !IsLinkedWorktree(h.Path) {
 		return "", "not-linked-worktree", nil
 	}
 	gitDir, err := runGit(h.Path, "rev-parse", "--absolute-git-dir")
 	if err != nil {
 		return "", "registration-check-failed", err
 	}
-	if filepath.Dir(gitDir) != filepath.Join(common, "worktrees") {
+	other, err := ResolveGitCommonDir(h.Path)
+	if err != nil || other != common || filepath.Dir(gitDir) != filepath.Join(common, "worktrees") {
+		return "", "foreign-worktree", err
+	}
+	if info, err := os.Lstat(gitDir); err != nil || !info.IsDir() {
 		return "", "foreign-worktree", nil
 	}
 	marker, err := os.Lstat(h.ownerMarker(gitDir))
@@ -189,7 +239,7 @@ func (h WorktreeHandle) checkRegistration(common, workspaceRoot, primary string,
 	}
 	// Git locates a worktree for removal by its registration's back-pointer.
 	// Require it to point back at the exact checkout whose marker we verified.
-	raw, err := os.ReadFile(filepath.Join(gitDir, "gitdir"))
+	raw, err := regularContents(filepath.Join(gitDir, "gitdir"))
 	if err != nil {
 		return "", "registration-check-failed", err
 	}
@@ -216,7 +266,7 @@ func (h WorktreeHandle) checkRegistration(common, workspaceRoot, primary string,
 }
 
 func checkWorktreeActivity(gitDir, expectedHead string) (string, error) {
-	for _, name := range []string{"locked", "index.lock", "HEAD.lock", "rebase-apply", "rebase-merge", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "sequencer", "BISECT_START"} {
+	for _, name := range []string{"locked", "index.lock", "HEAD.lock", "rebase-apply", "rebase-merge", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "sequencer", "BISECT_START", "BISECT_LOG", "MERGE_AUTOSTASH", "config.worktree.lock", "ORIG_HEAD.lock", "shallow.lock", "packed-refs.lock"} {
 		if _, err := os.Lstat(filepath.Join(gitDir, name)); !os.IsNotExist(err) {
 			if name == "locked" {
 				return "worktree-locked", err
@@ -229,7 +279,7 @@ func checkWorktreeActivity(gitDir, expectedHead string) (string, error) {
 	if expectedHead == "" {
 		return "", nil
 	}
-	head, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
+	head, err := regularContents(filepath.Join(gitDir, "HEAD"))
 	if err != nil || strings.TrimSpace(string(head)) != expectedHead {
 		return "active-worktree", err
 	}
@@ -237,6 +287,14 @@ func checkWorktreeActivity(gitDir, expectedHead string) (string, error) {
 }
 
 func checkWorktreeFiles(dir string) (string, error) {
+	primary := ""
+	if IsLinkedWorktree(dir) {
+		primary, _ = ResolvePrimaryWorktree(dir)
+	}
+	return inspectWorktreeFiles(dir, primary, false, &WorktreeDiagnostics{})
+}
+
+func inspectWorktreeFiles(dir, primary string, integrated bool, d *WorktreeDiagnostics) (string, error) {
 	// Git removes ignored files too. Only allow known caches and runtime
 	// markers, and check tracked paths even under .jtao/ or a cache directory.
 	raw, err := runGitRaw(dir, "--no-optional-locks", "status", "--porcelain=v1", "-z",
@@ -245,10 +303,6 @@ func checkWorktreeFiles(dir string) (string, error) {
 		return "detect-changes-error", err
 	}
 	cfg := loadWorktreeConfig()
-	primary := ""
-	if IsLinkedWorktree(dir) {
-		primary, _ = ResolvePrimaryWorktree(dir)
-	}
 	for entry := range strings.SplitSeq(raw, "\x00") {
 		if entry == "" {
 			continue
@@ -257,15 +311,13 @@ func checkWorktreeFiles(dir string) (string, error) {
 		if !ignored {
 			return "changes-detected", nil
 		}
-		if _, ok := cacheDirectory(dir, path, cfg.ExtraCleanupCaches); ok {
-			if !safeCacheTree(filepath.Join(dir, path)) {
-				return "ignored-local-files", nil
-			}
-			continue
+		inspectIgnored(dir, primary, path, cfg.ExtraCleanupCaches, integrated, d)
+		if len(d.IgnoredFiles) >= 3 {
+			break
 		}
-		if !safeIgnoredFile(dir, primary, path) {
-			return "ignored-local-files", nil
-		}
+	}
+	if len(d.IgnoredFiles) > 0 {
+		return "ignored-local-files", nil
 	}
 	// Both status and worktree remove can silently skip tracked user
 	// changes under assume-unchanged (lowercase) or skip-worktree (S).
@@ -331,7 +383,7 @@ func safeIgnoredFile(dir, primary, path string) bool {
 	if strings.HasPrefix(path, ".jtao/") {
 		return false
 	}
-	if name == ".eslintcache" || name == ".stylelintcache" || strings.HasSuffix(name, ".tsbuildinfo") {
+	if !sensitivePath(path) && (name == ".eslintcache" || name == ".stylelintcache" || strings.HasSuffix(name, ".tsbuildinfo")) {
 		info, err := os.Lstat(filepath.Join(dir, path))
 		return err == nil && info.Mode().IsRegular()
 	}
@@ -428,7 +480,7 @@ func emptyWorkflow(dir string) bool {
 func cacheDirectory(dir, path string, extra []string) (string, bool) {
 	parts := strings.Split(path, "/")
 	for i, name := range parts {
-		if name == ".jtao" || name == ".git" || name == "" {
+		if name == ".jtao" || sensitivePath(name) || name == "" {
 			break
 		}
 		rel := strings.Join(parts[:i+1], "/")
@@ -455,17 +507,4 @@ func cacheDirectory(dir, path string, extra []string) (string, bool) {
 		return rel, err == nil && info.Mode()&os.ModeSymlink != 0
 	}
 	return "", false
-}
-
-func safeCacheTree(path string) bool {
-	return filepath.WalkDir(path, func(_ string, e fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		switch e.Name() {
-		case ".env.local", ".worktreeinclude", ".git":
-			return os.ErrInvalid
-		}
-		return nil
-	}) == nil
 }

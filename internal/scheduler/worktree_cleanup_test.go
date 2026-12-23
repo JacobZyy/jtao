@@ -281,7 +281,7 @@ func TestSweepGhostOwnership(t *testing.T) {
 		}
 		if owner == "other" {
 			got, err := SweepTerminalWorktrees(ctx, wf, root, false)
-			if err != nil || len(got.Skipped) != 1 || got.Skipped[0] != r.Worktree.Path+": owner mismatch" {
+			if err != nil || len(got.Skipped) != 1 || got.Skipped[0].Reason != "owner-mismatch" || got.Skipped[0].Path != r.Worktree.Path {
 				t.Fatal(got, err)
 			}
 		}

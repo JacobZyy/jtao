@@ -63,7 +63,7 @@ func newWorkCmd(app *App) *cobra.Command {
 			}
 			result, sweepErr := scheduler.SweepAllWorkspaces(cmd.Context(), app.Workflow, paths, dryRun, stripStale)
 			if err := app.printResult(cmd, result, func() string {
-				return strings.TrimSpace(fmt.Sprintf("dry-run=%t candidates=%d removed=%d freedBytes=%d stripped=%d skipped=%d\n%s", dryRun, len(result.Candidates), result.Removed, result.FreedBytes, result.StrippedCount, len(result.Skipped), strings.Join(append(result.Candidates, result.Skipped...), "\n")))
+				return formatWorktreeSweep(result)
 			}); err != nil {
 				return err
 			}
@@ -720,4 +720,33 @@ func newTeamCmd(app *App) *cobra.Command {
 
 	teamCmd.AddCommand(planCmd, runCmd, retryCmd)
 	return teamCmd
+}
+
+func formatWorktreeSweep(result scheduler.WorktreeSweepResult) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "dry-run=%t candidates=%d removed=%d freedBytes=%d stripped=%d skipped=%d errors=%d", result.DryRun, len(result.Candidates), result.Removed, result.FreedBytes, result.StrippedCount, len(result.Skipped), len(result.Errors))
+	for _, path := range result.Candidates {
+		fmt.Fprintf(&b, "\ncandidate %s", path)
+	}
+	for _, item := range result.Skipped {
+		path := item.Path
+		if path == "" {
+			path = item.WorkspacePath
+		}
+		fmt.Fprintf(&b, "\nskipped %s (%s)", path, item.Reason)
+		if item.WorkItemID != "" {
+			fmt.Fprintf(&b, " [%s]", item.WorkItemID)
+		}
+		if len(item.IgnoredFiles) > 0 {
+			fmt.Fprintf(&b, " ignored=%q", item.IgnoredFiles)
+		}
+	}
+	for _, e := range result.Errors {
+		path := e.Path
+		if path == "" {
+			path = e.WorkspacePath
+		}
+		fmt.Fprintf(&b, "\nerror %s (%s) %s", path, e.Code, e.Detail)
+	}
+	return b.String()
 }

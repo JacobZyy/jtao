@@ -64,3 +64,27 @@ func (s *Server) handleWorktreePrune(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, result)
 }
+
+func (s *Server) handleWorktreeForceRemove(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, 405, "POST required")
+		return
+	}
+	var q *scheduler.ForceRemoveRequest
+	if err := decodeStrictJSONBody(r, &q); err != nil || q == nil {
+		writeJSONError(w, 400, "expected one valid force-remove request")
+		return
+	}
+	roots, err := s.worktreeRoots()
+	if err != nil {
+		writeJSONError(w, 500, err.Error())
+		return
+	}
+	result, err := scheduler.ForceRemoveWorktree(r.Context(), s.Workflow, roots, *q)
+	s.health.Invalidate()
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"code": err.Error(), "error": "Worktree removal refused (" + err.Error() + ")"})
+		return
+	}
+	writeJSON(w, 200, result)
+}

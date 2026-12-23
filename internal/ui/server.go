@@ -136,6 +136,7 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/worktrees/health", s.handleWorktreeHealth)
 	mux.HandleFunc("/api/worktrees/prune", localDeploy(s.handleWorktreePrune))
+	mux.HandleFunc("/api/worktrees/force-remove", localDeploy(s.handleWorktreeForceRemove))
 	mux.HandleFunc("/api/overview", s.handleOverview)
 	mux.HandleFunc("/api/events", s.handleEvents)
 	mux.HandleFunc("/api/deploy/status", localDeploy(s.handleDeployStatus))
