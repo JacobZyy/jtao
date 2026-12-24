@@ -95,6 +95,10 @@
 - **近期打磨**。在飞书群 `/bind` 已能创建多仓项目的基础上，补齐群绑定与 T3 Project 的双向同步和配对归档。
 - **下一项功能（调研中）**。接入 OKR 飞书项目插件，支持从需求反向发起开发流程，创建 Story → 创建 Beetle 分支 → 自动绑定并切换到该分支。
 - **暂缓**。优先支持桌面端与 Web，移动端（`apps/mobile`、`apps/mobile-nitro`）暂缓对齐 JTao 功能。`standards.md` 可视化编辑、多渠道机器人与记忆驱动路由按需再评估。
+- **JTao Code 声明式全套皮肤包（Skin Bundle）**。方案暂存，归属 `t3code` 外观与主题演进，暂不启动实施。客户端不执行任何不受信 JS，不引入非沙箱插件运行时或用 `MutationObserver` 劫持 DOM。复用现有安全清洗与签名资产链路，兼容 `<themesDir>/<id>.json`，扩展目录式皮肤包 `<themesDir>/<id>/`（`skin.json` + `theme.css` + `assets/`）。
+  - **Phase 1（L2 多资产全套视觉）**。扫描皮肤包目录，扩展 `/api/assets` 签名分发明暗双壁纸、纹理、边框与 `.woff2` 字体，分别绑定 `--skin-asset-*` 与 `FontFace`。大文件 `theme.css` 不占用 `localStorage` 配额。宿主补齐 `data-chat-phase`、`data-active-model-family`、`data-sidebar-state`，纳入 `THEME_CSS_HOOKS` 单测。
+  - **Phase 2（L3 角色氛围与轻交互）**。宿主内置 7–8 个声明式 React 装饰槽位，覆盖双立绘舞台（按模型族匹配、SFW 模式隐藏）、侧栏挂件、空态 Hero、输入框饰条、回合印章与代码块角标。纯 JSON 配置 `skin.json#settings` 映射到 `data-skin-opt-*` 与 `--skin-opt-*`。按白名单开放净化后的 SVG 图标、文案槽位与提示音。
+  - **Phase 3（按需 L4 原生形态偏好）**。少数高频特色形态由宿主提供原生开关，`skin.json#defaults` 推荐默认值。
 
 ---
 
