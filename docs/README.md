@@ -6,7 +6,7 @@
 
 | 主题 | 文档 | 状态 |
 | --- | --- | --- |
-| JTao Code + `jtao` + `jtao-bridge` 融合产品演进 | [产品演进路线图（v4）](./product-roadmap.md) | M1–M3 已交付，上下文与记忆重构完成，M4 Team Mode 待启动 |
+| JTao Code + `jtao` + `jtao-bridge` 融合产品演进 | [产品演进路线图（v5）](./product-roadmap.md) | M1–M3 已交付，回合前语义话题路由已上线，M4 Team Mode 待启动 |
 | M2 极简助理单聊与本地细节会话联动 | [M2 详细设计](./m2-assistant-chat-design.md) | 已实现，原设计归档 |
 
 ## 架构图
