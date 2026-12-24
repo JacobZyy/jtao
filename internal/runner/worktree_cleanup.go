@@ -475,6 +475,15 @@ func emptyWorkflow(dir string) bool {
 	return true
 }
 
+func toolIndexCache(name string) bool {
+	switch name {
+	case ".cache", ".next", ".nuxt", ".turbo", ".vite", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+		".codegraph", ".code-review-graph", ".umi", ".umi-test", ".umi-production", ".tanstack", ".output", ".wxt", ".parcel-cache", ".svelte-kit", ".angular":
+		return true
+	}
+	return false
+}
+
 // Git reports ignored links without a slash. An ordinary file with the same
 // name is never a cache directory.
 func cacheDirectory(dir, path string, extra []string) (string, bool) {
@@ -485,11 +494,9 @@ func cacheDirectory(dir, path string, extra []string) (string, bool) {
 		}
 		rel := strings.Join(parts[:i+1], "/")
 		switch name {
-		case "node_modules", ".astro", ".generated", "__pycache__", ".nlab", "dist", "build", "target", "coverage",
-			".cache", ".next", ".nuxt", ".turbo", ".vite", ".pytest_cache", ".mypy_cache", ".ruff_cache",
-			".codegraph", ".code-review-graph", ".umi", ".umi-test", ".umi-production", ".tanstack", ".output", ".wxt", ".parcel-cache", ".svelte-kit", ".angular", "tmp":
+		case "node_modules", ".astro", ".generated", "__pycache__", ".nlab", "dist", "build", "target", "coverage", "tmp":
 		default:
-			matched := rel == "tests/artifacts"
+			matched := toolIndexCache(name) || rel == "tests/artifacts"
 			for _, v := range extra {
 				if strings.TrimSuffix(v, "/") == rel {
 					matched = true

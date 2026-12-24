@@ -54,7 +54,7 @@ func TestVerifiedGeneratedDelivery(t *testing.T) {
 func TestSensitiveCacheDiagnostics(t *testing.T) {
 	repo, h := cacheFixture(t, ".codegraph/\n")
 	h.Integrated, h.IntegratedCommit, h.IntegratedBranch = true, h.InitialHead, "main"
-	paths := []string{".env", ".env.production", ".git", ".worktreeinclude", "state.db", "state.db-wal", "state.db-shm"}
+	paths := []string{".env", ".env.production", ".git", ".worktreeinclude"}
 	for _, name := range paths {
 		p := ".codegraph/" + name
 		writeIntegrationTestFile(t, h.Path, p, "secret")

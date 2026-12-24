@@ -172,3 +172,42 @@ func TestCacheSetupEnv(t *testing.T) {
 		}
 	}
 }
+
+func TestCacheDatabaseCleanup(t *testing.T) {
+	repo, h := cacheFixture(t, "node_modules/\n.code-review-graph/\n.codegraph/\n.vite/\n.turbo/\n.cache/\ntmp/\ndist/\nbuild/\ntarget/\ncustom/\napp.db\n.env.local\n")
+	writeIntegrationTestFile(t, filepath.Dir(os.Getenv("JTAO_CONFIG_PATH")), "config.json", `{"worktree":{"extraCleanupCaches":["custom"]}}`)
+	writeIntegrationTestFile(t, repo, ".env.local", "primary")
+	for _, p := range []string{
+		"node_modules/.vite/task-cache/v24/cache.db", "node_modules/.pnpm/pkg/test-ca.server1.db", "node_modules/pkg/.env.example",
+		".code-review-graph/graph.db", ".code-review-graph/graph.db-wal", ".code-review-graph/graph.db-shm",
+		".codegraph/state.db", "web/.vite/task/cache.db", ".turbo/cache.db", ".cache/cache.db",
+		".cache/nested/node_modules/pkg/.env.example",
+	} {
+		writeIntegrationTestFile(t, h.Path, p, "generated")
+	}
+	if reason, err := checkWorktreeFiles(h.Path); reason != "" || err != nil {
+		t.Fatal(reason, err)
+	}
+	keep := []string{"tmp/local.db", "dist/app.db", "build/app.db-wal", "target/app.db-shm", "custom/local.db", "app.db", ".env.local"}
+	for _, p := range keep {
+		writeIntegrationTestFile(t, h.Path, p, "local")
+		var d WorktreeDiagnostics
+		if reason, err := inspectWorktreeFiles(h.Path, repo, true, &d); err != nil || reason != "ignored-local-files" || !slices.Equal(d.IgnoredFiles, []string{p}) {
+			t.Fatal(p, reason, d, err)
+		}
+		if err := os.Remove(filepath.Join(h.Path, p)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, p := range keep {
+		writeIntegrationTestFile(t, h.Path, p, "local")
+	}
+	got, err := StripWorktreeArtifacts(h)
+	want := []string{".cache", ".code-review-graph", ".codegraph", ".turbo", "node_modules", "web/.vite"}
+	if err != nil || !slices.Equal(got.StrippedArtifacts, want) {
+		t.Fatal(got.StrippedArtifacts, err)
+	}
+	for _, p := range keep {
+		assertIntegrationTestFile(t, h.Path, p, "local")
+	}
+}

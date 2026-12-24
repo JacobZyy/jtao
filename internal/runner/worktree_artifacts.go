@@ -10,8 +10,15 @@ import (
 )
 
 func sensitivePath(path string) bool {
+	return sensitiveCachePath(path, false)
+}
+
+func sensitiveCachePath(path string, allowDB bool) bool {
 	for part := range strings.SplitSeq(strings.ToLower(path), "/") {
-		if strings.HasPrefix(part, ".env") || part == ".worktreeinclude" || part == ".git" || strings.HasSuffix(part, ".db") || strings.HasSuffix(part, "-wal") || strings.HasSuffix(part, "-shm") {
+		if strings.HasPrefix(part, ".env") || part == ".worktreeinclude" || part == ".git" {
+			return true
+		}
+		if !allowDB && (strings.HasSuffix(part, ".db") || strings.HasSuffix(part, "-wal") || strings.HasSuffix(part, "-shm")) {
 			return true
 		}
 	}
@@ -21,11 +28,15 @@ func sensitivePath(path string) bool {
 // Strip cannot rely on delivery or inherited files. Leave the entire cache
 // intact when even one entry needs protection.
 func safeCacheTree(path string) bool {
+	allowDB := toolIndexCache(filepath.Base(path))
 	return filepath.WalkDir(path, func(_ string, e fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if sensitivePath(e.Name()) {
+		if e.IsDir() && e.Name() == "node_modules" {
+			return fs.SkipDir
+		}
+		if sensitiveCachePath(e.Name(), allowDB) {
 			return os.ErrInvalid
 		}
 		return nil
@@ -34,13 +45,19 @@ func safeCacheTree(path string) bool {
 
 func inspectIgnored(dir, primary, path string, extra []string, integrated bool, d *WorktreeDiagnostics) {
 	rel := strings.TrimSuffix(path, "/")
-	_, cache := cacheDirectory(dir, path, extra)
+	root, cache := cacheDirectory(dir, path, extra)
+	// Package managers own the whole tree, including fixtures and nested caches.
+	// Returning here also leaves a shared node_modules symlink untouched.
+	if cache && filepath.Base(root) == "node_modules" {
+		return
+	}
 	bin := strings.HasPrefix(path, "bin/")
 	codex := strings.HasPrefix(path, ".codex/")
 	artifact := bin || codex || filepath.Base(path) == "typegen.d.ts"
 	if artifact {
 		cache = false
 	}
+	allowDB := cache && toolIndexCache(filepath.Base(root))
 	generated := integrated && artifact
 	if bin && generated {
 		info, err := os.Lstat(filepath.Join(dir, "go.mod"))
@@ -66,10 +83,12 @@ func inspectIgnored(dir, primary, path string, extra []string, integrated bool, 
 				if e.IsDir() {
 					return nil
 				}
-			case sensitivePath(name):
+			case sensitiveCachePath(name, allowDB):
 				if e.Type().IsRegular() && safeIgnoredFile(dir, primary, name) {
 					return nil
 				}
+			case cache && e.IsDir() && e.Name() == "node_modules":
+				return fs.SkipDir
 			case e.IsDir(), cache:
 				return nil
 			case generated && e.Type().IsRegular() && safeGeneratedArtifact(dir, primary, name):
